@@ -38,7 +38,7 @@ jobs:
         run: sudo apt-get update
 
       - name: Install system build deps
-        uses: awalsh128/cache-apt-pkgs-action@v1
+        uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             protobuf-compiler
