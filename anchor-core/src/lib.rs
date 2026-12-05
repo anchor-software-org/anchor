@@ -3,6 +3,7 @@
 //! Every handle on `AnchorCore` is a cheap-to-clone actor/watch handle with
 //! zero `Arc<Mutex<_>>` exposed to UI or CLI callers.
 
+pub mod bluetooth;
 pub mod clipboard;
 pub mod display;
 pub mod files;
@@ -13,9 +14,15 @@ pub mod types;
 pub(crate) mod wire;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anchor_sdk::{EndpointConfig, EndpointError, PeerEvent, PeersHandle};
 
+pub use bluetooth::{
+    ActiveCallInfo, BluetoothAdapterStatus, BluetoothBackend, BluetoothDeviceInfo, BluetoothHandle,
+    BluetoothState, CallAudioProbe, CallAudioState, CallPhase, NoopBluetoothBackend,
+    UUID_A2DP_SINK, UUID_A2DP_SOURCE, UUID_HFP_AG, UUID_HFP_HF, format_mac, parse_mac,
+};
 pub use clipboard::{ClipboardError, ClipboardHandle, ClipboardItem, ClipboardState};
 pub use display::{
     CaptureMetrics, DisplayError, DisplayHandle, DisplayMode, DisplaySession, DisplaySessionState,
@@ -49,6 +56,7 @@ pub struct AnchorCore {
     pub media: MediaHandle,
     pub commands: CommandsHandle,
     pub themes: ThemesHandle,
+    pub bluetooth: BluetoothHandle,
     pub system: SystemHandle,
 }
 
@@ -61,12 +69,20 @@ pub struct CoreConfig {
 
 impl AnchorCore {
     pub fn start(config: CoreConfig) -> Result<Self, EndpointError> {
+        Self::start_with_bluetooth(config, Arc::new(NoopBluetoothBackend))
+    }
+
+    pub fn start_with_bluetooth(
+        config: CoreConfig,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+    ) -> Result<Self, EndpointError> {
         let peers = PeersHandle::start(config.endpoint)?;
-        Ok(Self::from_peers(
+        Ok(Self::from_peers_with_bluetooth(
             peers,
             config.shared_folder,
             config.environment,
             config.output_backend,
+            bluetooth_backend,
         ))
     }
 
@@ -75,6 +91,22 @@ impl AnchorCore {
         shared_folder: PathBuf,
         environment: EnvironmentCapabilities,
         output_backend: Box<dyn OutputBackend>,
+    ) -> Self {
+        Self::from_peers_with_bluetooth(
+            peers,
+            shared_folder,
+            environment,
+            output_backend,
+            Arc::new(NoopBluetoothBackend),
+        )
+    }
+
+    pub fn from_peers_with_bluetooth(
+        peers: PeersHandle,
+        shared_folder: PathBuf,
+        environment: EnvironmentCapabilities,
+        output_backend: Box<dyn OutputBackend>,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
     ) -> Self {
         let display = DisplayHandle::spawn(peers.clone(), output_backend);
         let input = InputHandle::spawn(peers.clone());
@@ -86,6 +118,7 @@ impl AnchorCore {
         let media = MediaHandle::spawn(peers.clone());
         let commands = CommandsHandle::spawn(peers.clone());
         let themes = ThemesHandle::spawn(peers.clone());
+        let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
         let system = SystemHandle::new(environment);
 
         // Stream peer lifecycle events straight into `system.logs` so the Logs
@@ -300,6 +333,7 @@ impl AnchorCore {
             media,
             commands,
             themes,
+            bluetooth,
             system,
         }
     }

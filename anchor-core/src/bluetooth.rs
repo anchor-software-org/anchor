@@ -1,0 +1,555 @@
+//! Actor-backed Bluetooth link + HFP/A2DP Call Audio service.
+//!
+//! Coordinates three layers without exposing any `Arc<Mutex<_>>` to callers:
+//! 1. **Adapter & Device discovery** via a pluggable `BluetoothBackend`
+//!    (BlueZ D-Bus + PipeWire on Linux, or an in-memory mock backend in tests/VMs).
+//! 2. **Multi-link `PeerManager` sync** — binds paired BlueZ devices to trusted
+//!    Anchor `PeerId`s (auto-matched by name or explicitly bound) and drives
+//!    `PeersHandle::set_bluetooth_link` so `LinkKind::Bluetooth` appears alongside
+//!    Wi-Fi / USB without disturbing QUIC sessions.
+//! 3. **Call Audio (HFP-HF / A2DP Sink)** — tracks active call state, audio
+//!    routing (`PC` vs `Phone`), microphone mute, and call volume (`0.0..=1.0`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anchor_sdk::{PeerId, PeersHandle};
+use tokio::sync::{mpsc, oneshot, watch};
+
+/// Standard Bluetooth Hands-Free Profile UUIDs (HFP-HF & HFP-AG).
+pub const UUID_HFP_HF: &str = "0000111e-0000-1000-8000-00805f9b34fb";
+pub const UUID_HFP_AG: &str = "0000111f-0000-1000-8000-00805f9b34fb";
+/// Standard Bluetooth A2DP Audio Source / Sink UUIDs.
+pub const UUID_A2DP_SOURCE: &str = "0000110a-0000-1000-8000-00805f9b34fb";
+pub const UUID_A2DP_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
+
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BluetoothAdapterStatus {
+    pub available: bool,
+    pub powered: bool,
+    pub soft_blocked: bool,
+    pub name: String,
+    pub discovering: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothDeviceInfo {
+    pub address: [u8; 6],
+    pub object_path: String,
+    pub name: String,
+    pub paired: bool,
+    pub trusted: bool,
+    pub connected: bool,
+    pub uuids: Vec<String>,
+}
+
+impl BluetoothDeviceInfo {
+    pub fn mac_string(&self) -> String {
+        format_mac(self.address)
+    }
+
+    pub fn supports_hfp(&self) -> bool {
+        self.uuids.iter().any(|u| {
+            let l = u.to_ascii_lowercase();
+            l == UUID_HFP_HF || l == UUID_HFP_AG || l.starts_with("0000111e") || l.starts_with("0000111f")
+        })
+    }
+
+    pub fn supports_a2dp(&self) -> bool {
+        self.uuids.iter().any(|u| {
+            let l = u.to_ascii_lowercase();
+            l == UUID_A2DP_SOURCE || l == UUID_A2DP_SINK || l.starts_with("0000110a") || l.starts_with("0000110b")
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallPhase {
+    Ringing,
+    Active,
+    Held,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveCallInfo {
+    pub peer: PeerId,
+    pub caller_name: String,
+    pub caller_number: String,
+    pub phase: CallPhase,
+    pub audio_on_pc: bool,
+    pub started_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallAudioProbe {
+    pub hfp_active: bool,
+    pub a2dp_active: bool,
+    pub mic_muted: bool,
+    pub call_volume: f32,
+    pub active_device_mac: Option<[u8; 6]>,
+}
+
+impl Default for CallAudioProbe {
+    fn default() -> Self {
+        Self {
+            hfp_active: false,
+            a2dp_active: false,
+            mic_muted: false,
+            call_volume: 1.0,
+            active_device_mac: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallAudioState {
+    pub hfp_active: bool,
+    pub a2dp_active: bool,
+    pub mic_muted: bool,
+    pub call_volume: f32,
+    pub active_device_mac: Option<[u8; 6]>,
+    pub active_call: Option<ActiveCallInfo>,
+}
+
+impl Default for CallAudioState {
+    fn default() -> Self {
+        Self {
+            hfp_active: false,
+            a2dp_active: false,
+            mic_muted: false,
+            call_volume: 1.0,
+            active_device_mac: None,
+            active_call: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BluetoothState {
+    pub adapter: BluetoothAdapterStatus,
+    pub devices: Vec<BluetoothDeviceInfo>,
+    /// Maps an Anchor `PeerId` to its paired Bluetooth MAC address.
+    pub peer_bindings: HashMap<PeerId, [u8; 6]>,
+    pub call_audio: CallAudioState,
+    pub last_error: Option<String>,
+}
+
+impl BluetoothState {
+    /// Look up the Bluetooth device currently bound to `peer`, if any.
+    pub fn device_for_peer(&self, peer: PeerId) -> Option<&BluetoothDeviceInfo> {
+        let mac = self.peer_bindings.get(&peer)?;
+        self.devices.iter().find(|d| d.address == *mac)
+    }
+}
+
+/// Pluggable platform backend for BlueZ + PipeWire HFP/A2DP operations.
+///
+/// All methods are executed on Tokio's blocking pool inside `BluetoothHandle`'s
+/// actor so D-Bus/PipeWire IPC never stalls async tasks.
+pub trait BluetoothBackend: Send + Sync + 'static {
+    fn probe_adapter(&self) -> BluetoothAdapterStatus;
+    fn set_powered(&self, powered: bool) -> Result<(), String>;
+    fn list_devices(&self) -> Result<Vec<BluetoothDeviceInfo>, String>;
+    fn connect_device(&self, mac: [u8; 6]) -> Result<(), String>;
+    fn disconnect_device(&self, mac: [u8; 6]) -> Result<(), String>;
+    fn probe_call_audio(&self, mac: Option<[u8; 6]>) -> CallAudioProbe;
+    fn set_call_audio_route(&self, mac: [u8; 6], route_to_pc: bool) -> Result<(), String>;
+    fn set_mic_muted(&self, muted: bool) -> Result<(), String>;
+    fn set_call_volume(&self, volume: f32) -> Result<(), String>;
+}
+
+/// Default no-op backend for headless tests or systems without Bluetooth.
+#[derive(Default)]
+pub struct NoopBluetoothBackend;
+
+impl BluetoothBackend for NoopBluetoothBackend {
+    fn probe_adapter(&self) -> BluetoothAdapterStatus {
+        BluetoothAdapterStatus::default()
+    }
+    fn set_powered(&self, _powered: bool) -> Result<(), String> {
+        Err("no Bluetooth adapter available".into())
+    }
+    fn list_devices(&self) -> Result<Vec<BluetoothDeviceInfo>, String> {
+        Ok(Vec::new())
+    }
+    fn connect_device(&self, _mac: [u8; 6]) -> Result<(), String> {
+        Err("no Bluetooth adapter available".into())
+    }
+    fn disconnect_device(&self, _mac: [u8; 6]) -> Result<(), String> {
+        Ok(())
+    }
+    fn probe_call_audio(&self, _mac: Option<[u8; 6]>) -> CallAudioProbe {
+        CallAudioProbe::default()
+    }
+    fn set_call_audio_route(&self, _mac: [u8; 6], _route_to_pc: bool) -> Result<(), String> {
+        Err("no Bluetooth adapter available".into())
+    }
+    fn set_mic_muted(&self, _muted: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_call_volume(&self, _volume: f32) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+enum BtCmd {
+    Refresh(oneshot::Sender<()>),
+    SetPowered(bool, oneshot::Sender<Result<(), String>>),
+    BindPeer(PeerId, [u8; 6], oneshot::Sender<()>),
+    ConnectDevice([u8; 6], oneshot::Sender<Result<(), String>>),
+    DisconnectDevice([u8; 6], oneshot::Sender<Result<(), String>>),
+    ConnectPeer(PeerId, oneshot::Sender<Result<(), String>>),
+    DisconnectPeer(PeerId, oneshot::Sender<Result<(), String>>),
+    SetCallAudioRoute(PeerId, bool, oneshot::Sender<Result<(), String>>),
+    SetMicMuted(bool, oneshot::Sender<Result<(), String>>),
+    SetCallVolume(f32, oneshot::Sender<Result<(), String>>),
+    SetActiveCall(Option<ActiveCallInfo>, oneshot::Sender<()>),
+}
+
+/// Cheap-to-clone actor handle for Bluetooth links and HFP/A2DP call audio.
+#[derive(Clone)]
+pub struct BluetoothHandle {
+    cmd_tx: mpsc::Sender<BtCmd>,
+    state_rx: watch::Receiver<BluetoothState>,
+}
+
+impl BluetoothHandle {
+    pub fn start(peers: PeersHandle, backend: Arc<dyn BluetoothBackend>) -> Self {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<BtCmd>(64);
+        let (state_tx, state_rx) = watch::channel(BluetoothState::default());
+
+        tokio::spawn(async move {
+            let mut state = BluetoothState::default();
+
+            // Helper closure to refresh adapter, devices, peer bindings, PeerManager slots, and call audio.
+            async fn do_refresh(
+                state: &mut BluetoothState,
+                peers: &PeersHandle,
+                backend: &Arc<dyn BluetoothBackend>,
+                state_tx: &watch::Sender<BluetoothState>,
+            ) {
+                let b = backend.clone();
+                let (adapter, devices_res) = tokio::task::spawn_blocking(move || {
+                    let adapter = b.probe_adapter();
+                    let devices = b.list_devices();
+                    (adapter, devices)
+                })
+                .await
+                .unwrap_or_else(|e| (BluetoothAdapterStatus::default(), Err(e.to_string())));
+
+                state.adapter = adapter;
+                match devices_res {
+                    Ok(mut devs) => {
+                        devs.sort_by(|a, b| {
+                            b.connected
+                                .cmp(&a.connected)
+                                .then(b.paired.cmp(&a.paired))
+                                .then(a.name.cmp(&b.name))
+                        });
+                        state.devices = devs;
+                    }
+                    Err(e) => {
+                        state.last_error = Some(e);
+                    }
+                }
+
+                // Auto-match paired BlueZ devices to trusted Anchor peers by normalized display name
+                // if that peer does not already have an explicit binding.
+                let snapshots = peers.watch().borrow().clone();
+                for snap in &snapshots {
+                    if snap.trust != anchor_sdk::TrustState::Trusted {
+                        continue;
+                    }
+                    if state.peer_bindings.contains_key(&snap.id) {
+                        continue;
+                    }
+                    let target = snap.display_name.trim().to_ascii_lowercase();
+                    if target.is_empty() {
+                        continue;
+                    }
+                    if let Some(dev) = state.devices.iter().find(|d| {
+                        d.paired && d.name.trim().to_ascii_lowercase() == target
+                    }) {
+                        state.peer_bindings.insert(snap.id, dev.address);
+                    }
+                }
+
+                // Sync every bound peer's live Bluetooth connection into PeerManager's TransportSlot::Bluetooth.
+                let mut connected_mac = None;
+                for (&peer_id, &mac) in &state.peer_bindings {
+                    let is_conn = state
+                        .adapter
+                        .powered
+                        && state
+                            .devices
+                            .iter()
+                            .any(|d| d.address == mac && d.connected);
+                    if is_conn && connected_mac.is_none() {
+                        connected_mac = Some(mac);
+                    }
+                    let _ = peers.set_bluetooth_link(peer_id, mac, is_conn).await;
+                }
+
+                // Probe PipeWire HFP/A2DP call audio state for the active/connected device.
+                let active_mac = state
+                    .call_audio
+                    .active_call
+                    .as_ref()
+                    .and_then(|c| state.peer_bindings.get(&c.peer).copied())
+                    .or(connected_mac);
+                let b2 = backend.clone();
+                let probe = tokio::task::spawn_blocking(move || b2.probe_call_audio(active_mac))
+                    .await
+                    .unwrap_or_default();
+                state.call_audio.hfp_active = probe.hfp_active;
+                state.call_audio.a2dp_active = probe.a2dp_active;
+                state.call_audio.mic_muted = probe.mic_muted;
+                state.call_audio.call_volume = probe.call_volume.clamp(0.0, 1.0);
+                state.call_audio.active_device_mac = probe.active_device_mac;
+
+                let _ = state_tx.send(state.clone());
+            }
+
+            // Initial probe on startup.
+            do_refresh(&mut state, &peers, &backend, &state_tx).await;
+
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    BtCmd::Refresh(reply) => {
+                        state.last_error = None;
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(());
+                    }
+                    BtCmd::SetPowered(on, reply) => {
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.set_powered(on))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::BindPeer(peer, mac, reply) => {
+                        state.peer_bindings.insert(peer, mac);
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(());
+                    }
+                    BtCmd::ConnectDevice(mac, reply) => {
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.connect_device(mac))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::DisconnectDevice(mac, reply) => {
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.disconnect_device(mac))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::ConnectPeer(peer, reply) => {
+                        let Some(&mac) = state.peer_bindings.get(&peer) else {
+                            let err = "no Bluetooth device linked to this peer".to_string();
+                            state.last_error = Some(err.clone());
+                            let _ = state_tx.send(state.clone());
+                            let _ = reply.send(Err(err));
+                            continue;
+                        };
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.connect_device(mac))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::DisconnectPeer(peer, reply) => {
+                        let Some(&mac) = state.peer_bindings.get(&peer) else {
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        };
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.disconnect_device(mac))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::SetCallAudioRoute(peer, route_to_pc, reply) => {
+                        let Some(&mac) = state.peer_bindings.get(&peer) else {
+                            let err = "no Bluetooth device linked to this peer".to_string();
+                            state.last_error = Some(err.clone());
+                            let _ = state_tx.send(state.clone());
+                            let _ = reply.send(Err(err));
+                            continue;
+                        };
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            b.set_call_audio_route(mac, route_to_pc)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        if res.is_ok()
+                            && let Some(call) = state.call_audio.active_call.as_mut()
+                            && call.peer == peer
+                        {
+                            call.audio_on_pc = route_to_pc;
+                        }
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::SetMicMuted(muted, reply) => {
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.set_mic_muted(muted))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::SetCallVolume(vol, reply) => {
+                        let clamped = vol.clamp(0.0, 1.0);
+                        let b = backend.clone();
+                        let res = tokio::task::spawn_blocking(move || b.set_call_volume(clamped))
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::SetActiveCall(call, reply) => {
+                        state.call_audio.active_call = call;
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+
+        Self { cmd_tx, state_rx }
+    }
+
+    pub fn watch(&self) -> watch::Receiver<BluetoothState> {
+        self.state_rx.clone()
+    }
+
+    pub fn state(&self) -> BluetoothState {
+        self.state_rx.borrow().clone()
+    }
+
+    pub async fn refresh(&self) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(BtCmd::Refresh(tx)).await;
+        let _ = rx.await;
+    }
+
+    pub async fn set_powered(&self, powered: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SetPowered(powered, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn bind_peer(&self, peer: PeerId, mac: [u8; 6]) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(BtCmd::BindPeer(peer, mac, tx)).await;
+        let _ = rx.await;
+    }
+
+    pub async fn connect_device(&self, mac: [u8; 6]) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::ConnectDevice(mac, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn disconnect_device(&self, mac: [u8; 6]) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::DisconnectDevice(mac, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn connect_peer(&self, peer: PeerId) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::ConnectPeer(peer, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn disconnect_peer(&self, peer: PeerId) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::DisconnectPeer(peer, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn set_call_audio_route(&self, peer: PeerId, route_to_pc: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SetCallAudioRoute(peer, route_to_pc, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn set_mic_muted(&self, muted: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SetMicMuted(muted, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn set_call_volume(&self, volume: f32) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SetCallVolume(volume, tx))
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn set_active_call(&self, call: Option<ActiveCallInfo>) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(BtCmd::SetActiveCall(call, tx)).await;
+        let _ = rx.await;
+    }
+}

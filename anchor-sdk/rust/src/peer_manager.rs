@@ -479,6 +479,50 @@ impl PeerTable {
         )
     }
 
+    /// Install or remove a native Bluetooth link (HFP/A2DP/RFCOMM) on `TransportSlot::Bluetooth`
+    /// without disturbing any concurrent QUIC session on `TransportSlot::Quic`.
+    /// Returns `Some((gen, connected))` only when the Bluetooth slot state actually changed.
+    pub fn set_bluetooth_link(
+        &mut self,
+        id: PeerId,
+        mac: [u8; 6],
+        connected: bool,
+        now_ms: u64,
+    ) -> Option<(SessionGen, bool)> {
+        let entry = self.peers.get_mut(&id)?;
+        if entry.trust != TrustState::Trusted {
+            return None;
+        }
+        entry.merge_address(
+            PeerEndpoint::BluetoothRfcomm { mac, channel: 1 },
+            LinkKind::Bluetooth,
+            now_ms,
+        );
+        if connected {
+            if entry.active_links.contains_key(&TransportSlot::Bluetooth) {
+                return None;
+            }
+            self.next_gen = self.next_gen.saturating_add(1);
+            let generation = SessionGen(self.next_gen);
+            entry.active_links.insert(
+                TransportSlot::Bluetooth,
+                ActiveSlot {
+                    generation,
+                    direction: DialDirection::Outbound,
+                    link: LinkKind::Bluetooth,
+                    session: None,
+                },
+            );
+            Some((generation, true))
+        } else {
+            let removed = entry.active_links.remove(&TransportSlot::Bluetooth)?;
+            if entry.active_links.is_empty() {
+                entry.endpoints.clear();
+            }
+            Some((removed.generation, false))
+        }
+    }
+
     /// Mark a link disconnected. Returns `true` only if `generation` matches an
     /// active link slot (stale disconnect callbacks are ignored).
     pub fn mark_disconnected(&mut self, id: PeerId, generation: SessionGen) -> bool {
@@ -649,6 +693,12 @@ enum ActorCmd {
     SessionDisconnected {
         peer: PeerId,
         generation: SessionGen,
+    },
+    SetBluetoothLink {
+        peer: PeerId,
+        mac: [u8; 6],
+        connected: bool,
+        reply: oneshot::Sender<bool>,
     },
     Shutdown,
 }
@@ -853,6 +903,27 @@ impl PeersHandle {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(ActorCmd::Unpair(peer, tx))
+            .await
+            .map_err(|_| PeerError::Closed)?;
+        rx.await.map_err(|_| PeerError::Closed)
+    }
+
+    /// Update a trusted peer's native Bluetooth link slot (`TransportSlot::Bluetooth`)
+    /// without disturbing any concurrent QUIC session.
+    pub async fn set_bluetooth_link(
+        &self,
+        peer: PeerId,
+        mac: [u8; 6],
+        connected: bool,
+    ) -> Result<bool, PeerError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCmd::SetBluetoothLink {
+                peer,
+                mac,
+                connected,
+                reply: tx,
+            })
             .await
             .map_err(|_| PeerError::Closed)?;
         rx.await.map_err(|_| PeerError::Closed)
@@ -1286,6 +1357,31 @@ async fn run_actor(
                     let _ = state_tx.send(table.snapshots());
                     let _ = events_tx.send(PeerEvent::Disconnected { peer, generation });
                 }
+            }
+            ActorCmd::SetBluetoothLink {
+                peer,
+                mac,
+                connected,
+                reply,
+            } => {
+                let changed = if let Some((generation, is_connected)) =
+                    table.set_bluetooth_link(peer, mac, connected, now_unix_ms())
+                {
+                    let _ = state_tx.send(table.snapshots());
+                    if is_connected {
+                        let _ = events_tx.send(PeerEvent::Connected {
+                            peer,
+                            generation,
+                            link: LinkKind::Bluetooth,
+                        });
+                    } else {
+                        let _ = events_tx.send(PeerEvent::Disconnected { peer, generation });
+                    }
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.send(changed);
             }
             ActorCmd::Shutdown => {
                 endpoint.close();

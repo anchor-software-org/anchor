@@ -230,6 +230,7 @@ impl AnchorApp {
         let mut media_watch = core.media.watch();
         let mut commands_watch = core.commands.watch();
         let mut themes_watch = core.themes.watch();
+        let mut bluetooth_watch = core.bluetooth.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
@@ -254,6 +255,7 @@ impl AnchorApp {
                     res = media_watch.changed() => { if res.is_err() { break; } None },
                     res = commands_watch.changed() => { if res.is_err() { break; } None },
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
+                    res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
@@ -1623,6 +1625,189 @@ impl AnchorApp {
                                 },
                             ),
                     )
+                    // Bluetooth Link & HFP Call Audio card
+                    .child({
+                        let bt_state = self.core.bluetooth.state();
+                        let bound_dev = bt_state.device_for_peer(peer_id).cloned();
+                        let hfp_active = bt_state.call_audio.hfp_active;
+                        let mic_muted = bt_state.call_audio.mic_muted;
+                        let vol_pct = (bt_state.call_audio.call_volume * 100.0).round() as u32;
+                        let bt_connected = bound_dev.as_ref().is_some_and(|d| d.connected);
+                        let status_line = if !bt_state.adapter.available {
+                            "No Bluetooth adapter detected".to_string()
+                        } else if bt_state.adapter.soft_blocked {
+                            "Bluetooth adapter is soft-blocked".to_string()
+                        } else if !bt_state.adapter.powered {
+                            "Bluetooth adapter is powered off".to_string()
+                        } else if let Some(ref dev) = bound_dev {
+                            if dev.connected {
+                                if hfp_active {
+                                    format!("{} · Call audio active on PC · Vol {}%", dev.name, vol_pct)
+                                } else if dev.supports_hfp() {
+                                    format!("{} · Connected · HFP call audio ready", dev.name)
+                                } else {
+                                    format!("{} · Connected", dev.name)
+                                }
+                            } else {
+                                format!("{} · Paired (disconnected)", dev.name)
+                            }
+                        } else {
+                            "Not linked to a paired Bluetooth device".to_string()
+                        };
+                        let paired_candidates: Vec<_> = bt_state
+                            .devices
+                            .iter()
+                            .filter(|d| d.paired)
+                            .take(4)
+                            .cloned()
+                            .collect();
+
+                        div()
+                            .p(px(12.0))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if bt_connected {
+                                theme::green()
+                            } else {
+                                theme::border()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme::splash())
+                                                    .child("Bluetooth & Call Audio"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme::rock_highlight())
+                                                    .child(status_line),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(
+                                                bt_state.adapter.available
+                                                    && !bt_state.adapter.powered
+                                                    && !bt_state.adapter.soft_blocked,
+                                                |el| {
+                                                    el.child(
+                                                        primary_btn("bt-power-on", "Turn on BT")
+                                                            .on_click(cx.listener(|this, _, _, _| {
+                                                                let bt = this.core.bluetooth.clone();
+                                                                this.rt.spawn(async move {
+                                                                    let _ = bt.set_powered(true).await;
+                                                                });
+                                                            })),
+                                                    )
+                                                },
+                                            )
+                                            .when(bound_dev.is_some() && bt_state.adapter.powered, |el| {
+                                                el.child(if bt_connected {
+                                                    quiet_btn("bt-disc", "Disconnect BT")
+                                                        .on_click(cx.listener(move |this, _, _, _| {
+                                                            let bt = this.core.bluetooth.clone();
+                                                            this.rt.spawn(async move {
+                                                                let _ = bt.disconnect_peer(peer_id).await;
+                                                            });
+                                                        }))
+                                                        .into_any_element()
+                                                } else {
+                                                    primary_btn("bt-conn", "Connect BT")
+                                                        .on_click(cx.listener(move |this, _, _, _| {
+                                                            let bt = this.core.bluetooth.clone();
+                                                            this.rt.spawn(async move {
+                                                                let _ = bt.connect_peer(peer_id).await;
+                                                            });
+                                                        }))
+                                                        .into_any_element()
+                                                })
+                                            })
+                                            .when(bt_connected, |el| {
+                                                el.child(
+                                                    seg_btn(
+                                                        "bt-hfp-route",
+                                                        if hfp_active {
+                                                            "Call audio: PC"
+                                                        } else {
+                                                            "Route call audio"
+                                                        },
+                                                        hfp_active,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        let bt = this.core.bluetooth.clone();
+                                                        this.rt.spawn(async move {
+                                                            let _ = bt
+                                                                .set_call_audio_route(peer_id, !hfp_active)
+                                                                .await;
+                                                        });
+                                                    })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        "bt-mic-mute",
+                                                        if mic_muted { "Mic muted" } else { "Mute mic" },
+                                                        mic_muted,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        let bt = this.core.bluetooth.clone();
+                                                        this.rt.spawn(async move {
+                                                            let _ = bt.set_mic_muted(!mic_muted).await;
+                                                        });
+                                                    })),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(bound_dev.is_none() && !paired_candidates.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::rock())
+                                                .child("Link paired device:"),
+                                        )
+                                        .children(paired_candidates.into_iter().map(|d| {
+                                            let mac = d.address;
+                                            quiet_btn(
+                                                SharedString::from(format!(
+                                                    "bt-bind-{:02x}{:02x}",
+                                                    mac[4], mac[5]
+                                                )),
+                                                &d.name,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let bt = this.core.bluetooth.clone();
+                                                this.rt.spawn(async move {
+                                                    bt.bind_peer(peer_id, mac).await;
+                                                });
+                                            }))
+                                        })),
+                                )
+                            })
+                    })
                     // Flat list rows (Taskias style: 1px dividers, no outer box)
                     .child(
                         div()

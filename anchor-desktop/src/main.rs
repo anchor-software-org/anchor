@@ -136,43 +136,59 @@ fn main() {
 
     let core = {
         let _guard = rt.enter();
-        AnchorCore::start(CoreConfig {
-            endpoint: EndpointConfig {
-                bind_address: "0.0.0.0:5027".parse().unwrap(),
-                identity,
-                session_identity: SessionIdentity {
-                    node_id,
-                    display_name: display_name.clone(),
-                    device_kind: v2::DeviceKind::Desktop as i32,
-                    endpoints: vec![v2::EndpointAdvertisement {
-                        endpoint_id: "io.anchor.desktop".into(),
-                        capabilities: vec![
-                            device::advertisement(),
-                            screen::advertisement(),
-                            input::advertisement(),
-                            camera::advertisement(),
-                            clipboard::advertisement(),
-                            files::advertisement(),
-                            notifications::advertisement(),
-                            sms::advertisement(),
-                            media::advertisement(),
-                            commands::advertisement(),
-                        ],
-                    }],
+        AnchorCore::start_with_bluetooth(
+            CoreConfig {
+                endpoint: EndpointConfig {
+                    bind_address: "0.0.0.0:5027".parse().unwrap(),
+                    identity,
+                    session_identity: SessionIdentity {
+                        node_id,
+                        display_name: display_name.clone(),
+                        device_kind: v2::DeviceKind::Desktop as i32,
+                        endpoints: vec![v2::EndpointAdvertisement {
+                            endpoint_id: "io.anchor.desktop".into(),
+                            capabilities: vec![
+                                device::advertisement(),
+                                screen::advertisement(),
+                                input::advertisement(),
+                                camera::advertisement(),
+                                clipboard::advertisement(),
+                                files::advertisement(),
+                                notifications::advertisement(),
+                                sms::advertisement(),
+                                media::advertisement(),
+                                commands::advertisement(),
+                            ],
+                        }],
+                    },
                 },
+                shared_folder,
+                environment: EnvironmentCapabilities {
+                    compositor,
+                    screen_sharing: true,
+                    virtual_displays: has_sway,
+                    pointer_input: true,
+                    keyboard_input: true,
+                },
+                output_backend,
             },
-            shared_folder,
-            environment: EnvironmentCapabilities {
-                compositor,
-                screen_sharing: true,
-                virtual_displays: has_sway,
-                pointer_input: true,
-                keyboard_input: true,
-            },
-            output_backend,
-        })
+            Arc::new(anchor::platform::bluetooth::LinuxBluetoothBackend),
+        )
         .expect("start AnchorCore")
     };
+
+    // Periodically refresh BlueZ + PipeWire HFP/A2DP call audio state in the background.
+    {
+        let bt = core.bluetooth.clone();
+        rt.spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                bt.refresh().await;
+            }
+        });
+    }
 
     // Load persisted trusted peers from ~/.config/anchor/v2/trusted_peers.txt
     // and auto-save whenever trusted peers change (pairing approval or unpair).
