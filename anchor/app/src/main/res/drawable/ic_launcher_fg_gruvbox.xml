@@ -1,2 +1,2 @@
 <?xml version="1.0" encoding="utf-8"?>
-<inset xmlns:android="http://schemas.android.com/apk/res/android" android:inset="22%"><bitmap android:src="@drawable/anchor_logo" android:tint="#83A598" android:gravity="center" /></inset>
+<inset xmlns:android="http://schemas.android.com/apk/res/android" android:inset="30%"><bitmap android:src="@drawable/anchor_logo" android:tint="#83A598" android:gravity="fill" /></inset>

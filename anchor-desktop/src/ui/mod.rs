@@ -338,7 +338,7 @@ impl AnchorApp {
             items.push(PaletteItem {
                 icon: icons::IC_ANCHOR,
                 label: p.display_name.clone(),
-                hint: format!("{:?}", p.connection),
+                hint: connection_label(&p.connection).into(),
                 action: PaletteAction::SelectPeer(p.id),
             });
         }
@@ -1361,7 +1361,7 @@ impl AnchorApp {
                                     .text_size(px(12.0))
                                     .text_color(theme::rock_highlight())
                                     .child(if peer.active_links.is_empty() {
-                                        format!("{:?}", peer.connection)
+                                        connection_label(&peer.connection).to_string()
                                     } else {
                                         peer.active_links
                                             .iter()
@@ -1561,7 +1561,7 @@ impl AnchorApp {
                                 let id = s.id;
                                 list_row(
                                     format!("Display {}", s.output.0),
-                                    format!("{:?}", s.state),
+                                    display_state_label(&s.state),
                                     Some(
                                         quiet_btn(
                                             SharedString::from(format!("ov-stop-{}", id.0)),
@@ -1726,7 +1726,7 @@ impl AnchorApp {
                                     if s.state == DisplaySessionState::Live {
                                         "live".into()
                                     } else {
-                                        format!("{:?}", s.state)
+                                        display_state_label(&s.state)
                                     },
                                     Some(
                                         quiet_btn(
@@ -1784,7 +1784,7 @@ impl AnchorApp {
                                     if t.state == OperationState::Completed {
                                         "verified".into()
                                     } else {
-                                        format!("{:?}", t.state)
+                                        op_state_label(&t.state)
                                     },
                                     None,
                                 )
@@ -1800,7 +1800,7 @@ impl AnchorApp {
                     .loopback_device
                     .as_ref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "no v4l2loopback device detected".into());
+                    .unwrap_or_else(|| "Virtual webcam not ready".into());
                 div()
                     .flex()
                     .flex_col()
@@ -2256,7 +2256,7 @@ impl AnchorApp {
                                 .children(peer_runs.into_iter().rev().take(10).map(|run| {
                                     list_row(
                                         run.command_id,
-                                        format!("{:?}", run.state),
+                                        op_state_label(&run.state),
                                         None,
                                     )
                                 })),
@@ -2288,7 +2288,7 @@ impl AnchorApp {
                     div()
                         .text_size(px(13.0))
                         .text_color(theme::rock())
-                        .child("No paired or discovered peers yet. Listening on UDP 5027.")
+                        .child("No paired devices yet. Open Anchor on your phone to connect.")
                         .into_any_element()
                 } else {
                     div()
@@ -2579,7 +2579,7 @@ impl AnchorApp {
                                 let id = s.id;
                                 list_row(
                                     s.output.0,
-                                    format!("{:?}", s.state),
+                                    display_state_label(&s.state),
                                     Some(
                                         quiet_btn(
                                             SharedString::from(format!("g-stop-{}", id.0)),
@@ -2802,7 +2802,7 @@ impl AnchorApp {
                             .flex()
                             .flex_col()
                             .children(f.transfers.into_iter().map(|t| {
-                                list_row(t.file_name, format!("{:?}", t.state), None)
+                                list_row(t.file_name, op_state_label(&t.state), None)
                             }))
                             .into_any_element()
                     })
@@ -2850,7 +2850,7 @@ impl AnchorApp {
                                     ))
                                     .child(list_row(
                                         "Listen endpoint".into(),
-                                        format!("{} · anchor/2 QUIC", self.core.peers.local_addr()),
+                                        self.core.peers.local_addr().to_string(),
                                         None,
                                     ))
                                     .child(list_row(
@@ -2891,8 +2891,8 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
-                                        "LAN mDNS discovery".into(),
-                                        "_anchor._udp".into(),
+                                        "LAN discovery".into(),
+                                        "Find devices on local Wi-Fi".into(),
                                         Some(
                                             seg_btn("set-mdns", if s.mdns_discovery { "On" } else { "Off" }, s.mdns_discovery)
                                                 .on_click(cx.listener(|this, _, _, _| {
@@ -2904,8 +2904,8 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
-                                        "USB tether probe".into(),
-                                        "UDP 5028".into(),
+                                        "USB link discovery".into(),
+                                        "Find devices over USB tethering".into(),
                                         Some(
                                             seg_btn("set-usb", if s.usb_probe_discovery { "On" } else { "Off" }, s.usb_probe_discovery)
                                                 .on_click(cx.listener(|this, _, _, _| {
@@ -3036,7 +3036,7 @@ impl AnchorApp {
                                     .flex()
                                     .flex_col()
                                     .child(list_row(
-                                        "v4l2loopback auto-load".into(),
+                                        "Auto-create virtual webcam".into(),
                                         "/dev/video42".into(),
                                         Some(
                                             seg_btn("set-cam-auto", if s.camera_auto_load { "On" } else { "Off" }, s.camera_auto_load)
@@ -3673,6 +3673,34 @@ fn seg_btn(
         .cursor_pointer()
         .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
         .child(label.to_string())
+}
+
+fn connection_label(state: &PeerConnectionState) -> &'static str {
+    match state {
+        PeerConnectionState::Connected { .. } => "Connected",
+        PeerConnectionState::Connecting => "Connecting…",
+        PeerConnectionState::Offline | PeerConnectionState::Disconnected => "Offline",
+    }
+}
+
+fn display_state_label(state: &DisplaySessionState) -> String {
+    match state {
+        DisplaySessionState::Starting => "Starting…".into(),
+        DisplaySessionState::Live => "Live".into(),
+        DisplaySessionState::Disconnected => "Disconnected".into(),
+        DisplaySessionState::Error(e) => format!("Error: {e}"),
+    }
+}
+
+fn op_state_label(state: &OperationState) -> String {
+    match state {
+        OperationState::Queued => "Queued".into(),
+        OperationState::Sent => "Sending…".into(),
+        OperationState::Accepted => "Running…".into(),
+        OperationState::Completed => "Done".into(),
+        OperationState::OutcomeUnknown => "Disconnected (status unknown)".into(),
+        OperationState::Failed { reason } => format!("Failed: {reason}"),
+    }
 }
 
 fn link_label(kind: &LinkKind) -> &'static str {
