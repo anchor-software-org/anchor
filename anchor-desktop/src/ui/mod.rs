@@ -2319,21 +2319,40 @@ impl AnchorApp {
                                             peer.connection,
                                             PeerConnectionState::Connected { .. }
                                         );
-                                        let caps_count: usize = peer
-                                            .endpoints
-                                            .iter()
-                                            .map(|e| e.capabilities.len())
-                                            .sum();
-                                        let meta = if peer.active_links.is_empty() {
-                                            format!("{:?} · {caps_count} caps", peer.connection)
+                                        let battery_suffix = self
+                                            .core
+                                            .display
+                                            .state()
+                                            .peer_displays
+                                            .get(&id)
+                                            .filter(|d| d.battery_percent > 0)
+                                            .map(|d| {
+                                                if d.charging {
+                                                    format!(" · {}% charging", d.battery_percent)
+                                                } else {
+                                                    format!(" · {}%", d.battery_percent)
+                                                }
+                                            })
+                                            .unwrap_or_default();
+                                        let meta = if connected {
+                                            if peer.active_links.is_empty() {
+                                                format!("Connected{battery_suffix}")
+                                            } else {
+                                                let links = peer
+                                                    .active_links
+                                                    .iter()
+                                                    .map(link_label)
+                                                    .collect::<Vec<_>>()
+                                                    .join(" + ");
+                                                format!("Connected · {links}{battery_suffix}")
+                                            }
+                                        } else if matches!(
+                                            peer.connection,
+                                            PeerConnectionState::Connecting
+                                        ) {
+                                            "Connecting…".to_string()
                                         } else {
-                                            let links = peer
-                                                .active_links
-                                                .iter()
-                                                .map(link_label)
-                                                .collect::<Vec<_>>()
-                                                .join(" + ");
-                                            format!("{links} · {caps_count} caps")
+                                            "Offline".to_string()
                                         };
                                         let name = if peer.display_name.is_empty() {
                                             format!("Device {:02x}{:02x}", id.0[0], id.0[1])
