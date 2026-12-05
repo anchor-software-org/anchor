@@ -212,8 +212,6 @@ pub struct AnchorApp {
     cmd_name_draft: String,
     cmd_shell_draft: String,
     cmd_detach_draft: bool,
-    debug_viewer_open: bool,
-    debug_channel_filter: Option<&'static str>,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
     themes_panel: gpui::Entity<themes_view::ThemesPanel>,
 }
