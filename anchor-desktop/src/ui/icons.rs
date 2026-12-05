@@ -3,9 +3,43 @@
 //! All SVGs are compiled into the binary via `include_bytes!` so desktop release
 //! builds and AppImages have zero runtime filesystem dependency.
 
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
-use gpui::{AssetSource, Result, Rgba, SharedString, Styled, Svg, px, svg};
+use gpui::{
+    AnyElement, AssetSource, Image, ImageFormat, Img, IntoElement, Result, Rgba, SharedString,
+    Styled, StyledImage, Svg, img, px, svg,
+};
+
+static ANCHOR_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+
+/// Your one canonical Anchor logo (`assets/anchor_logo_transparent.png`, 800×800 RGBA), cached once.
+pub fn anchor_logo(size: f32) -> Img {
+    let data = ANCHOR_LOGO_IMAGE
+        .get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/anchor_logo_transparent.png").to_vec(),
+            ))
+        })
+        .clone();
+    img(data)
+        .w(px(size))
+        .h(px(size))
+        .object_fit(gpui::ObjectFit::Contain)
+        .flex_none()
+}
+
+/// Renders `anchor_logo` when `path == IC_ANCHOR`, or a tinted Zed-style SVG otherwise.
+pub fn icon_el(path: &'static str, size: f32, color: Rgba) -> AnyElement {
+    if path == IC_ANCHOR {
+        anchor_logo(size).into_any_element()
+    } else {
+        icon(path, size, color).into_any_element()
+    }
+}
 
 pub const IC_ANCHOR: &str = "icons/ic_anchor.svg";
 pub const IC_ARROW_BACK: &str = "icons/ic_arrow_back.svg";

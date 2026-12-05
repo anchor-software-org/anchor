@@ -210,6 +210,7 @@ pub struct AnchorApp {
     active_input: ActiveInput,
     cmd_name_draft: String,
     cmd_shell_draft: String,
+    cmd_detach_draft: bool,
     debug_viewer_open: bool,
     debug_channel_filter: Option<&'static str>,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
@@ -301,6 +302,7 @@ impl AnchorApp {
             active_input: ActiveInput::None,
             cmd_name_draft: String::new(),
             cmd_shell_draft: String::new(),
+            cmd_detach_draft: false,
             debug_viewer_open: false,
             debug_channel_filter: None,
             messages_panel,
@@ -864,10 +866,11 @@ impl AnchorApp {
             name: name.clone(),
             command: shell,
             description: String::new(),
-            detach: false,
+            detach: self.cmd_detach_draft,
         };
         self.cmd_name_draft.clear();
         self.cmd_shell_draft.clear();
+        self.cmd_detach_draft = false;
         self.active_input = ActiveInput::None;
         let commands = self.core.commands.clone();
         let system = self.core.system.clone();
@@ -1059,7 +1062,7 @@ impl AnchorApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(icons::icon(icons::IC_ANCHOR, 15.0, theme::app_icon()))
+                            .child(icons::anchor_logo(16.0))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -1097,7 +1100,7 @@ impl AnchorApp {
                                         this.route = Route::Global(view);
                                         cx.notify();
                                     }))
-                                    .child(icons::icon(view.icon_path(), 13.5, fg))
+                                    .child(icons::icon_el(view.icon_path(), 13.5, fg))
                                     .child(view.label())
                             })),
                     ),
@@ -1413,7 +1416,7 @@ impl AnchorApp {
                                 };
                                 cx.notify();
                             }))
-                            .child(icons::icon(t.icon_path(), 13.0, fg))
+                            .child(icons::icon_el(t.icon_path(), 13.0, fg))
                             .child(t.label())
                     })),
             )
@@ -1963,6 +1966,9 @@ impl AnchorApp {
                 let cstate = self.core.commands.state();
                 let name_focused = self.active_input == ActiveInput::CmdName;
                 let shell_focused = self.active_input == ActiveInput::CmdShell;
+                let peer_executes_commands =
+                    peer.device_kind != anchor_sdk::v2::DeviceKind::Phone as i32
+                        && peer.has_capability(commands::CAPABILITY_NAME, commands::CAPABILITY_MAJOR);
                 let peer_runs: Vec<_> = cstate
                     .runs
                     .into_iter()
@@ -2044,6 +2050,21 @@ impl AnchorApp {
                                         cx.notify();
                                     })),
                             )
+                            .child(
+                                seg_btn(
+                                    "cmd-detach-toggle",
+                                    if self.cmd_detach_draft {
+                                        "Detached (GUI)"
+                                    } else {
+                                        "Headless (capture)"
+                                    },
+                                    self.cmd_detach_draft,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cmd_detach_draft = !this.cmd_detach_draft;
+                                    cx.notify();
+                                })),
+                            )
                             .child(primary_btn("cmd-add-btn", "Add command").on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.submit_new_command(cx);
@@ -2068,36 +2089,46 @@ impl AnchorApp {
                                 let cmd_id_del = cmd.id.clone();
                                 let shell_local = cmd.command.clone();
                                 let name_local = cmd.name.clone();
+                                let subtitle = if cmd.detach {
+                                    format!("{} · detached", cmd.command)
+                                } else {
+                                    cmd.command
+                                };
                                 list_row(
                                     cmd.name,
-                                    cmd.command,
+                                    subtitle,
                                     Some(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(
-                                                primary_btn(
-                                                    SharedString::from(format!("cmd-run-{}", cmd.id)),
-                                                    "Run on peer",
+                                            .when(peer_executes_commands, |el| {
+                                                el.child(
+                                                    primary_btn(
+                                                        SharedString::from(format!(
+                                                            "cmd-run-{}",
+                                                            cmd.id
+                                                        )),
+                                                        "Run on peer",
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        let c = this.core.commands.clone();
+                                                        let sys = this.core.system.clone();
+                                                        let id = cmd_id_run.clone();
+                                                        this.rt.spawn(async move {
+                                                            match c.run_remote(peer_id, &id).await {
+                                                                Ok(op) => sys.push_log(format!(
+                                                                    "dispatched remote command '{id}' (op={})",
+                                                                    op.0
+                                                                )),
+                                                                Err(err) => sys.push_log(format!(
+                                                                    "remote command '{id}' failed: {err}"
+                                                                )),
+                                                            }
+                                                        });
+                                                    })),
                                                 )
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    let c = this.core.commands.clone();
-                                                    let sys = this.core.system.clone();
-                                                    let id = cmd_id_run.clone();
-                                                    this.rt.spawn(async move {
-                                                        match c.run_remote(peer_id, &id).await {
-                                                            Ok(op) => sys.push_log(format!(
-                                                                "dispatched remote command '{id}' (op={})",
-                                                                op.0
-                                                            )),
-                                                            Err(err) => sys.push_log(format!(
-                                                                "remote command '{id}' failed: {err}"
-                                                            )),
-                                                        }
-                                                    });
-                                                })),
-                                            )
+                                            })
                                             .child(
                                                 quiet_btn(
                                                     SharedString::from(format!("cmd-loc-{}", cmd.id)),
@@ -3389,7 +3420,7 @@ impl AnchorApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(icons::icon(
+                                            .child(icons::icon_el(
                                                 item.icon,
                                                 14.0,
                                                 if is_sel {

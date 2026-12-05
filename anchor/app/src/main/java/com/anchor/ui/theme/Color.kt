@@ -57,6 +57,7 @@ object ActiveAnchorPalette {
         } else {
             lerp(parsedBg, parsedMuted, 0.62f)
         }
+        LauncherIconManager.scheduleForTheme(config)
     }
 }
 

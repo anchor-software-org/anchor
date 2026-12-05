@@ -170,6 +170,11 @@ class MainActivity : ComponentActivity() {
         setContent { AnchorTheme { AnchorApp(pendingScreen) } }
     }
 
+    override fun onStop() {
+        super.onStop()
+        com.anchor.ui.theme.LauncherIconManager.applyPendingIfNeeded(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
