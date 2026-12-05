@@ -302,8 +302,6 @@ impl AnchorApp {
             cmd_name_draft: String::new(),
             cmd_shell_draft: String::new(),
             cmd_detach_draft: false,
-            debug_viewer_open: false,
-            debug_channel_filter: None,
             messages_panel,
             themes_panel,
         }
@@ -3101,201 +3099,6 @@ impl AnchorApp {
                                     )),
                             ),
                     )
-                    // 4. Protocol Debug Viewer (packets, channels, capabilities; excludes video frame spam)
-                    .child({
-                        let open = self.debug_viewer_open;
-                        let filter = self.debug_channel_filter;
-                        let total = sys.wire_trace.len();
-                        let rows: Vec<_> = sys
-                            .wire_trace
-                            .iter()
-                            .rev()
-                            .filter(|e| filter.is_none_or(|ch| e.channel == ch))
-                            .take(60)
-                            .cloned()
-                            .collect();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(section_subhead("Protocol Debug Viewer"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .when(open, |el| {
-                                                el.child(
-                                                    seg_btn("dbg-ch-all", "All", filter.is_none())
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.debug_channel_filter = None;
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .child(
-                                                    seg_btn(
-                                                        "dbg-ch-ctrl",
-                                                        "Control",
-                                                        filter == Some("control"),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.debug_channel_filter = Some("control");
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    seg_btn(
-                                                        "dbg-ch-dg",
-                                                        "Datagram",
-                                                        filter == Some("datagram"),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.debug_channel_filter =
-                                                            Some("datagram");
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    seg_btn(
-                                                        "dbg-ch-sess",
-                                                        "Session",
-                                                        filter == Some("session"),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.debug_channel_filter = Some("session");
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                                .child(
-                                                    quiet_btn("dbg-clear", "Clear").on_click(
-                                                        cx.listener(|this, _, _, _| {
-                                                            this.core.system.clear_wire_trace();
-                                                        }),
-                                                    ),
-                                                )
-                                            })
-                                            .child(
-                                                seg_btn(
-                                                    "dbg-toggle",
-                                                    if open {
-                                                        "Hide"
-                                                    } else {
-                                                        "Show packets"
-                                                    },
-                                                    open,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.debug_viewer_open =
-                                                        !this.debug_viewer_open;
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    ),
-                            )
-                            .when(!open, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(theme::rock())
-                                        .child(format!(
-                                            "{total} control/capability events captured (video frame datagrams excluded)."
-                                        )),
-                                )
-                            })
-                            .when(open, |el| {
-                                el.child(
-                                    div()
-                                        .border_1()
-                                        .border_color(theme::border())
-                                        .bg(theme::ink())
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(5.0))
-                                                .bg(theme::surface())
-                                                .border_b_1()
-                                                .border_color(theme::border())
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .font_family("IBM Plex Mono")
-                                                .text_size(px(10.5))
-                                                .text_color(theme::rock())
-                                                .child(div().w(px(34.0)).child("DIR"))
-                                                .child(div().w(px(74.0)).child("CHANNEL"))
-                                                .child(div().w(px(165.0)).child("CAPABILITY"))
-                                                .child(div().w(px(150.0)).child("TYPE"))
-                                                .child(div().w(px(56.0)).child("SIZE"))
-                                                .child(div().flex_1().child("DETAIL")),
-                                        )
-                                        .children(rows.into_iter().map(|e| {
-                                            let is_in = e.direction == anchor_core::WireDirection::In;
-                                            let size_str = if e.bytes == 0 {
-                                                "—".to_string()
-                                            } else {
-                                                format!("{} B", e.bytes)
-                                            };
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .border_b_1()
-                                                .border_color(theme::border())
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .font_family("IBM Plex Mono")
-                                                .text_size(px(11.0))
-                                                .child(
-                                                    div()
-                                                        .w(px(34.0))
-                                                        .text_color(if is_in {
-                                                            theme::green()
-                                                        } else {
-                                                            theme::sky()
-                                                        })
-                                                        .child(if is_in { "IN" } else { "OUT" }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(74.0))
-                                                        .text_color(theme::rock_highlight())
-                                                        .child(e.channel),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(165.0))
-                                                        .text_color(theme::sky())
-                                                        .child(e.capability),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(150.0))
-                                                        .text_color(theme::splash())
-                                                        .child(e.packet_type),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(56.0))
-                                                        .text_color(theme::rock())
-                                                        .child(size_str),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_color(theme::rock_highlight())
-                                                        .child(e.summary),
-                                                )
-                                        })),
-                                )
-                            })
-                    })
                     .into_any_element()
             }
             GlobalView::System => {
@@ -3415,6 +3218,7 @@ impl AnchorApp {
         div()
             .flex_1()
             .h_full()
+            .min_h_0()
             .px(px(28.0))
             .py(px(18.0))
             .bg(theme::ink())
@@ -3424,12 +3228,20 @@ impl AnchorApp {
             .child(
                 div()
                     .pb(px(12.0))
+                    .flex_none()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.0))
                     .text_color(theme::splash())
                     .child(view.label()),
             )
-            .child(body)
+            .child(
+                div()
+                    .id("global-workspace-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
     }
 
     fn render_command_palette(
