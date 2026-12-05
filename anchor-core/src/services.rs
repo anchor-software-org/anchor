@@ -1659,6 +1659,7 @@ impl MediaHandle {
             title: track.title,
             artist: track.artist,
             album: track.album,
+            artwork_jpeg: track.artwork_jpeg,
             ..Default::default()
         });
         session

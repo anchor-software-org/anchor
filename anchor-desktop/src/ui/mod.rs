@@ -328,6 +328,67 @@ impl AnchorApp {
         cx.notify();
     }
 
+    /// Programmatically navigate to a view for automated mock gallery captures.
+    pub fn set_demo_scene(&mut self, scene: &str, peer_id: Option<PeerId>, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        match scene {
+            "devices" => self.route = Route::Global(GlobalView::Devices),
+            "display" => self.route = Route::Global(GlobalView::DisplayTopology),
+            "clipboard" => self.route = Route::Global(GlobalView::Clipboard),
+            "themes" => self.route = Route::Global(GlobalView::Themes),
+            "settings" => self.route = Route::Global(GlobalView::Settings),
+            "palette" => {
+                self.route = Route::Global(GlobalView::Devices);
+                self.palette_open = true;
+            }
+            "peer-overview" => {
+                if let Some(id) = peer_id {
+                    self.route = Route::Peer {
+                        id,
+                        tab: PeerTab::Overview,
+                    };
+                }
+            }
+            "peer-display" => {
+                if let Some(id) = peer_id {
+                    self.route = Route::Peer {
+                        id,
+                        tab: PeerTab::Display,
+                    };
+                }
+            }
+            "peer-messages" => {
+                if let Some(id) = peer_id {
+                    self.route = Route::Peer {
+                        id,
+                        tab: PeerTab::Messages,
+                    };
+                    self.messages_panel
+                        .update(cx, |panel, cx| panel.set_peer(id, cx));
+                }
+            }
+            "peer-media" => {
+                if let Some(id) = peer_id {
+                    self.route = Route::Peer {
+                        id,
+                        tab: PeerTab::Media,
+                    };
+                }
+            }
+            "peer-commands" => {
+                if let Some(id) = peer_id {
+                    self.route = Route::Peer {
+                        id,
+                        tab: PeerTab::Commands,
+                    };
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     fn palette_items(&self, peers: &[PeerSnapshot]) -> Vec<PaletteItem> {
         let mut items = Vec::new();
         for p in peers {

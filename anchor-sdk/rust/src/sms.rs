@@ -68,6 +68,12 @@ pub fn encode_conversation_list_request(v: ConversationListRequest) -> Vec<u8> {
 pub fn encode_attachment_request(v: AttachmentRequest) -> Vec<u8> {
     v.encode_to_vec()
 }
+pub fn encode_conversation_snapshot(v: ConversationSnapshot) -> Vec<u8> {
+    v.encode_to_vec()
+}
+pub fn encode_conversation_list(v: ConversationList) -> Vec<u8> {
+    v.encode_to_vec()
+}
 pub fn decode_conversation_snapshot(b: &[u8]) -> Result<ConversationSnapshot, prost::DecodeError> {
     ConversationSnapshot::decode(b)
 }
