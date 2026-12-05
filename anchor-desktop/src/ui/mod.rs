@@ -1893,20 +1893,13 @@ impl AnchorApp {
                         };
                         std::sync::Arc::new(gpui::Image::from_bytes(fmt, t.artwork_jpeg.clone()))
                     });
-                let surface_fade = theme::surface();
-                let surface_clear = gpui::Rgba {
-                    a: 0.0,
-                    ..surface_fade
-                };
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
                     .child(
                         div()
-                            .relative()
-                            .overflow_hidden()
-                            .min_h(px(88.0))
+                            .p(px(14.0))
                             .bg(theme::surface())
                             .border_1()
                             .border_color(if playing {
@@ -1914,40 +1907,35 @@ impl AnchorApp {
                             } else {
                                 theme::border()
                             })
-                            // Faded album art backdrop on the right behind the transport buttons
-                            .when_some(artwork_img, |el, art| {
-                                use gpui::StyledImage;
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .w(px(280.0))
-                                        .overflow_hidden()
-                                        .child(
-                                            gpui::img(art)
-                                                .size_full()
-                                                .object_fit(gpui::ObjectFit::Cover)
-                                                .opacity(0.35),
-                                        )
-                                        .child(
-                                            div().absolute().inset_0().bg(gpui::linear_gradient(
-                                                90.0,
-                                                gpui::linear_color_stop(surface_fade, 0.0),
-                                                gpui::linear_color_stop(surface_clear, 0.72),
-                                            )),
-                                        ),
-                                )
-                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
                             .child(
                                 div()
-                                    .relative()
-                                    .p(px(16.0))
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap(px(12.0))
+                                    .when_some(artwork_img, |el, art| {
+                                        use gpui::StyledImage;
+                                        el.child(
+                                            div()
+                                                .w(px(64.0))
+                                                .h(px(64.0))
+                                                .flex_none()
+                                                .overflow_hidden()
+                                                .border_1()
+                                                .border_color(theme::border())
+                                                .bg(theme::ink())
+                                                .child(
+                                                    gpui::img(art)
+                                                        .size_full()
+                                                        .object_fit(gpui::ObjectFit::Cover),
+                                                ),
+                                        )
+                                    })
                                     .child(match track {
                                         Some(t) => div()
                                             .flex_1()
@@ -1982,57 +1970,57 @@ impl AnchorApp {
                                             .text_color(theme::rock_highlight())
                                             .child("No active media reported from this peer.")
                                             .into_any_element(),
-                                    })
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(quiet_btn("med-prev", "Prev").on_click(
+                                        cx.listener(move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = m
+                                                    .send_command(
+                                                        peer_id,
+                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Previous,
+                                                    )
+                                                    .await;
+                                            });
+                                        }),
+                                    ))
                                     .child(
-                                        div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(quiet_btn("med-prev", "Prev").on_click(
-                                                cx.listener(move |this, _, _, _| {
-                                                    let m = this.core.media.clone();
-                                                    this.rt.spawn(async move {
-                                                        let _ = m
-                                                            .send_command(
-                                                                peer_id,
-                                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Previous,
-                                                            )
-                                                            .await;
-                                                    });
-                                                }),
-                                            ))
-                                            .child(
-                                                primary_btn(
-                                                    "med-toggle",
-                                                    if playing { "Pause" } else { "Play" },
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, _| {
-                                                    let m = this.core.media.clone();
-                                                    let kind = if playing {
-                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Pause
-                                                    } else {
-                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Play
-                                                    };
-                                                    this.rt.spawn(async move {
-                                                        let _ = m.send_command(peer_id, kind).await;
-                                                    });
-                                                })),
-                                            )
-                                            .child(quiet_btn("med-next", "Next").on_click(
-                                                cx.listener(move |this, _, _, _| {
-                                                    let m = this.core.media.clone();
-                                                    this.rt.spawn(async move {
-                                                        let _ = m
-                                                            .send_command(
-                                                                peer_id,
-                                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Next,
-                                                            )
-                                                            .await;
-                                                    });
-                                                }),
-                                            )),
-                                    ),
+                                        primary_btn(
+                                            "med-toggle",
+                                            if playing { "Pause" } else { "Play" },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            let kind = if playing {
+                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Pause
+                                            } else {
+                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Play
+                                            };
+                                            this.rt.spawn(async move {
+                                                let _ = m.send_command(peer_id, kind).await;
+                                            });
+                                        })),
+                                    )
+                                    .child(quiet_btn("med-next", "Next").on_click(
+                                        cx.listener(move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = m
+                                                    .send_command(
+                                                        peer_id,
+                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Next,
+                                                    )
+                                                    .await;
+                                            });
+                                        }),
+                                    )),
                             ),
                     )
                     .into_any_element()
