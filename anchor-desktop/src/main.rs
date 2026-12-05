@@ -1,4 +1,11 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anchor_core::{
     AnchorCore, CoreConfig, EnvironmentCapabilities, NotificationItem, OperationId,
@@ -9,14 +16,23 @@ use anchor_sdk::{
     SessionIdentity, TrustedPeer, camera, clipboard, commands, device, files, input, media,
     notifications, screen, sms, v2,
 };
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
 
 use anchor::{
-    platform::{clipboard as wl_clipboard, discovery, sway::SwayOutputBackend},
+    platform::{
+        AppCommand, clipboard as wl_clipboard, discovery,
+        single_instance::{self, SingleInstanceOutcome},
+        sway::SwayOutputBackend,
+        tray,
+    },
     ui::AnchorApp,
 };
+
+const APP_ID: &str = "io.anchor.desktop";
 
 fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32]) {
     let cert_path = config_dir.join("cert.pem");
@@ -42,11 +58,33 @@ fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32])
 }
 
 fn main() {
+    // Enforce single-instance desktop activation BEFORE binding UDP 5027.
+    let socket_path = single_instance::default_socket_path();
+    let mut instance_guard = match single_instance::acquire_or_activate(socket_path.clone()) {
+        Ok(SingleInstanceOutcome::ActivatedExisting) => {
+            eprintln!(
+                "[anchor] activated existing instance via {}",
+                socket_path.display()
+            );
+            return;
+        }
+        Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+        Err(err) => {
+            eprintln!("[anchor] warning: single-instance socket failed ({err}); continuing");
+            None
+        }
+    };
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build Tokio runtime");
     let rt_handle = rt.handle().clone();
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<AppCommand>();
+    if let Some(guard) = instance_guard.as_mut() {
+        guard.start_listener(cmd_tx.clone());
+    }
 
     let config_dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -188,7 +226,13 @@ fn main() {
                         let safe_id: String = item
                             .app_id
                             .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
                             .collect();
                         let icon_path = icon_dir.join(format!("{safe_id}.png"));
                         if fs::write(&icon_path, &item.app_icon_png).is_ok() {
@@ -201,29 +245,122 @@ fn main() {
         });
     }
 
+    // Spawn native Linux Wayland StatusNotifierItem system tray icon.
+    let tray_slot: Arc<tokio::sync::Mutex<Option<tray::TrayHandle>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    {
+        let tray_slot = tray_slot.clone();
+        let tray_tx = cmd_tx.clone();
+        rt.spawn(async move {
+            let handle = tray::spawn_tray(tray_tx).await;
+            *tray_slot.lock().await = Some(handle);
+        });
+    }
+
+    let window_hidden = Arc::new(AtomicBool::new(false));
+    let quitting = Arc::new(AtomicBool::new(false));
+
     Application::new().run(move |cx| {
         load_bundled_fonts(cx);
         let bounds = Bounds::centered(None, size(px(980.0), px(660.0)), cx);
         let core_clone = core.clone();
         let rt_clone = rt_handle.clone();
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_decorations: Some(gpui::WindowDecorations::Server),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Anchor".into()),
+        let hidden_for_close = window_hidden.clone();
+        let quitting_for_close = quitting.clone();
+
+        let window_handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(gpui::WindowDecorations::Server),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Anchor".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some(APP_ID.to_string()),
                     ..Default::default()
-                }),
-                app_id: Some("anchor".into()),
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.set_window_title("Anchor");
-                cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx))
-            },
-        )
-        .expect("open Anchor GPUI window");
+                },
+                move |window, cx| {
+                    window.set_window_title("Anchor");
+                    window.on_window_should_close(cx, move |window, _cx| {
+                        if quitting_for_close.load(Ordering::SeqCst) {
+                            return true;
+                        }
+                        hide_main_window(window, &hidden_for_close);
+                        false
+                    });
+                    cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx))
+                },
+            )
+            .expect("open Anchor GPUI window");
+
+        let hidden_for_cmd = window_hidden.clone();
+        let quitting_for_cmd = quitting.clone();
+        cx.spawn(async move |cx| {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    AppCommand::Show => {
+                        let _ = window_handle.update(cx, |_view, window, cx| {
+                            show_main_window(window, &hidden_for_cmd);
+                            cx.notify();
+                        });
+                    }
+                    AppCommand::Hide => {
+                        let _ = window_handle.update(cx, |_view, window, _cx| {
+                            hide_main_window(window, &hidden_for_cmd);
+                        });
+                    }
+                    AppCommand::ToggleVisibility => {
+                        let _ = window_handle.update(cx, |_view, window, cx| {
+                            if hidden_for_cmd.load(Ordering::SeqCst) {
+                                show_main_window(window, &hidden_for_cmd);
+                                cx.notify();
+                            } else {
+                                hide_main_window(window, &hidden_for_cmd);
+                            }
+                        });
+                    }
+                    AppCommand::Quit => {
+                        quitting_for_cmd.store(true, Ordering::SeqCst);
+                        let _ = cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     });
+
+    // Cleanly tear down the system tray and single-instance socket before exiting.
+    rt.block_on(async move {
+        if let Some(handle) = tray_slot.lock().await.take() {
+            handle.shutdown().await;
+        }
+    });
+    drop(instance_guard);
+}
+
+fn hide_main_window(window: &mut gpui::Window, hidden: &AtomicBool) {
+    hidden.store(true, Ordering::SeqCst);
+    window.minimize_window();
+    if std::env::var_os("SWAYSOCK").is_some() {
+        let _ = std::process::Command::new("swaymsg")
+            .args([format!(r#"[app_id="{APP_ID}"] move scratchpad"#)])
+            .spawn();
+    }
+}
+
+fn show_main_window(window: &mut gpui::Window, hidden: &AtomicBool) {
+    let was_hidden = hidden.swap(false, Ordering::SeqCst);
+    if std::env::var_os("SWAYSOCK").is_some() {
+        let cmd = if was_hidden {
+            format!(r#"[app_id="{APP_ID}"] scratchpad show; [app_id="{APP_ID}"] focus"#)
+        } else {
+            format!(r#"[app_id="{APP_ID}"] focus"#)
+        };
+        let _ = std::process::Command::new("swaymsg").arg(cmd).spawn();
+    }
+    window.activate_window();
 }
 
 fn load_bundled_fonts(cx: &gpui::App) {
