@@ -1344,6 +1344,7 @@ private fun SideboatScreen(
     val connectionState by viewModel.connectionState.collectAsState()
     val fps by viewModel.videoPlugin.fps.collectAsState()
     val isReceiving by viewModel.videoPlugin.isReceiving.collectAsState()
+    val streamStatus by viewModel.videoPlugin.streamStatus.collectAsState()
     val latencyMs by viewModel.latencyMs.collectAsState()
     val desktopBattery by viewModel.desktopBattery.collectAsState()
 
@@ -1392,22 +1393,48 @@ private fun SideboatScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceAround
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                StatItem(if (isReceiving) "$fps" else "--", "FPS", AnchorSky)
-                StatItem(if (latencyMs > 0) "${latencyMs}ms" else "--", "Latency", AnchorGreen)
-                // Desktop battery
-                val bat = desktopBattery
-                if (bat != null) {
-                    StatItem(
-                        "${bat.first}%",
-                        bat.second,
-                        when {
-                            bat.first <= 20 -> AnchorRed
-                            bat.first <= 50 -> NordLight2
-                            else -> AnchorGreen
-                        }
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatItem(if (isReceiving) "$fps" else "--", "FPS", AnchorSky)
+                    StatItem(if (latencyMs > 0) "${latencyMs}ms" else "--", "Latency", AnchorGreen)
+                    val bat = desktopBattery
+                    if (bat != null) {
+                        StatItem(
+                            "${bat.first}%",
+                            bat.second,
+                            when {
+                                bat.first <= 20 -> AnchorRed
+                                bat.first <= 50 -> NordLight2
+                                else -> AnchorGreen
+                            }
+                        )
+                    }
+                }
+                when (streamStatus) {
+                    "idle", "error" -> AnchorPrimaryButton(
+                        onClick = { viewModel.videoPlugin.startStreaming() },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("Start", fontSize = 12.5.sp, fontWeight = FontWeight.Normal)
+                    }
+                    "streaming" -> AnchorDangerButton(
+                        onClick = { viewModel.videoPlugin.stopStreaming() },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("Stop", fontSize = 12.5.sp, fontWeight = FontWeight.Normal)
+                    }
+                    else -> AnchorQuietButton(
+                        onClick = {},
+                        enabled = false,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text("…", fontSize = 12.5.sp)
+                    }
                 }
             }
 
