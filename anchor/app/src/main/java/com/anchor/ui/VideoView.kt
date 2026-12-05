@@ -2,16 +2,15 @@ package com.anchor.ui
 
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +22,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -78,20 +80,25 @@ fun VideoSurface(
         )
 
         if (!isReceiving) {
-            val infiniteTransition = rememberInfiniteTransition(label = "anchorSpin")
-            val rotation by infiniteTransition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 2800, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
+            var targetRotation by remember { mutableFloatStateOf(0f) }
+            val rotation by animateFloatAsState(
+                targetValue = targetRotation,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessLow,
                 ),
-                label = "anchorRotation",
+                label = "anchorTapSpin",
             )
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(NordDark0, RectangleShape),
+                    .background(NordDark0, RectangleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        targetRotation += 360f
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
