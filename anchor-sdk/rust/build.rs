@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 fn main() {
     let protocol_root = PathBuf::from("../protocol");
-    let proto_root = protocol_root.join("anchor/v1");
+    let proto_root = protocol_root.join("anchor/v2");
     let mut protos = fs::read_dir(&proto_root)
         .expect("protocol source directory must exist")
         .map(|entry| entry.expect("protocol directory entry").path())

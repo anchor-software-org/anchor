@@ -1,28 +1,35 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
+import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
-import org.anchor.sdk.v1.CapabilityOpened
-import org.anchor.sdk.v1.ControlEnvelope
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.ProtocolVersion
-import org.anchor.sdk.v1.SessionHello
-import org.anchor.sdk.v1.SessionReady
-import org.anchor.sdk.v1.StreamOpen
-import org.anchor.sdk.v1.StreamOpened
+import org.anchor.sdk.v2.CapabilityClose
+import org.anchor.sdk.v2.CapabilityOpen
+import org.anchor.sdk.v2.CapabilityOpened
+import org.anchor.sdk.v2.CapabilityRecord
+import org.anchor.sdk.v2.ControlEnvelope
+import org.anchor.sdk.v2.DatagramFlowClose
+import org.anchor.sdk.v2.DatagramFlowOpen
+import org.anchor.sdk.v2.DatagramFlowOpened
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.NodeId
+import org.anchor.sdk.v2.PeerDisplayInfo
+import org.anchor.sdk.v2.Ping
+import org.anchor.sdk.v2.Pong
+import org.anchor.sdk.v2.ProtocolVersion
+import org.anchor.sdk.v2.SessionHello
+import org.anchor.sdk.v2.SessionReady
 
-private const val PROTOCOL_MAJOR = 1
-private const val PROTOCOL_MINOR = 0
+private const val PROTOCOL_MAJOR = AnchorProtocol.PROTOCOL_MAJOR
+private const val PROTOCOL_MINOR = AnchorProtocol.PROTOCOL_MINOR
 private const val NODE_ID_BYTES = 32
 private const val MAX_CONTROL_RECORD_BYTES = 1024 * 1024
-// One max-size frame is ~8007 fragments; 8192 absorbs a full burst while
-// bounding how much stale media can accumulate behind a stalled consumer.
 private const val MAX_QUEUED_DATAGRAMS = 8192
 private val CONTROL_MAGIC = byteArrayOf('A'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'R'.code.toByte())
 
@@ -39,8 +46,8 @@ data class SessionIdentity(
 
     internal fun hello(): SessionHello = SessionHello.newBuilder()
         .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(PROTOCOL_MAJOR).setMinor(PROTOCOL_MINOR))
-        .setNodeId(org.anchor.sdk.v1.NodeId.newBuilder().setValue(ByteString.copyFrom(nodeId)))
-        .setDisplay(org.anchor.sdk.v1.PeerDisplayInfo.newBuilder().setDisplayName(displayName).setDeviceKindValue(deviceKindValue))
+        .setNodeId(NodeId.newBuilder().setValue(ByteString.copyFrom(nodeId)))
+        .setDisplay(PeerDisplayInfo.newBuilder().setDisplayName(displayName).setDeviceKindValue(deviceKindValue))
         .addAllEndpoints(endpoints)
         .build()
 }
@@ -63,9 +70,6 @@ sealed interface AnchorSessionEvent {
     data class CapabilityOpened(val responseTo: Long, val capabilitySessionId: Long) : AnchorSessionEvent
     data class CapabilityClosed(val capabilitySessionId: Long, val reasonValue: Int) : AnchorSessionEvent
     data class CapabilityRecord(val capabilitySessionId: Long, val typeUrl: String, val payload: ByteArray) : AnchorSessionEvent
-    data class StreamOpenRequested(val requestId: Long, val quicStreamId: Long, val capabilitySessionId: Long, val payloadTypeUrl: String) : AnchorSessionEvent
-    data class StreamOpened(val responseTo: Long, val quicStreamId: Long) : AnchorSessionEvent
-    data class StreamClosed(val quicStreamId: Long) : AnchorSessionEvent
     data class DatagramFlowOpenRequested(
         val requestId: Long,
         val capabilitySessionId: Long,
@@ -80,40 +84,41 @@ sealed interface AnchorSessionEvent {
     data class SessionClosed(val reasonValue: Int) : AnchorSessionEvent
 }
 
+data class AcceptedAnchorStream(
+    val capabilitySessionId: Long,
+    val payloadTypeUrl: String,
+    val stream: AnchorStream,
+)
+
 class AnchorSessionException(message: String) : Exception(message)
 
-/** An authenticated, protocol-ready session over the byte-oriented QUIC API. */
+/** Symmetric Anchor v2 session supporting both outbound connect and inbound accept. */
 class AnchorSession private constructor(
     internal val transport: QuicTransport,
     internal val controlStreamId: Long,
+    private val localIdentity: SessionIdentity,
     val peer: SessionPeer,
     private val framer: ControlFramer,
+    initialId: Long,
 ) : AutoCloseable {
     private val queuedEvents = ArrayDeque<AnchorSessionEvent>()
     private val queuedStreamData = mutableMapOf<Long, ArrayDeque<AnchorStreamData>>()
-    /* Inbound datagrams route to per-flow queues by the ANFR flow ID, like
-     * the Rust dispatcher — a single shared queue would let one flow's
-     * reader consume another flow's datagrams and drop them as header
-     * mismatches, which is silent cross-flow media loss. */
+    private val inboundStreamBuffers = mutableMapOf<Long, ByteArrayOutputStream>()
+    private val acceptedInboundStreams = ArrayDeque<AcceptedAnchorStream>()
+    private val knownDataStreams = mutableSetOf<Long>()
     private val queuedDatagrams = mutableMapOf<Long, ArrayDeque<ByteArray>>()
     private val datagramRoutes = mutableSetOf<Long>()
-    /* Queue containers and their counters share one lock. This makes a
-     * snapshot describe a real state rather than a mixture of two moments. */
     private val queueLock = Any()
     private val eventQueueAccounting = QueueAccounting()
     private val streamQueueAccounting = QueueAccounting()
     private val datagramQueueAccounting = QueueAccounting()
     private var droppedDatagrams = 0L
     private val pollMutex = Mutex()
-    // A session has one control stream, but capability operations and the
-    // SDK event router may wait on it concurrently. Serialize reads and queue
-    // unrelated events so a response (especially StreamOpened) cannot be
-    // consumed by the wrong coroutine.
     private val eventMutex = Mutex()
     private val sendMutex = Mutex()
-    private var nextRequestId = 1L
-    private var nextCapabilityId = 1L
-    private var nextFlowId = 1L
+    private var nextRequestId = initialId
+    private var nextCapabilityId = initialId
+    private var nextFlowId = initialId
     private var closedReason: Int? = null
     private val capabilities = mutableMapOf<Long, CapabilityState>()
     private val finishedStreams = mutableSetOf<Long>()
@@ -125,9 +130,7 @@ class AnchorSession private constructor(
         var open: Boolean,
     )
 
-    suspend fun nextEvent(): AnchorSessionEvent {
-        return readEvent()
-    }
+    suspend fun nextEvent(): AnchorSessionEvent = readEvent()
 
     suspend fun openCapability(endpointId: String, capabilityName: String, capabilityMajor: Int): AnchorCapability {
         val advertisement = peer.endpoints.firstOrNull { it.endpointId == endpointId }
@@ -136,9 +139,11 @@ class AnchorSession private constructor(
         val sessionId = allocateCapabilityId()
         val requestId = allocateRequestId()
         send(requestId, ControlEnvelope.newBuilder().setCapabilityOpen(
-            org.anchor.sdk.v1.CapabilityOpen.newBuilder()
-                .setCapabilitySessionId(sessionId).setEndpointId(endpointId)
-                .setCapabilityName(capabilityName).setCapabilityMajor(capabilityMajor),
+            CapabilityOpen.newBuilder()
+                .setCapabilitySessionId(sessionId)
+                .setEndpointId(endpointId)
+                .setCapabilityName(capabilityName)
+                .setCapabilityMajor(capabilityMajor),
         ).build())
         val deferred = ArrayDeque<AnchorSessionEvent>()
         while (true) {
@@ -157,84 +162,98 @@ class AnchorSession private constructor(
         }
     }
 
+    /** Approve an incoming capability open request and register its advertised type URLs. */
+    suspend fun acceptCapability(
+        requestId: Long,
+        capabilitySessionId: Long,
+        endpointId: String,
+        capabilityName: String,
+        capabilityMajor: Int,
+    ): AnchorCapability {
+        val advertisement = localIdentity.endpoints.firstOrNull { it.endpointId == endpointId }
+            ?.capabilitiesList?.firstOrNull { it.name == capabilityName && it.major == capabilityMajor }
+            ?: throw AnchorSessionException("local endpoint does not advertise $capabilityName@$capabilityMajor")
+        capabilities[capabilitySessionId] = CapabilityState(
+            advertisement.recordTypeUrlsList,
+            advertisement.supportsDatagrams,
+            true,
+        )
+        sendResponse(requestId, ControlEnvelope.newBuilder().setCapabilityOpened(
+            CapabilityOpened.newBuilder().setCapabilitySessionId(capabilitySessionId),
+        ).build())
+        return AnchorCapability(this, capabilitySessionId, advertisement.recordTypeUrlsList, advertisement.supportsDatagrams)
+    }
+
     suspend fun sendCapabilityOpened(requestId: Long, capabilitySessionId: Long) {
         sendResponse(requestId, ControlEnvelope.newBuilder().setCapabilityOpened(
             CapabilityOpened.newBuilder().setCapabilitySessionId(capabilitySessionId),
         ).build())
     }
 
-    suspend fun sendStreamOpened(requestId: Long, quicStreamId: Long) {
-        sendResponse(requestId, ControlEnvelope.newBuilder().setStreamOpened(
-            StreamOpened.newBuilder().setQuicStreamId(quicStreamId),
-        ).build())
-    }
-
-    /** Accept a peer-opened reliable stream after its capability policy check. */
-    suspend fun acceptStream(requestId: Long, quicStreamId: Long): AnchorStream {
-        sendStreamOpened(requestId, quicStreamId)
-        return AnchorStream(this, quicStreamId)
+    /** Accept the next peer-opened data stream whose in-band `StreamHeader` is valid. */
+    suspend fun acceptStream(): AcceptedAnchorStream {
+        var idlePolls = 0
+        while (true) {
+            synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
+            if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
+            val polled = pollMutex.withLock {
+                val events = transport.poll()
+                dispatch(events)
+                events.size
+            }
+            synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
+            if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
+            if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
+        }
     }
 
     suspend fun sendCapabilityClosed(capabilitySessionId: Long, reasonValue: Int) {
+        capabilities[capabilitySessionId]?.open = false
         send(0, ControlEnvelope.newBuilder().setCapabilityClose(
-            org.anchor.sdk.v1.CapabilityClose.newBuilder()
-                .setCapabilitySessionId(capabilitySessionId).setReasonValue(reasonValue),
-        ).build())
-    }
-
-    suspend fun sendStreamClosed(quicStreamId: Long) {
-        send(0, ControlEnvelope.newBuilder().setStreamClose(
-            org.anchor.sdk.v1.StreamClose.newBuilder().setQuicStreamId(quicStreamId),
+            CapabilityClose.newBuilder()
+                .setCapabilitySessionId(capabilitySessionId)
+                .setReasonValue(reasonValue),
         ).build())
     }
 
     suspend fun sendDatagramFlowOpened(requestId: Long, flowId: Long) {
         sendResponse(requestId, ControlEnvelope.newBuilder().setDatagramFlowOpened(
-            org.anchor.sdk.v1.DatagramFlowOpened.newBuilder().setFlowId(flowId),
+            DatagramFlowOpened.newBuilder().setFlowId(flowId),
         ).build())
     }
 
     suspend fun sendDatagramFlowClosed(flowId: Long) {
         send(0, ControlEnvelope.newBuilder().setDatagramFlowClose(
-            org.anchor.sdk.v1.DatagramFlowClose.newBuilder().setFlowId(flowId),
+            DatagramFlowClose.newBuilder().setFlowId(flowId),
         ).build())
     }
 
     suspend fun sendPing(nonce: Long) {
-        send(0, ControlEnvelope.newBuilder().setPing(org.anchor.sdk.v1.Ping.newBuilder().setNonce(nonce)).build())
+        send(0, ControlEnvelope.newBuilder().setPing(Ping.newBuilder().setNonce(nonce)).build())
     }
 
     suspend fun sendPong(nonce: Long) {
-        send(0, ControlEnvelope.newBuilder().setPong(org.anchor.sdk.v1.Pong.newBuilder().setNonce(nonce)).build())
+        send(0, ControlEnvelope.newBuilder().setPong(Pong.newBuilder().setNonce(nonce)).build())
     }
 
     internal suspend fun sendRecord(sessionId: Long, typeUrl: String, payload: ByteArray) {
         requireCapability(sessionId, typeUrl, requiresDatagrams = false)
         send(0, ControlEnvelope.newBuilder().setCapabilityRecord(
-            org.anchor.sdk.v1.CapabilityRecord.newBuilder().setCapabilitySessionId(sessionId)
-                .setTypeUrl(typeUrl).setPayload(ByteString.copyFrom(payload)),
+            CapabilityRecord.newBuilder()
+                .setCapabilitySessionId(sessionId)
+                .setTypeUrl(typeUrl)
+                .setPayload(ByteString.copyFrom(payload)),
         ).build())
     }
 
-    internal suspend fun openStream(capabilitySessionId: Long, payloadTypeUrl: String): AnchorStream {
+    /** Open a 0-RTT data stream with an in-band `StreamHeader` prefix. */
+    internal fun openStream(capabilitySessionId: Long, payloadTypeUrl: String): AnchorStream {
         requireCapability(capabilitySessionId, payloadTypeUrl, requiresDatagrams = false)
         val streamId = transport.openBidirectionalStream()
-        val requestId = allocateRequestId()
-        send(requestId, ControlEnvelope.newBuilder().setStreamOpen(
-            StreamOpen.newBuilder().setQuicStreamId(streamId)
-                .setCapabilitySessionId(capabilitySessionId)
-                .setPayloadTypeUrl(payloadTypeUrl),
-        ).build())
-        val deferred = ArrayDeque<AnchorSessionEvent>()
-        while (true) {
-        when (val event = readEvent()) {
-                is AnchorSessionEvent.StreamOpened -> if (event.responseTo == requestId && event.quicStreamId == streamId) {
-                    restoreEvents(deferred)
-                    return AnchorStream(this, streamId)
-                } else deferred.addLast(event)
-                else -> deferred.addLast(event)
-            }
-        }
+        synchronized(queueLock) { knownDataStreams.add(streamId) }
+        val header = StreamHeaderFraming.encode(capabilitySessionId, payloadTypeUrl)
+        transport.sendStream(streamId, header, finish = false)
+        return AnchorStream(this, streamId)
     }
 
     fun sendDatagram(bytes: ByteArray) {
@@ -273,19 +292,10 @@ class AnchorSession private constructor(
             }
             takeQueuedStream(streamId)?.let { return it }
             if (closedReason != null) {
-                // MsQuic can report connection shutdown before its final
-                // stream-receive callback. Give one more poll cycle for that
-                // callback to enqueue the peer's last payload.
                 if (closeObserved) throw AnchorSessionException("QUIC transport closed")
                 closeObserved = true
             }
-            if (polled > 0) {
-                idlePolls = 0
-            } else if (++idlePolls < 32) {
-                yield()
-            } else {
-                delay(1)
-            }
+            if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
         }
     }
 
@@ -301,16 +311,7 @@ class AnchorSession private constructor(
             }
             takeQueuedDatagram(flowId)?.let { return it }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
-            // Media datagrams arrive in bursts microseconds apart — spin
-            // briefly so an in-flight burst is not delayed by a sleep, then
-            // nap while the transport is truly idle.
-            if (polled > 0) {
-                idlePolls = 0
-            } else if (++idlePolls < 32) {
-                yield()
-            } else {
-                delay(1)
-            }
+            if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
         }
     }
 
@@ -320,24 +321,9 @@ class AnchorSession private constructor(
                 is QuicEvent.StreamData -> if (event.streamId == controlStreamId) {
                     framer.feed(event.bytes)
                 } else {
-                    synchronized(queueLock) {
-                        if (finishedStreams.contains(event.streamId)) {
-                            invalidStreams.add(event.streamId)
-                        } else {
-                            queuedStreamData.getOrPut(event.streamId) { ArrayDeque() }
-                                .addLast(AnchorStreamData(event.bytes, event.finished))
-                            streamQueueAccounting.enqueue(event.bytes.size)
-                            if (event.finished) finishedStreams.add(event.streamId)
-                        }
-                    }
+                    handleDataStreamChunk(event)
                 }
                 is QuicEvent.Datagram -> synchronized(queueLock) {
-                    // Route by ANFR flow ID; datagrams for unregistered or
-                    // malformed packets are dropped as ordinary media loss.
-                    // Media datagrams are replaceable: an over-full queue
-                    // means the consumer is behind, so drop the oldest
-                    // rather than deliver stale video or grow memory without
-                    // bound. Mirrors the Rust dispatcher's per-flow channel.
                     val queue = VideoFrameProtocol.datagramFlowId(event.bytes)
                         ?.takeIf { it in datagramRoutes }
                         ?.let { queuedDatagrams.getOrPut(it) { ArrayDeque() } }
@@ -361,6 +347,52 @@ class AnchorSession private constructor(
         }
     }
 
+    private fun handleDataStreamChunk(event: QuicEvent.StreamData) {
+        synchronized(queueLock) {
+            if (finishedStreams.contains(event.streamId)) {
+                invalidStreams.add(event.streamId)
+                return
+            }
+            if (!knownDataStreams.contains(event.streamId)) {
+                // New peer-opened data stream: buffer until the in-band StreamHeader decodes.
+                val buf = inboundStreamBuffers.getOrPut(event.streamId) { ByteArrayOutputStream() }
+                buf.write(event.bytes)
+                val accumulated = buf.toByteArray()
+                val decoded = StreamHeaderFraming.decode(accumulated)
+                if (decoded == null) {
+                    if (event.finished) {
+                        inboundStreamBuffers.remove(event.streamId)
+                        invalidStreams.add(event.streamId)
+                    }
+                    return
+                }
+                inboundStreamBuffers.remove(event.streamId)
+                val (header, consumed) = decoded
+                requireCapability(header.capabilitySessionId, header.payloadTypeUrl, requiresDatagrams = false)
+                knownDataStreams.add(event.streamId)
+                acceptedInboundStreams.addLast(
+                    AcceptedAnchorStream(
+                        capabilitySessionId = header.capabilitySessionId,
+                        payloadTypeUrl = header.payloadTypeUrl,
+                        stream = AnchorStream(this, event.streamId),
+                    ),
+                )
+                val remainder = accumulated.copyOfRange(consumed, accumulated.size)
+                if (remainder.isNotEmpty() || event.finished) {
+                    queuedStreamData.getOrPut(event.streamId) { ArrayDeque() }
+                        .addLast(AnchorStreamData(remainder, event.finished))
+                    streamQueueAccounting.enqueue(remainder.size)
+                    if (event.finished) finishedStreams.add(event.streamId)
+                }
+                return
+            }
+            queuedStreamData.getOrPut(event.streamId) { ArrayDeque() }
+                .addLast(AnchorStreamData(event.bytes, event.finished))
+            streamQueueAccounting.enqueue(event.bytes.size)
+            if (event.finished) finishedStreams.add(event.streamId)
+        }
+    }
+
     internal suspend fun send(requestId: Long, envelope: ControlEnvelope) {
         sendMutex.withLock {
             val bytes = ControlFraming.encode(
@@ -379,9 +411,9 @@ class AnchorSession private constructor(
         }
     }
 
-    internal fun allocateRequestId(): Long = nextRequestId++.also { if (it == 0L) nextRequestId = 1L }
-    private fun allocateCapabilityId(): Long = nextCapabilityId++.also { if (it == 0L) nextCapabilityId = 1L }
-    internal fun allocateFlowId(): Long = nextFlowId++.also { if (it == 0L) nextFlowId = 1L }
+    internal fun allocateRequestId(): Long = nextRequestId.also { nextRequestId += 2 }
+    private fun allocateCapabilityId(): Long = nextCapabilityId.also { nextCapabilityId += 2 }
+    internal fun allocateFlowId(): Long = nextFlowId.also { nextFlowId += 2 }
 
     internal fun requireCapability(sessionId: Long, typeUrl: String, requiresDatagrams: Boolean) {
         val capability = capabilities[sessionId]
@@ -416,13 +448,7 @@ class AnchorSession private constructor(
         }
         return event
     }
-    /**
-     * Return an event to the session queue when an application-level reader
-     * observes an acknowledgement owned by another pending operation.
-     *
-     * Anchor itself uses this for the optional event router; applications
-     * normally only call [nextEvent].
-     */
+
     suspend fun queueEvent(event: AnchorSessionEvent) = eventMutex.withLock {
         synchronized(queueLock) {
             queuedEvents.addLast(event)
@@ -430,7 +456,6 @@ class AnchorSession private constructor(
         }
     }
 
-    /** Put events deferred while correlating a response back in wire order. */
     internal suspend fun restoreEvents(events: ArrayDeque<AnchorSessionEvent>) {
         if (events.isEmpty()) return
         eventMutex.withLock {
@@ -443,11 +468,6 @@ class AnchorSession private constructor(
         }
     }
 
-    /**
-     * Snapshot SDK-side queues without polling or changing delivery order.
-     * Stream bytes are counted here after the native event has crossed JNI;
-     * they remain queued until the corresponding stream reader consumes them.
-     */
     fun queueMetrics(): AnchorSessionQueueMetrics = synchronized(queueLock) {
         AnchorSessionQueueMetrics(
             eventQueueItems = eventQueueAccounting.currentItems,
@@ -468,7 +488,6 @@ class AnchorSession private constructor(
         )
     }
 
-    /** Native and SDK queue counters for diagnostics; does not poll or consume data. */
     fun transportMetrics(): QuicTransportMetrics = transport.metrics()
 
     private fun takeQueuedEvent(): AnchorSessionEvent? = synchronized(queueLock) {
@@ -489,7 +508,6 @@ class AnchorSession private constructor(
         }
     }
 
-    /** Register a datagram route before the open request so early datagrams queue. */
     internal fun registerDatagramFlow(flowId: Long) = synchronized(queueLock) {
         datagramRoutes.add(flowId)
     }
@@ -500,7 +518,13 @@ class AnchorSession private constructor(
     }
 
     companion object {
-        suspend fun connect(transport: QuicTransport, request: QuicConnectRequest, local: SessionIdentity, timeoutMs: Long = 5_000): AnchorSession = withContext(Dispatchers.IO) {
+        /** Outbound dialer handshake (allocates odd IDs: 1, 3, 5, ...). */
+        suspend fun connect(
+            transport: QuicTransport,
+            request: QuicConnectRequest,
+            local: SessionIdentity,
+            timeoutMs: Long = 5_000,
+        ): AnchorSession = withContext(Dispatchers.IO) {
             transport.connect(request)
             awaitConnected(transport, timeoutMs)
             val controlStream = transport.openBidirectionalStream()
@@ -509,8 +533,6 @@ class AnchorSession private constructor(
             val readyFrame = ControlFraming.encode(ControlEnvelope.newBuilder().setSessionReady(
                 SessionReady.newBuilder().setProtocolVersion(ProtocolVersion.newBuilder().setMajor(PROTOCOL_MAJOR).setMinor(PROTOCOL_MINOR)),
             ).build(), first = false)
-            // Keep the two handshake records in one QUIC write so every
-            // implementation observes the complete initial control batch.
             transport.sendStream(controlStream, helloFrame + readyFrame)
             val peerHello = awaitEnvelope(transport, controlStream, framer, timeoutMs)
             val peer = peerFromHello(peerHello)
@@ -520,7 +542,30 @@ class AnchorSession private constructor(
                 || ready.sessionReady.protocolVersion.major != PROTOCOL_MAJOR
                 || ready.sessionReady.protocolVersion.minor > PROTOCOL_MINOR
             ) throw AnchorSessionException("unsupported protocol version")
-            AnchorSession(transport, controlStream, peer, framer)
+            AnchorSession(transport, controlStream, local, peer, framer, initialId = 1L)
+        }
+
+        /** Inbound listener handshake (allocates even IDs: 2, 4, 6, ...). */
+        suspend fun accept(
+            connection: AcceptedQuicConnection,
+            local: SessionIdentity,
+            timeoutMs: Long = 5_000,
+        ): AnchorSession = withContext(Dispatchers.IO) {
+            val framer = ControlFramer()
+            val peerHello = awaitEnvelope(connection.transport, connection.controlStreamId, framer, timeoutMs)
+            val peer = peerFromHello(peerHello)
+            val helloFrame = ControlFraming.encode(ControlEnvelope.newBuilder().setSessionHello(local.hello()).build(), first = true)
+            val readyFrame = ControlFraming.encode(ControlEnvelope.newBuilder().setSessionReady(
+                SessionReady.newBuilder().setProtocolVersion(ProtocolVersion.newBuilder().setMajor(PROTOCOL_MAJOR).setMinor(PROTOCOL_MINOR)),
+            ).build(), first = false)
+            connection.transport.sendStream(connection.controlStreamId, helloFrame + readyFrame)
+            val ready = awaitEnvelope(connection.transport, connection.controlStreamId, framer, timeoutMs)
+            if (ready.bodyCase != ControlEnvelope.BodyCase.SESSION_READY) throw AnchorSessionException("expected SessionReady")
+            if (!ready.sessionReady.hasProtocolVersion()
+                || ready.sessionReady.protocolVersion.major != PROTOCOL_MAJOR
+                || ready.sessionReady.protocolVersion.minor > PROTOCOL_MINOR
+            ) throw AnchorSessionException("unsupported protocol version")
+            AnchorSession(connection.transport, connection.controlStreamId, local, peer, framer, initialId = 2L)
         }
 
         private suspend fun awaitConnected(transport: QuicTransport, timeoutMs: Long) {
@@ -579,7 +624,7 @@ class AnchorCapability internal constructor(
         session.sendRecord(sessionId, typeUrl, payload)
     }
 
-    suspend fun openStream(payloadTypeUrl: String): AnchorStream {
+    fun openStream(payloadTypeUrl: String): AnchorStream {
         require(allowedTypeUrls.contains(payloadTypeUrl)) { "stream type URL was not advertised" }
         return session.openStream(sessionId, payloadTypeUrl)
     }
@@ -592,8 +637,10 @@ class AnchorCapability internal constructor(
         session.registerDatagramFlow(flowId)
         val requestId = session.allocateRequestId()
         session.send(requestId, ControlEnvelope.newBuilder().setDatagramFlowOpen(
-            org.anchor.sdk.v1.DatagramFlowOpen.newBuilder()
-                .setCapabilitySessionId(sessionId).setFlowId(flowId).setPayloadTypeUrl(payloadTypeUrl),
+            DatagramFlowOpen.newBuilder()
+                .setCapabilitySessionId(sessionId)
+                .setFlowId(flowId)
+                .setPayloadTypeUrl(payloadTypeUrl),
         ).build())
         val deferred = ArrayDeque<AnchorSessionEvent>()
         while (true) {
@@ -650,18 +697,11 @@ internal class ControlFramer {
                 repeat(CONTROL_MAGIC.size) { if (bytes.removeFirst() != CONTROL_MAGIC[it]) throw AnchorSessionException("invalid ANCR control preface") }
                 val major = bytes.removeFirst().toInt() and 0xff
                 val minor = bytes.removeFirst().toInt() and 0xff
-                // Major must match exactly. A peer's minor may be behind or
-                // equal to ours (minor changes are additive by policy); a
-                // peer ahead of us may rely on control-layer behavior we
-                // don't understand yet.
                 if (major != PROTOCOL_MAJOR || minor > PROTOCOL_MINOR) throw AnchorSessionException("unsupported control version")
                 first = false
             }
             val (length, lengthBytes) = readVarint() ?: return
             if (length > MAX_CONTROL_RECORD_BYTES) throw AnchorSessionException("control record exceeds 1 MiB")
-            // Do not consume the length prefix until the complete payload is
-            // buffered. A QUIC receive callback may split the varint and body
-            // across separate events.
             if (bytes.size < lengthBytes + length) return
             repeat(lengthBytes) { bytes.removeFirst() }
             val payload = ByteArray(length) { bytes.removeFirst() }
@@ -721,9 +761,6 @@ private fun decodeEvent(envelope: ControlEnvelope): AnchorSessionEvent = when (e
     ControlEnvelope.BodyCase.CAPABILITY_OPENED -> AnchorSessionEvent.CapabilityOpened(envelope.responseTo, envelope.capabilityOpened.capabilitySessionId)
     ControlEnvelope.BodyCase.CAPABILITY_CLOSE -> AnchorSessionEvent.CapabilityClosed(envelope.capabilityClose.capabilitySessionId, envelope.capabilityClose.reasonValue)
     ControlEnvelope.BodyCase.CAPABILITY_RECORD -> envelope.capabilityRecord.let { AnchorSessionEvent.CapabilityRecord(it.capabilitySessionId, it.typeUrl, it.payload.toByteArray()) }
-        ControlEnvelope.BodyCase.STREAM_OPEN -> envelope.streamOpen.let { AnchorSessionEvent.StreamOpenRequested(envelope.requestId, it.quicStreamId, it.capabilitySessionId, it.payloadTypeUrl) }
-    ControlEnvelope.BodyCase.STREAM_OPENED -> AnchorSessionEvent.StreamOpened(envelope.responseTo, envelope.streamOpened.quicStreamId)
-    ControlEnvelope.BodyCase.STREAM_CLOSE -> AnchorSessionEvent.StreamClosed(envelope.streamClose.quicStreamId)
     ControlEnvelope.BodyCase.DATAGRAM_FLOW_OPEN -> envelope.datagramFlowOpen.let {
         AnchorSessionEvent.DatagramFlowOpenRequested(
             envelope.requestId,

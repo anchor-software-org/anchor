@@ -1,9 +1,9 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.device.DeviceState
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.device.DeviceState
 
 /** Canonical v1 device-state capability names and protobuf helpers. */
 object DeviceProtocol {
@@ -20,7 +20,7 @@ object DeviceProtocol {
     const val CAPABILITY_NAME = "org.anchor.device"
     const val CAPABILITY_MAJOR = 1
     const val STATE_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.device.DeviceState"
+        "type.googleapis.com/anchor.v2.capabilities.device.DeviceState"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME)

@@ -1,7 +1,7 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
 
 /** Compatibility aliases retained for callers of the early SDK preview. */
 object AdditionalProtocols {
@@ -9,8 +9,8 @@ object AdditionalProtocols {
         .setName(name).setMajor(1).addRecordTypeUrls(typeUrl).setSupportsDatagrams(datagrams).build()
     private fun endpointFor(ad: CapabilityAdvertisement) = EndpointAdvertisement.newBuilder().setEndpointId("io.anchor.desktop").addCapabilities(ad).build()
 
-    val screen = advertisement("org.anchor.screen", "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStatus", true)
-    val camera = advertisement("org.anchor.camera", "type.googleapis.com/anchor.v1.capabilities.camera.CameraStatus", true)
+    val screen = advertisement("org.anchor.screen", "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStatus", true)
+    val camera = advertisement("org.anchor.camera", "type.googleapis.com/anchor.v2.capabilities.camera.CameraStatus", true)
     val files = FilesProtocol.advertisement()
     val sms = SmsProtocol.advertisement()
     val commands = CommandsProtocol.advertisement()

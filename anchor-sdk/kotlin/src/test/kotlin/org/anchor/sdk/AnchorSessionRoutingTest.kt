@@ -2,17 +2,17 @@ package org.anchor.sdk
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.anchor.sdk.v1.CapabilityOpened
-import org.anchor.sdk.v1.CapabilityClose
-import org.anchor.sdk.v1.ControlEnvelope
-import org.anchor.sdk.v1.DatagramFlowOpened
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.NodeId
-import org.anchor.sdk.v1.PairingApprove
-import org.anchor.sdk.v1.PeerDisplayInfo
-import org.anchor.sdk.v1.ProtocolVersion
-import org.anchor.sdk.v1.SessionHello
-import org.anchor.sdk.v1.SessionReady
+import org.anchor.sdk.v2.CapabilityOpened
+import org.anchor.sdk.v2.CapabilityClose
+import org.anchor.sdk.v2.ControlEnvelope
+import org.anchor.sdk.v2.DatagramFlowOpened
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.NodeId
+import org.anchor.sdk.v2.PairingApprove
+import org.anchor.sdk.v2.PeerDisplayInfo
+import org.anchor.sdk.v2.ProtocolVersion
+import org.anchor.sdk.v2.SessionHello
+import org.anchor.sdk.v2.SessionReady
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -131,19 +131,50 @@ class AnchorSessionRoutingTest {
     fun finishedReliableStreamDoesNotDeliverDataAfterItsFin() = runBlocking {
         val transport = ScriptedTransport()
         val session = connectSession(transport)
-        val stream = AnchorStream(session, 41)
-
-        transport.enqueue(QuicEvent.StreamData(41, "last".encodeToByteArray(), finished = true))
-        assertEquals("last", stream.receive().bytes.decodeToString())
+        val capability = session.openCapability(
+            ClipboardProtocol.ENDPOINT_ID,
+            ClipboardProtocol.CAPABILITY_NAME,
+            ClipboardProtocol.CAPABILITY_MAJOR,
+        )
+        val header = StreamHeaderFraming.encode(capability.sessionId, ClipboardProtocol.PUBLISH_TYPE_URL)
+        transport.enqueue(QuicEvent.StreamData(41, header + "last".encodeToByteArray(), finished = true))
+        val accepted = session.acceptStream()
+        assertEquals(capability.sessionId, accepted.capabilitySessionId)
+        assertEquals(ClipboardProtocol.PUBLISH_TYPE_URL, accepted.payloadTypeUrl)
+        assertEquals("last", accepted.stream.receive().bytes.decodeToString())
         transport.enqueue(QuicEvent.StreamData(41, "after-fin".encodeToByteArray(), finished = false))
 
         val failure = try {
-            withTimeout(100) { stream.receive() }
+            withTimeout(100) { accepted.stream.receive() }
             null
         } catch (error: AnchorSessionException) {
             error
         }
         assertTrue("a stream must reject data after FIN", failure != null)
+    }
+
+    @Test
+    fun symmetricAcceptAssignsEvenIdsAndAcceptsInBandStream() = runBlocking {
+        val transport = ScriptedTransport()
+        transport.enqueue(
+            QuicEvent.StreamData(
+                0,
+                ControlFraming.encode(peerHello(), first = true) +
+                    ControlFraming.encode(sessionReady(major = 2, minor = 0), first = false),
+                false,
+            ),
+        )
+        val session = AnchorSession.accept(
+            AcceptedQuicConnection(transport, ByteArray(32) { 5 }, controlStreamId = 0),
+            SessionIdentity(ByteArray(32) { 2 }, "tablet", 3, listOf(ClipboardProtocol.endpointAdvertisement())),
+            timeoutMs = 100,
+        )
+        val capability = session.openCapability(
+            ClipboardProtocol.ENDPOINT_ID,
+            ClipboardProtocol.CAPABILITY_NAME,
+            ClipboardProtocol.CAPABILITY_MAJOR,
+        )
+        assertEquals(2L, capability.sessionId)
     }
 
     @Test
@@ -215,7 +246,7 @@ class AnchorSessionRoutingTest {
             QuicEvent.StreamData(
                 controlStreamId,
                 ControlFraming.encode(peerHello(), first = true) +
-                    ControlFraming.encode(sessionReady(major = 1, minor = 1), first = false),
+                    ControlFraming.encode(sessionReady(major = 2, minor = 1), first = false),
                 false,
             ),
         )
@@ -237,7 +268,7 @@ class AnchorSessionRoutingTest {
         val transport = ScriptedTransport()
         val controlStreamId = 1L
         val peerHello = peerHello()
-        val peerReady = sessionReady(major = 1, minor = 0)
+        val peerReady = sessionReady(major = 2, minor = 0)
         transport.enqueue(QuicEvent.Connected)
         transport.enqueue(
             QuicEvent.StreamData(
@@ -260,7 +291,7 @@ class AnchorSessionRoutingTest {
         )
 
         val malicious = ControlEnvelope.newBuilder().setCapabilityRecord(
-            org.anchor.sdk.v1.CapabilityRecord.newBuilder()
+            org.anchor.sdk.v2.CapabilityRecord.newBuilder()
                 .setCapabilitySessionId(1)
                 .setTypeUrl(MediaProtocol.STATE_TYPE_URL)
                 .setPayload(com.google.protobuf.ByteString.copyFrom(byteArrayOf(0))),
@@ -301,7 +332,7 @@ class AnchorSessionRoutingTest {
 
     private fun peerHello(): ControlEnvelope = ControlEnvelope.newBuilder().setSessionHello(
         SessionHello.newBuilder()
-            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(1).setMinor(0))
+            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(2).setMinor(0))
             .setNodeId(NodeId.newBuilder().setValue(com.google.protobuf.ByteString.copyFrom(ByteArray(32) { 9 })))
             .setDisplay(PeerDisplayInfo.newBuilder().setDisplayName("scripted peer").setDeviceKindValue(2))
             .addEndpoints(ClipboardProtocol.endpointAdvertisement())
@@ -317,7 +348,7 @@ class AnchorSessionRoutingTest {
             QuicEvent.StreamData(
                 1,
                 ControlFraming.encode(peerHello(endpoint), first = true) +
-                    ControlFraming.encode(sessionReady(major = 1, minor = 0), first = false),
+                    ControlFraming.encode(sessionReady(major = 2, minor = 0), first = false),
                 false,
             ),
         )
@@ -331,7 +362,7 @@ class AnchorSessionRoutingTest {
 
     private fun peerHello(endpoint: EndpointAdvertisement): ControlEnvelope = ControlEnvelope.newBuilder().setSessionHello(
         SessionHello.newBuilder()
-            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(1).setMinor(0))
+            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(2).setMinor(0))
             .setNodeId(NodeId.newBuilder().setValue(com.google.protobuf.ByteString.copyFrom(ByteArray(32) { 9 })))
             .setDisplay(PeerDisplayInfo.newBuilder().setDisplayName("scripted peer").setDeviceKindValue(2))
             .addEndpoints(endpoint)

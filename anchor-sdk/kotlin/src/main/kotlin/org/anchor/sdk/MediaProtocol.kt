@@ -1,10 +1,10 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.media.MediaCommand
-import org.anchor.sdk.v1.capabilities.media.MediaState
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.media.MediaCommand
+import org.anchor.sdk.v2.capabilities.media.MediaState
 
 /** Canonical v1 media capability helpers. */
 object MediaProtocol {
@@ -23,8 +23,8 @@ object MediaProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.media"
     const val CAPABILITY_MAJOR = 1
-    const val STATE_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.media.MediaState"
-    const val COMMAND_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.media.MediaCommand"
+    const val STATE_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.media.MediaState"
+    const val COMMAND_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.media.MediaCommand"
     const val MAX_ARTWORK_JPEG_BYTES = 256 * 1024
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()

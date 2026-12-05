@@ -72,7 +72,7 @@ class AnchorSessionInstrumentedTest {
         val stream = capability.openStream(ClipboardProtocol.PUBLISH_TYPE_URL)
         stream.send("android-stream".encodeToByteArray(), finish = true)
         val response = stream.receive()
-        assertEquals("rust-session-stream-response", response.bytes.decodeToString())
+        assertEquals("rust-v2-stream-response", response.bytes.decodeToString())
         check(response.finished)
         session.close()
     }

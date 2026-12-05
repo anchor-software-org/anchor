@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+import "anchor/v2/capability.proto";
+import "anchor/v2/common.proto";
+import "anchor/v2/datagram.proto";
+import "anchor/v2/pairing.proto";
+import "anchor/v2/session.proto";
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// The sole protobuf record type carried on Anchor v2's ordered QUIC control
+// stream. Records are unsigned-varint length-delimited after the `ANCR\x02\x00`
+// preface.
+//
+// A request sets request_id only; its reply sets response_to only; a
+// notification sets neither. Data streams are self-describing via in-band
+// StreamHeader and do not use control-stream open/close messages.
+message ControlEnvelope {
+  uint64 request_id = 1;
+  uint64 response_to = 2;
+
+  oneof body {
+    PairingHello pairing_hello = 10;
+    PairingApprove pairing_approve = 11;
+    PairingReject pairing_reject = 12;
+    ProtocolError protocol_error = 13;
+    SessionHello session_hello = 14;
+    SessionReady session_ready = 15;
+    Ping ping = 16;
+    Pong pong = 17;
+    SessionClose session_close = 18;
+    CapabilityOpen capability_open = 19;
+    CapabilityOpened capability_opened = 20;
+    CapabilityClose capability_close = 21;
+    CapabilityRecord capability_record = 22;
+    DatagramFlowOpen datagram_flow_open = 23;
+    DatagramFlowOpened datagram_flow_opened = 24;
+    DatagramFlowClose datagram_flow_close = 25;
+  }
+}

@@ -1,13 +1,13 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.input.InputKey
-import org.anchor.sdk.v1.capabilities.input.InputPointerAbsolute
-import org.anchor.sdk.v1.capabilities.input.InputPointerRelative
-import org.anchor.sdk.v1.capabilities.input.InputPointerButton
-import org.anchor.sdk.v1.capabilities.input.InputScroll
-import org.anchor.sdk.v1.capabilities.input.InputText
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.input.InputKey
+import org.anchor.sdk.v2.capabilities.input.InputPointerAbsolute
+import org.anchor.sdk.v2.capabilities.input.InputPointerRelative
+import org.anchor.sdk.v2.capabilities.input.InputPointerButton
+import org.anchor.sdk.v2.capabilities.input.InputScroll
+import org.anchor.sdk.v2.capabilities.input.InputText
 
 /** Canonical v1 input capability helpers. */
 object InputProtocol {
@@ -21,18 +21,18 @@ object InputProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.input"
     const val CAPABILITY_MAJOR = 1
-    const val KEY_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputKey"
-    const val TEXT_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputText"
-    const val POINTER_ABSOLUTE_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerAbsolute"
-    const val POINTER_RELATIVE_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerRelative"
-    const val POINTER_BUTTON_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerButton"
+    const val KEY_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputKey"
+    const val TEXT_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputText"
+    const val POINTER_ABSOLUTE_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerAbsolute"
+    const val POINTER_RELATIVE_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerRelative"
+    const val POINTER_BUTTON_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerButton"
     const val POINTER_BUTTON_UNSPECIFIED = 0
     const val POINTER_BUTTON_LEFT = 1
     const val POINTER_BUTTON_MIDDLE = 2
     const val POINTER_BUTTON_RIGHT = 3
     const val POINTER_BUTTON_BACK = 4
     const val POINTER_BUTTON_FORWARD = 5
-    const val SCROLL_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.input.InputScroll"
+    const val SCROLL_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.input.InputScroll"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME).setMajor(CAPABILITY_MAJOR)

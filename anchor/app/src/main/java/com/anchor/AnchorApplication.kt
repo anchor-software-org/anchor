@@ -104,8 +104,8 @@ class AnchorApplication : Application() {
                 commandsPlugin.handleSdkRecord(event)
                 cameraPlugin.handleSdkRecord(event)
             },
-            onSdkStreamOpen = { session, event ->
-                fileTransferPlugin.acceptSdkStream(session, event)
+            onSdkStreamAccepted = { accepted ->
+                fileTransferPlugin.onSdkStreamAccepted(accepted)
             },
         )
     }

@@ -1,14 +1,14 @@
 //! Typed records for `org.anchor.commands@1`.
-use crate::v1::{self, CapabilityAdvertisement, EndpointAdvertisement};
+use crate::v2::{self, CapabilityAdvertisement, EndpointAdvertisement};
 use prost::Message;
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.commands";
 pub const CAPABILITY_MAJOR: u32 = 1;
-pub const RUN_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.commands.CommandRun";
-pub const LIST_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.commands.CommandList";
-pub const KILL_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.commands.CommandKill";
+pub const RUN_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.commands.CommandRun";
+pub const LIST_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.commands.CommandList";
+pub const KILL_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.commands.CommandKill";
 pub const RESULT_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.commands.CommandResult";
+    "type.googleapis.com/anchor.v2.capabilities.commands.CommandResult";
 pub fn advertisement() -> CapabilityAdvertisement {
     CapabilityAdvertisement {
         name: CAPABILITY_NAME.into(),
@@ -28,11 +28,11 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
         capabilities: vec![advertisement()],
     }
 }
-pub type CommandRun = v1::capabilities::commands::CommandRun;
-pub type CommandResult = v1::capabilities::commands::CommandResult;
-pub type CommandDefinition = v1::capabilities::commands::CommandDefinition;
-pub type CommandList = v1::capabilities::commands::CommandList;
-pub type CommandKill = v1::capabilities::commands::CommandKill;
+pub type CommandRun = v2::capabilities::commands::CommandRun;
+pub type CommandResult = v2::capabilities::commands::CommandResult;
+pub type CommandDefinition = v2::capabilities::commands::CommandDefinition;
+pub type CommandList = v2::capabilities::commands::CommandList;
+pub type CommandKill = v2::capabilities::commands::CommandKill;
 pub fn decode_run(b: &[u8]) -> Result<CommandRun, prost::DecodeError> {
     CommandRun::decode(b)
 }

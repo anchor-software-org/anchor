@@ -7,18 +7,18 @@
 
 use prost::Message;
 
-use crate::{NODE_ID_BYTES, v1};
+use crate::{NODE_ID_BYTES, v2};
 
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.clipboard";
 pub const CAPABILITY_MAJOR: u32 = 1;
 pub const PUBLISH_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardPublish";
+    "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPublish";
 pub const CLEAR_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardClear";
+    "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear";
 
-pub fn advertisement() -> v1::CapabilityAdvertisement {
-    v1::CapabilityAdvertisement {
+pub fn advertisement() -> v2::CapabilityAdvertisement {
+    v2::CapabilityAdvertisement {
         name: CAPABILITY_NAME.into(),
         major: CAPABILITY_MAJOR,
         record_type_urls: vec![PUBLISH_TYPE_URL.into(), CLEAR_TYPE_URL.into()],
@@ -26,15 +26,15 @@ pub fn advertisement() -> v1::CapabilityAdvertisement {
     }
 }
 
-pub fn endpoint_advertisement() -> v1::EndpointAdvertisement {
-    v1::EndpointAdvertisement {
+pub fn endpoint_advertisement() -> v2::EndpointAdvertisement {
+    v2::EndpointAdvertisement {
         endpoint_id: ENDPOINT_ID.into(),
         capabilities: vec![advertisement()],
     }
 }
 
-pub type ClipboardPublish = v1::capabilities::clipboard::ClipboardPublish;
-pub type ClipboardClear = v1::capabilities::clipboard::ClipboardClear;
+pub type ClipboardPublish = v2::capabilities::clipboard::ClipboardPublish;
+pub type ClipboardClear = v2::capabilities::clipboard::ClipboardClear;
 
 pub fn encode_text(
     origin_node_id: [u8; NODE_ID_BYTES],
@@ -42,12 +42,12 @@ pub fn encode_text(
     text: impl Into<String>,
 ) -> Vec<u8> {
     ClipboardPublish {
-        origin_node_id: Some(v1::NodeId {
+        origin_node_id: Some(v2::NodeId {
             value: origin_node_id.to_vec(),
         }),
         revision,
         content: Some(
-            v1::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text.into()),
+            v2::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text.into()),
         ),
     }
     .encode_to_vec()
@@ -59,11 +59,11 @@ pub fn encode_png(
     png: impl Into<Vec<u8>>,
 ) -> Vec<u8> {
     ClipboardPublish {
-        origin_node_id: Some(v1::NodeId {
+        origin_node_id: Some(v2::NodeId {
             value: origin_node_id.to_vec(),
         }),
         revision,
-        content: Some(v1::capabilities::clipboard::clipboard_publish::Content::Png(png.into())),
+        content: Some(v2::capabilities::clipboard::clipboard_publish::Content::Png(png.into())),
     }
     .encode_to_vec()
 }
@@ -74,7 +74,7 @@ pub fn decode_publish(bytes: &[u8]) -> Result<ClipboardPublish, prost::DecodeErr
 
 pub fn encode_clear(origin_node_id: [u8; NODE_ID_BYTES], revision: u64) -> Vec<u8> {
     ClipboardClear {
-        origin_node_id: Some(v1::NodeId {
+        origin_node_id: Some(v2::NodeId {
             value: origin_node_id.to_vec(),
         }),
         revision,
@@ -101,7 +101,7 @@ mod tests {
         );
         assert!(matches!(
             message.content,
-            Some(v1::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text))
+            Some(v2::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text))
                 if text == "hello"
         ));
     }

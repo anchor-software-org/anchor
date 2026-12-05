@@ -1,0 +1,368 @@
+use std::time::Duration;
+
+use anchor_sdk::{
+    EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
+    PeerError, PeerEvent, PeerId, PeersHandle, SHA256_BYTES, SessionIdentity, TrustState,
+    TrustedPeer, clipboard, files, screen, v2,
+};
+use rcgen::generate_simple_self_signed;
+
+struct TestNode {
+    id: PeerId,
+    fp: [u8; SHA256_BYTES],
+    name: String,
+    kind: v2::DeviceKind,
+    handle: PeersHandle,
+}
+
+impl TestNode {
+    fn start(
+        byte: u8,
+        name: &str,
+        kind: v2::DeviceKind,
+        caps: Vec<v2::CapabilityAdvertisement>,
+    ) -> Self {
+        let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
+        let identity =
+            EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
+        let fp = identity.certificate_fingerprint().unwrap();
+        let handle = PeersHandle::start(EndpointConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            identity,
+            session_identity: SessionIdentity {
+                node_id: [byte; NODE_ID_BYTES],
+                display_name: name.into(),
+                device_kind: kind as i32,
+                endpoints: vec![v2::EndpointAdvertisement {
+                    endpoint_id: "io.anchor.node".into(),
+                    capabilities: caps,
+                }],
+            },
+        })
+        .unwrap();
+        Self {
+            id: PeerId([byte; NODE_ID_BYTES]),
+            fp,
+            name: name.into(),
+            kind,
+            handle,
+        }
+    }
+
+    async fn pair_with(&self, other: &TestNode) {
+        self.handle
+            .add_trusted_peer(TrustedPeer {
+                id: other.id,
+                display_name: other.name.clone(),
+                device_kind: other.kind as i32,
+                certificate_fingerprint: other.fp,
+                server_name: "anchor.local".into(),
+            })
+            .await
+            .unwrap();
+        self.handle
+            .record_address(
+                other.id,
+                PeerEndpoint::Udp(other.handle.local_addr()),
+                LinkKind::LanWifi,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn wait_connected(handle: &PeersHandle, peer: PeerId) {
+    let mut rx = handle.watch();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().iter().any(|p| {
+                p.id == peer && matches!(p.connection, PeerConnectionState::Connected { .. })
+            }) {
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("peer should become connected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_peer_mesh_survives_taking_one_computer_offline() {
+    let phone_a = TestNode::start(
+        0x11,
+        "Phone A",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement(), files::advertisement()],
+    );
+    let phone_b = TestNode::start(
+        0x22,
+        "Phone B",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement(), files::advertisement()],
+    );
+    let linux_1 = TestNode::start(
+        0x33,
+        "Linux Laptop",
+        v2::DeviceKind::Desktop,
+        vec![
+            clipboard::advertisement(),
+            files::advertisement(),
+            screen::advertisement(),
+        ],
+    );
+    let linux_2 = TestNode::start(
+        0x44,
+        "Linux Workstation",
+        v2::DeviceKind::Desktop,
+        vec![
+            clipboard::advertisement(),
+            files::advertisement(),
+            screen::advertisement(),
+        ],
+    );
+
+    // Pair Phone A <-> Phone B, Phone A <-> Linux 1, Phone B <-> Linux 2, Linux 1 <-> Linux 2.
+    for (x, y) in [
+        (&phone_a, &phone_b),
+        (&phone_a, &linux_1),
+        (&phone_b, &linux_2),
+        (&linux_1, &linux_2),
+    ] {
+        x.pair_with(y).await;
+        y.pair_with(x).await;
+    }
+
+    // Establish all 4 direct links concurrently.
+    let (r1, r2, r3, r4) = tokio::join!(
+        phone_a.handle.connect(phone_b.id),
+        phone_a.handle.connect(linux_1.id),
+        phone_b.handle.connect(linux_2.id),
+        linux_1.handle.connect(linux_2.id),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    r3.unwrap();
+    r4.unwrap();
+
+    wait_connected(&phone_b.handle, phone_a.id).await;
+    wait_connected(&linux_1.handle, phone_a.id).await;
+    wait_connected(&linux_2.handle, phone_b.id).await;
+    wait_connected(&linux_2.handle, linux_1.id).await;
+
+    // Capability discovery reflects asymmetric roles cleanly:
+    // Linux peers advertise screen; Phone peers do not.
+    assert!(
+        phone_a
+            .handle
+            .peer(linux_1.id)
+            .unwrap()
+            .has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
+    );
+    assert!(
+        !phone_a
+            .handle
+            .peer(phone_b.id)
+            .unwrap()
+            .has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
+    );
+
+    // Shut down Linux Laptop completely.
+    linux_1.handle.shutdown().await;
+
+    // Phone A <-> Phone B and Phone B <-> Linux Workstation must remain live and usable.
+    let (_, sess_ab) = phone_a
+        .handle
+        .active_session(phone_b.id)
+        .await
+        .unwrap()
+        .expect("Phone A <-> Phone B must remain active");
+    let (_, sess_bl2) = phone_b
+        .handle
+        .active_session(linux_2.id)
+        .await
+        .unwrap()
+        .expect("Phone B <-> Linux 2 must remain active");
+
+    sess_ab.ping(101).await.unwrap();
+    sess_bl2.ping(202).await.unwrap();
+
+    phone_a.handle.shutdown().await;
+    phone_b.handle.shutdown().await;
+    linux_2.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simultaneous_dial_converges_to_one_session() {
+    let a = TestNode::start(
+        0x10,
+        "Peer A",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let b = TestNode::start(
+        0x20,
+        "Peer B",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+    a.pair_with(&b).await;
+    b.pair_with(&a).await;
+
+    // Both dial each other simultaneously.
+    let (res_a, res_b) = tokio::join!(a.handle.connect(b.id), b.handle.connect(a.id));
+    res_a.unwrap();
+    res_b.unwrap();
+
+    // Give the losing duplicate a moment to close cleanly.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (_, sess_a) = a
+        .handle
+        .active_session(b.id)
+        .await
+        .unwrap()
+        .expect("A must hold one active session to B");
+    let (_, sess_b) = b
+        .handle
+        .active_session(a.id)
+        .await
+        .unwrap()
+        .expect("B must hold one active session to A");
+
+    // Both sides can send control messages over the surviving session.
+    sess_a.ping(7).await.unwrap();
+    sess_b.ping(8).await.unwrap();
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_unpair_closes_session_and_rejects_reconnect() {
+    let a = TestNode::start(
+        0x01,
+        "Desktop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let b = TestNode::start(
+        0x02,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+    a.pair_with(&b).await;
+    b.pair_with(&a).await;
+
+    a.handle.connect(b.id).await.unwrap();
+    wait_connected(&b.handle, a.id).await;
+
+    // Live unpair on Desktop.
+    a.handle.unpair(b.id).await.unwrap();
+    assert_eq!(a.handle.peer(b.id).unwrap().trust, TrustState::Revoked);
+    assert!(a.handle.active_session(b.id).await.unwrap().is_none());
+
+    // Reconnect from Desktop must be rejected as Revoked.
+    let err = a.handle.connect(b.id).await.unwrap_err();
+    assert!(matches!(err, PeerError::Revoked));
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ipv4_pairing_works_without_discovery() {
+    let laptop = TestNode::start(
+        0x55,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone = TestNode::start(
+        0x66,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+
+    let mut phone_events = phone.handle.subscribe();
+    let phone_handle = phone.handle.clone();
+    let approve_task = tokio::spawn(async move {
+        loop {
+            if let Ok(PeerEvent::PairingRequested(req)) = phone_events.recv().await {
+                assert_eq!(req.peer_id, PeerId([0x55; NODE_ID_BYTES]));
+                assert_eq!(req.display_name, "Laptop");
+                phone_handle
+                    .respond_to_pairing(req.pairing_id, true)
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    // Laptop knows ONLY Phone's raw IPv4 SocketAddr (no mDNS, no QR, no prior trust).
+    let paired_id = laptop
+        .handle
+        .pair_address(phone.handle.local_addr())
+        .await
+        .unwrap();
+    approve_task.await.unwrap();
+
+    assert_eq!(
+        laptop.handle.peer(paired_id).unwrap().trust,
+        TrustState::Trusted
+    );
+    assert_eq!(
+        phone.handle.peer(laptop.id).unwrap().trust,
+        TrustState::Trusted
+    );
+
+    laptop.handle.shutdown().await;
+    phone.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_ipv4_pairing_rejection_keeps_both_peers_untrusted() {
+    let laptop = TestNode::start(
+        0x75,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone = TestNode::start(
+        0x76,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+
+    let mut phone_events = phone.handle.subscribe();
+    let phone_handle = phone.handle.clone();
+    let reject_task = tokio::spawn(async move {
+        loop {
+            if let Ok(PeerEvent::PairingRequested(req)) = phone_events.recv().await {
+                phone_handle
+                    .respond_to_pairing(req.pairing_id, false)
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+    });
+
+    let err = laptop
+        .handle
+        .pair_address(phone.handle.local_addr())
+        .await
+        .unwrap_err();
+    reject_task.await.unwrap();
+
+    assert!(matches!(err, PeerError::PairingRejected));
+    assert!(laptop.handle.trusted_peers().await.unwrap().is_empty());
+    assert!(phone.handle.trusted_peers().await.unwrap().is_empty());
+
+    laptop.handle.shutdown().await;
+    phone.handle.shutdown().await;
+}

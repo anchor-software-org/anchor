@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-version = "1.0.0"
+version = "2.0.0"
 
 android {
     namespace = "org.anchor.sdk"
@@ -27,7 +27,7 @@ android {
 
 val protocolRoot = layout.projectDirectory.dir("../protocol")
 val generatedProtocolDirectory = layout.buildDirectory.dir("generated/source/anchorProtocol/main/java")
-val protocolFiles = fileTree(protocolRoot) { include("anchor/v1/**/*.proto") }
+val protocolFiles = fileTree(protocolRoot) { include("anchor/v2/**/*.proto") }
 
 val generateAnchorProtocol by tasks.registering(Exec::class) {
     inputs.files(protocolFiles)

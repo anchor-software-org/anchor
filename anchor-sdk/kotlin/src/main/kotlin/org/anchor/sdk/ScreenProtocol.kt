@@ -1,13 +1,13 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.screen.ScreenRequestKeyframe
-import org.anchor.sdk.v1.capabilities.screen.ScreenSelectOutput
-import org.anchor.sdk.v1.capabilities.screen.ScreenStart
-import org.anchor.sdk.v1.capabilities.screen.ScreenStop
-import org.anchor.sdk.v1.capabilities.screen.ScreenStatus
-import org.anchor.sdk.v1.capabilities.screen.ScreenOutputList
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.screen.ScreenRequestKeyframe
+import org.anchor.sdk.v2.capabilities.screen.ScreenSelectOutput
+import org.anchor.sdk.v2.capabilities.screen.ScreenStart
+import org.anchor.sdk.v2.capabilities.screen.ScreenStop
+import org.anchor.sdk.v2.capabilities.screen.ScreenStatus
+import org.anchor.sdk.v2.capabilities.screen.ScreenOutputList
 
 /** Typed control messages for the screen/display capability. */
 object ScreenProtocol {
@@ -31,13 +31,13 @@ object ScreenProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.screen"
     const val CAPABILITY_MAJOR = 1
-    const val START_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStart"
-    const val STOP_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStop"
-    const val SELECT_OUTPUT_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenSelectOutput"
-    const val REQUEST_KEYFRAME_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenRequestKeyframe"
-    const val OUTPUT_LIST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenOutputList"
-    const val STATUS_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStatus"
-    const val FRAME_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenFrame"
+    const val START_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStart"
+    const val STOP_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStop"
+    const val SELECT_OUTPUT_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenSelectOutput"
+    const val REQUEST_KEYFRAME_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenRequestKeyframe"
+    const val OUTPUT_LIST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenOutputList"
+    const val STATUS_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStatus"
+    const val FRAME_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenFrame"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME).setMajor(CAPABILITY_MAJOR)

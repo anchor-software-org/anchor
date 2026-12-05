@@ -1,34 +1,37 @@
-//! High-level Anchor session lifecycle over a caller-owned Quinn endpoint.
+//! Symmetric Anchor v2 session lifecycle over a Quinn connection.
 //!
-//! `Session` owns the authenticated control stream and its framing. Callers
-//! never need to know which protobuf record is the first record, how the
-//! length prefix is encoded, or how a session ID is allocated. Capability
-//! providers still own their application policy; an incoming capability-open
-//! request is surfaced as an event and is never approved implicitly.
+//! `Session` owns the authenticated `ANCR 2.0` control stream, capability
+//! negotiation, in-band `StreamHeader` data streams, and bounded datagram
+//! flows. Both the dialing peer (`Initiator`, odd IDs) and accepting peer
+//! (`Responder`, even IDs) use the exact same `Session` API.
 
-use rustc_hash::FxHashMap;
 use std::{
-    collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::Arc,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use prost::Message;
+use rustc_hash::FxHashMap;
 use rustls::pki_types::CertificateDer;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
-};
+use tokio::sync::Mutex;
 
 use crate::{
-    ALPN, CONTROL_MAGIC, MAX_CONTROL_RECORD_BYTES, NODE_ID_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    ProtocolViolation, pairing, v1, validate_control_envelope,
+    CONTROL_MAGIC, MAX_CONTROL_RECORD_BYTES, MAX_STREAM_HEADER_BYTES, NODE_ID_BYTES,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolViolation, SHA256_BYTES, decode_stream_header,
+    encode_stream_header, pairing, quinn_transport, v2, validate_control_envelope,
 };
 
 const FIRST_RECORD_HEADER_BYTES: usize = CONTROL_MAGIC.len() + 2;
+
+/// Default maximum unacknowledged datagram backlog admitted into Quinn's send
+/// queue before `send_datagram` rejects with `DatagramSendError::QueueFull`.
+const DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -40,7 +43,7 @@ pub enum SessionError {
     Read(#[from] quinn::ReadError),
     #[error("QUIC stream ended before a complete record was available: {0}")]
     ReadExact(#[from] quinn::ReadExactError),
-    #[error("control framing read failed: {0}")]
+    #[error("control framing I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("QUIC stream write failed: {0}")]
     Write(#[from] quinn::WriteError),
@@ -52,12 +55,32 @@ pub enum SessionError {
     UnexpectedRecord(&'static str),
     #[error("peer does not advertise capability {name}@{major}")]
     CapabilityUnavailable { name: String, major: u32 },
-    #[error("peer did not acknowledge capability session {0}")]
-    CapabilityNotOpened(u64),
+    #[error("capability session {0} is not open")]
+    CapabilityNotOpen(u64),
+    #[error("payload type URL {type_url} is not allowed on capability session {session_id}")]
+    TypeUrlNotAllowed { session_id: u64, type_url: String },
     #[error("control stream ended")]
     ControlStreamEnded,
     #[error("datagram flow ended")]
     DatagramFlowEnded,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DatagramSendError {
+    #[error("peer does not support QUIC datagrams")]
+    UnsupportedByPeer,
+    #[error("datagram exceeds maximum transmission unit ({max_bytes} bytes)")]
+    TooLarge { max_bytes: usize },
+    #[error("datagram send queue is full (bounded backlog reached)")]
+    QueueFull,
+    #[error("QUIC connection is closed")]
+    ConnectionClosed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatagramTransportStats {
+    pub max_datagram_size: Option<usize>,
+    pub queued_bytes: usize,
 }
 
 /// Local identity and endpoint advertisements sent in `SessionHello`.
@@ -66,23 +89,23 @@ pub struct SessionIdentity {
     pub node_id: [u8; NODE_ID_BYTES],
     pub display_name: String,
     pub device_kind: i32,
-    pub endpoints: Vec<v1::EndpointAdvertisement>,
+    pub endpoints: Vec<v2::EndpointAdvertisement>,
 }
 
 impl SessionIdentity {
-    fn hello(&self) -> v1::ControlEnvelope {
-        v1::ControlEnvelope {
+    fn hello(&self) -> v2::ControlEnvelope {
+        v2::ControlEnvelope {
             request_id: 0,
             response_to: 0,
-            body: Some(v1::control_envelope::Body::SessionHello(v1::SessionHello {
-                protocol_version: Some(v1::ProtocolVersion {
+            body: Some(v2::control_envelope::Body::SessionHello(v2::SessionHello {
+                protocol_version: Some(v2::ProtocolVersion {
                     major: u32::from(PROTOCOL_MAJOR),
                     minor: u32::from(PROTOCOL_MINOR),
                 }),
-                node_id: Some(v1::NodeId {
+                node_id: Some(v2::NodeId {
                     value: self.node_id.to_vec(),
                 }),
-                display: Some(v1::PeerDisplayInfo {
+                display: Some(v2::PeerDisplayInfo {
                     display_name: self.display_name.clone(),
                     device_kind: self.device_kind,
                 }),
@@ -98,17 +121,53 @@ pub struct SessionPeer {
     pub node_id: [u8; NODE_ID_BYTES],
     pub display_name: String,
     pub device_kind: i32,
-    pub endpoints: Vec<v1::EndpointAdvertisement>,
+    pub endpoints: Vec<v2::EndpointAdvertisement>,
+}
+
+impl SessionPeer {
+    /// Returns the advertised capability if this peer offers `(name, major)`.
+    pub fn find_capability(
+        &self,
+        endpoint_id: Option<&str>,
+        name: &str,
+        major: u32,
+    ) -> Option<(&str, &v2::CapabilityAdvertisement)> {
+        for ep in &self.endpoints {
+            if let Some(wanted) = endpoint_id
+                && ep.endpoint_id != wanted
+            {
+                continue;
+            }
+            for cap in &ep.capabilities {
+                if cap.name == name && cap.major == major {
+                    return Some((ep.endpoint_id.as_str(), cap));
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionRole {
+    /// Dialer: allocates odd IDs (1, 3, 5, ...).
     Initiator,
+    /// Listener: allocates even IDs (2, 4, 6, ...).
+    Responder,
 }
 
-/// Events that remain after the session handshake. Application policy must
-/// explicitly handle `CapabilityOpenRequested`; the SDK never grants access
-/// merely because a peer is authenticated.
+impl SessionRole {
+    fn first_id(self) -> u64 {
+        match self {
+            SessionRole::Initiator => 1,
+            SessionRole::Responder => 2,
+        }
+    }
+}
+
+/// Events surfaced from the authenticated control stream.
+/// Application policy must explicitly approve `CapabilityOpenRequested`; the
+/// SDK never grants capability access merely because a peer is authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionEvent {
     CapabilityOpenRequested {
@@ -131,19 +190,6 @@ pub enum SessionEvent {
         type_url: String,
         payload: Vec<u8>,
     },
-    StreamOpenRequested {
-        request_id: u64,
-        quic_stream_id: u64,
-        capability_session_id: u64,
-        payload_type_url: String,
-    },
-    StreamOpened {
-        response_to: u64,
-        quic_stream_id: u64,
-    },
-    StreamClosed {
-        quic_stream_id: u64,
-    },
     DatagramFlowOpenRequested {
         request_id: u64,
         capability_session_id: u64,
@@ -158,9 +204,11 @@ pub enum SessionEvent {
         flow_id: u64,
     },
     Ping {
+        request_id: u64,
         nonce: u64,
     },
     Pong {
+        response_to: u64,
         nonce: u64,
     },
     ProtocolError {
@@ -173,1422 +221,1023 @@ pub enum SessionEvent {
     },
 }
 
-/// A negotiated capability session. It validates record type URLs against the
-/// peer's advertisement before anything reaches the wire.
-#[derive(Clone)]
-pub struct Capability {
-    session: Session,
-    session_id: u64,
-    allowed_type_urls: Arc<Vec<String>>,
-    supports_datagrams: bool,
+/// Result of accepting and classifying an incoming QUIC connection.
+pub enum AcceptedSession {
+    Normal(Session),
+    Pairing(PairingSession),
 }
 
-#[derive(Clone)]
-struct CapabilityState {
-    allowed_type_urls: Arc<Vec<String>>,
-    supports_datagrams: bool,
-    open: bool,
-}
-
-/// A capability-bound reliable QUIC stream.
-///
-/// The SDK owns the raw Quinn handles and the required `StreamOpen` protocol
-/// exchange. Hosts receive only the negotiated stream ID and byte reader/
-/// writer wrappers.
+/// Reliable bidirectional data stream opened with an in-band `StreamHeader`.
 pub struct ReliableStream {
-    stream_id: u64,
-    send: ReliableSendStream,
-    recv: ReliableRecvStream,
+    pub send: ReliableSendStream,
+    pub recv: ReliableRecvStream,
 }
 
 pub struct ReliableSendStream {
-    stream_id: u64,
     inner: quinn::SendStream,
 }
 
-pub struct ReliableRecvStream {
-    stream_id: u64,
-    inner: quinn::RecvStream,
-}
-
-impl ReliableStream {
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-
-    pub fn into_parts(self) -> (ReliableSendStream, ReliableRecvStream) {
-        (self.send, self.recv)
-    }
-}
-
 impl ReliableSendStream {
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
-    }
-
     pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), SessionError> {
-        self.inner
-            .write_all(bytes)
-            .await
-            .map_err(SessionError::Write)
-    }
-
-    /// Writes every chunk without concatenating them first. Producers that
-    /// already hold `Bytes` fragments (for example ANFR packets with their
-    /// stream length prefixes) avoid a per-frame copy through an intermediate
-    /// buffer.
-    pub async fn write_all_chunks(&mut self, bufs: &mut [Bytes]) -> Result<(), SessionError> {
-        self.inner
-            .write_all_chunks(bufs)
-            .await
-            .map_err(SessionError::Write)
+        self.inner.write_all(bytes).await?;
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Result<(), SessionError> {
-        self.inner.finish().map_err(SessionError::ClosedStream)
+        self.inner.finish()?;
+        Ok(())
     }
+
+    pub fn reset(&mut self, code: u32) {
+        let _ = self.inner.reset(code.into());
+    }
+}
+
+pub struct ReliableRecvStream {
+    inner: quinn::RecvStream,
 }
 
 impl ReliableRecvStream {
-    pub fn stream_id(&self) -> u64 {
-        self.stream_id
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, SessionError> {
+        Ok(self.inner.read(buf).await?)
     }
 
-    pub async fn read_chunk(
-        &mut self,
-        max_size: usize,
-        ordered: bool,
-    ) -> Result<Option<Bytes>, SessionError> {
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), SessionError> {
+        self.inner.read_exact(buf).await?;
+        Ok(())
+    }
+
+    pub async fn read_to_end(&mut self, size_limit: usize) -> Result<Vec<u8>, SessionError> {
         self.inner
-            .read_chunk(max_size, ordered)
+            .read_to_end(size_limit)
             .await
-            .map(|chunk| chunk.map(|chunk| chunk.bytes))
-            .map_err(SessionError::Read)
-    }
-}
-
-impl Capability {
-    pub fn session_id(&self) -> u64 {
-        self.session_id
-    }
-
-    pub async fn send_record(
-        &self,
-        type_url: &str,
-        payload: impl Into<Vec<u8>>,
-    ) -> Result<(), SessionError> {
-        self.session
-            .ensure_capability_open(self.session_id, type_url, false)
-            .await?;
-        if !self
-            .allowed_type_urls
-            .iter()
-            .any(|allowed| allowed == type_url)
-        {
-            return Err(SessionError::UnexpectedRecord(
-                "record type URL was not advertised",
-            ));
-        }
-        self.session
-            .send(v1::control_envelope::Body::CapabilityRecord(
-                v1::CapabilityRecord {
-                    capability_session_id: self.session_id,
-                    type_url: type_url.to_owned(),
-                    payload: payload.into(),
-                },
-            ))
-            .await
-    }
-
-    /// Negotiates a replaceable QUIC datagram flow for this capability.
-    pub async fn open_datagram_flow(
-        &self,
-        payload_type_url: &str,
-    ) -> Result<DatagramFlow, SessionError> {
-        self.session
-            .ensure_capability_open(self.session_id, payload_type_url, true)
-            .await?;
-        if !self.supports_datagrams {
-            return Err(SessionError::UnexpectedRecord(
-                "capability does not advertise datagrams",
-            ));
-        }
-        if !self
-            .allowed_type_urls
-            .iter()
-            .any(|allowed| allowed == payload_type_url)
-        {
-            return Err(SessionError::UnexpectedRecord(
-                "datagram type URL was not advertised",
-            ));
-        }
-        let flow_id = self.session.allocate_flow_id();
-        let request_id = self.session.allocate_request_id();
-        self.session
-            .send_with_request(
-                request_id,
-                v1::control_envelope::Body::DatagramFlowOpen(v1::DatagramFlowOpen {
-                    capability_session_id: self.session_id,
-                    flow_id,
-                    payload_type_url: payload_type_url.to_owned(),
-                }),
-            )
-            .await?;
-        self.session
-            .wait_for_event(|event| {
-                matches!(event, SessionEvent::DatagramFlowOpened {
-                response_to, flow_id: opened
-            } if *response_to == request_id && *opened == flow_id)
+            .map_err(|err| match err {
+                quinn::ReadToEndError::Read(r) => SessionError::Read(r),
+                quinn::ReadToEndError::TooLong => {
+                    SessionError::Protocol(ProtocolViolation::ControlRecordTooLarge)
+                }
             })
-            .await?;
-        Ok(DatagramFlow {
-            session: self.session.clone(),
-            flow_id,
-            recv: Arc::new(Mutex::new(self.session.route_datagram_flow(flow_id))),
-        })
     }
 
-    /// Opens a reliable bidirectional stream bound to this capability. The
-    /// returned stream is ready for application bytes only after the required
-    /// `StreamOpen`/`StreamOpened` control exchange succeeds.
-    pub async fn open_stream(
-        &self,
-        payload_type_url: &str,
-    ) -> Result<ReliableStream, SessionError> {
-        self.session
-            .ensure_capability_open(self.session_id, payload_type_url, false)
-            .await?;
-        if !self
-            .allowed_type_urls
-            .iter()
-            .any(|allowed| allowed == payload_type_url)
-        {
-            return Err(SessionError::UnexpectedRecord(
-                "stream type URL was not advertised",
-            ));
-        }
-        let (send, recv) = self.session.0.connection.open_bi().await?;
-        let stream_id = u64::from(send.id());
-        let request_id = self.session.allocate_request_id();
-        self.session
-            .send_with_request(
-                request_id,
-                v1::control_envelope::Body::StreamOpen(v1::StreamOpen {
-                    quic_stream_id: stream_id,
-                    capability_session_id: self.session_id,
-                    payload_type_url: payload_type_url.to_owned(),
-                }),
-            )
-            .await?;
-        self.session
-            .wait_for_event(|event| {
-                matches!(event, SessionEvent::StreamOpened {
-                response_to, quic_stream_id
-            } if *response_to == request_id && *quic_stream_id == stream_id)
-            })
-            .await?;
-        Ok(ReliableStream {
-            stream_id,
-            send: ReliableSendStream {
-                stream_id,
-                inner: send,
-            },
-            recv: ReliableRecvStream {
-                stream_id,
-                inner: recv,
-            },
-        })
+    pub fn stop(&mut self, code: u32) {
+        let _ = self.inner.stop(code.into());
     }
 }
 
-/// A negotiated unreliable datagram path associated with one capability.
-///
-/// Received datagrams arrive through the connection-level dispatcher, which
-/// routes by the ANFR flow ID — so concurrent flows can never steal each
-/// other's packets the way multiple `connection.read_datagram()` callers
-/// would.
-#[derive(Clone)]
-pub struct DatagramFlow {
-    session: Session,
-    flow_id: u64,
-    recv: Arc<Mutex<tokio::sync::mpsc::Receiver<Bytes>>>,
+/// An incoming data QUIC stream whose in-band `StreamHeader` has been decoded
+/// and validated against the session's open capabilities.
+pub struct AcceptedStream {
+    pub capability_session_id: u64,
+    pub payload_type_url: String,
+    pub stream: ReliableStream,
 }
 
-/// Failure returned when an application datagram cannot be queued without
-/// re-entering Quinn's lossy `send_datagram` overflow path.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum DatagramSendError {
-    /// The connection's queue is busy. Callers carrying replaceable media
-    /// should drop the current access unit and wait for the next one.
-    #[error("datagram send buffer is full (available={available} required={required})")]
-    BufferFull { available: usize, required: usize },
-    /// The underlying transport rejected the datagram or the session closed.
-    #[error("QUIC datagram send failed: {0}")]
-    Transport(String),
+#[derive(Clone, Debug)]
+struct OpenCapability {
+    allowed_type_urls: Vec<String>,
 }
 
-/// Connection-wide counters suitable for host diagnostics and media policy.
-/// This intentionally exposes Anchor values rather than Quinn implementation
-/// types.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DatagramTransportStats {
-    pub rtt: std::time::Duration,
-    pub congestion_window_bytes: u64,
-    pub lost_packets: u64,
-    pub congestion_events: u64,
+struct BufferedControlSend {
+    stream: quinn::SendStream,
+    scratch: Vec<u8>,
 }
 
-// Quinn 0.11's lossy send path has a queue-accounting bug when it evicts old
-// datagrams after the configured buffer fills. Keep a small reserve so Anchor
-// never asks Quinn to perform that eviction. The per-fragment allowance
-// below accounts for Quinn's private `Datagram` bookkeeping; the public
-// `datagram_send_buffer_space()` API only subtracts one such item.
-const DATAGRAM_QUEUE_HEADROOM_BYTES: usize = 16 * 1024;
-const DATAGRAM_QUEUE_ITEM_BYTES: usize = 32;
-/// Staleness bound for the unreliable media queue, expressed as a drain time:
-/// a burst may never leave more than ~40 ms of backlog waiting behind
-/// congestion, so scene changes cannot stack stale frames ahead of the live
-/// one. A fixed byte bound would admit ~4 ms of backlog on a fast LAN but
-/// ~105 ms on a 20 Mbps uplink; scaling by the congestion controller's own
-/// pacing estimate (cwnd/RTT) keeps the *time* bound constant across paths.
-/// The byte bound is clamped between a small floor — so an idle queue always
-/// admits the next frame — and the previous fixed cap. Quinn's buffer itself
-/// is sized for the largest legal access unit (`DATAGRAM_SEND_BUFFER_BYTES`).
-const DATAGRAM_STALE_QUEUE_MAX: std::time::Duration = std::time::Duration::from_millis(40);
-const DATAGRAM_STALE_QUEUE_MIN_BYTES: usize = 32 * 1024;
-const DATAGRAM_STALE_QUEUE_BYTES: usize = 256 * 1024;
-
-impl DatagramFlow {
-    pub fn flow_id(&self) -> u64 {
-        self.flow_id
-    }
-
-    /// Current transport counters for diagnostics and adaptive media policy.
-    /// These are connection-wide because QUIC congestion control and the
-    /// datagram queue are shared by every capability flow.
-    pub fn transport_stats(&self) -> DatagramTransportStats {
-        let stats = self.session.0.connection.stats();
-        DatagramTransportStats {
-            rtt: stats.path.rtt,
-            congestion_window_bytes: stats.path.cwnd,
-            lost_packets: stats.path.lost_packets,
-            congestion_events: stats.path.congestion_events,
+impl BufferedControlSend {
+    fn new(stream: quinn::SendStream) -> Self {
+        Self {
+            stream,
+            scratch: Vec::with_capacity(512),
         }
     }
 
-    /// Current number of application-datagram bytes Quinn can accept.
-    pub fn send_buffer_space(&self) -> usize {
-        self.session.0.connection.datagram_send_buffer_space()
-    }
-
-    /// Maximum application payload accepted by the peer on the current path.
-    /// This value can change after path-MTU discovery or network migration.
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.session.0.connection.max_datagram_size()
-    }
-
-    pub fn send(&self, payload: Bytes) -> Result<(), DatagramSendError> {
-        self.session.send_datagram(payload)
-    }
-
-    /// Queue a complete replaceable access unit while holding the
-    /// connection-wide datagram lock. This prevents screen/camera producers
-    /// from interleaving fragments and, importantly, avoids queueing a partial
-    /// frame when there is not enough space for all of its fragments.
-    ///
-    /// Takes the packet vector by value so each fragment's `Bytes` moves into
-    /// the send queue — no per-fragment refcount churn on large keyframes.
-    pub fn send_many(&self, payloads: Vec<Bytes>) -> Result<(), DatagramSendError> {
-        self.session.send_datagrams_owned(payloads)
-    }
-
-    /// Receive the next application datagram routed to this flow. The
-    /// dispatcher only forwards packets whose ANFR flow ID matches; the
-    /// per-flow queue is bounded, so a stalled consumer drops rather than
-    /// accumulating stale media.
-    pub async fn recv(&self) -> Result<Bytes, SessionError> {
-        self.recv
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(SessionError::DatagramFlowEnded)
-    }
-
-    pub async fn close(&self) -> Result<(), SessionError> {
-        self.session
-            .0
-            .datagram_routes
-            .lock()
-            .unwrap()
-            .remove(&self.flow_id);
-        self.session.send_datagram_flow_closed(self.flow_id).await
-    }
-}
-
-struct SessionInner {
-    connection: quinn::Connection,
-    // Quinn's datagram queue is connection-scoped. Serialize submissions
-    // from independent screen/camera producers so queue accounting remains
-    // consistent when both flows are active at once.
-    datagram_send: std::sync::Mutex<()>,
-    // Receiving is connection-scoped too: one dispatcher task reads
-    // `read_datagram` and routes each packet to its flow's channel by the
-    // ANFR flow ID. Without it, two concurrent `DatagramFlow::recv` callers
-    // would steal each other's datagrams and drop them as wrong-flow.
-    datagram_routes: std::sync::Mutex<FxHashMap<u64, tokio::sync::mpsc::Sender<Bytes>>>,
-    datagram_dispatch_started: std::sync::atomic::AtomicBool,
-    control_send: Mutex<quinn::SendStream>,
-    control_recv: Mutex<ControlReader>,
-    event_wait: Mutex<()>,
-    queued_events: Mutex<VecDeque<SessionEvent>>,
-    capabilities: Mutex<HashMap<u64, CapabilityState>>,
-    next_request_id: AtomicU64,
-    next_capability_id: AtomicU64,
-    next_flow_id: AtomicU64,
-    peer: SessionPeer,
-    local_endpoints: Vec<v1::EndpointAdvertisement>,
-}
-
-/// An authenticated, protocol-ready Anchor session.
-#[derive(Clone)]
-pub struct Session(Arc<SessionInner>);
-
-/// A pairing-only control stream. It deliberately has no capability, stream,
-/// or datagram APIs: callers can only resolve the pending enrollment.
-pub struct PairingSession {
-    connection: quinn::Connection,
-    control_send: Mutex<quinn::SendStream>,
-    control_recv: Mutex<ControlReader>,
-    hello: pairing::Hello,
-}
-
-/// The first control record determines the connection phase. A peer cannot
-/// smuggle a pairing request into a normal session or vice versa.
-pub enum AcceptedSession {
-    Session(Session),
-    Pairing(Box<PairingSession>),
-}
-
-impl PairingSession {
-    /// Opens a pairing-only QUIC control stream. The caller configures the
-    /// endpoint with the invitation's certificate pin before calling this.
-    pub async fn connect(
-        endpoint: &quinn::Endpoint,
-        address: SocketAddr,
-        server_name: &str,
-        hello: pairing::Hello,
-    ) -> Result<Self, SessionError> {
-        let connection = endpoint.connect(address, server_name)?.await?;
-        validate_alpn(&connection)?;
-        let (mut send, recv) = connection.open_bi().await?;
-        let envelope = v1::ControlEnvelope {
-            request_id: 0,
-            response_to: 0,
-            body: Some(v1::control_envelope::Body::PairingHello(hello.to_wire())),
-        };
-        write_record(&mut send, &envelope, true).await?;
-        Ok(Self {
-            connection,
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(ControlReader::new(recv)),
-            hello,
-        })
-    }
-
-    pub fn hello(&self) -> &pairing::Hello {
-        &self.hello
-    }
-
-    /// Returns the peer leaf certificate DER for host enrollment policy.
-    pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
-        peer_certificate_der(&self.connection)
-    }
-
-    /// End this pairing-only connection without exposing the QUIC handle.
-    pub fn close(&self, code: u32, reason: &[u8]) {
-        self.connection.close(code.into(), reason);
-    }
-
-    /// Wait until the peer closes this pairing-only connection.
-    pub async fn closed(&self) {
-        let _ = self.connection.closed().await;
-    }
-
-    pub async fn approve(&self, transcript_hash: Vec<u8>) -> Result<(), SessionError> {
-        self.approve_with_identity(transcript_hash, Vec::new(), String::new())
-            .await
-    }
-
-    /// Resolves enrollment and returns the exact server certificate when the
-    /// initiator deliberately used a direct-address bootstrap. Normal pinned
-    /// pairing receives the same fields but does not need to consume them.
-    pub async fn approve_with_identity(
-        &self,
-        transcript_hash: Vec<u8>,
-        certificate_der: Vec<u8>,
-        device_id: String,
-    ) -> Result<(), SessionError> {
-        if certificate_der.len() > 4096 {
-            return Err(SessionError::UnexpectedRecord(
-                "pairing certificate exceeds 4096 bytes",
-            ));
-        }
-        self.send_resolution(v1::control_envelope::Body::PairingApprove(
-            v1::PairingApprove {
-                transcript_hash,
-                approver_certificate_der: certificate_der,
-                approver_device_id: device_id,
-            },
-        ))
-        .await
-    }
-
-    pub async fn reject(&self) -> Result<(), SessionError> {
-        self.send_resolution(v1::control_envelope::Body::PairingReject(
-            v1::PairingReject {},
-        ))
-        .await
-    }
-
-    async fn send_resolution(&self, body: v1::control_envelope::Body) -> Result<(), SessionError> {
-        let envelope = v1::ControlEnvelope {
-            request_id: 0,
-            response_to: 0,
-            body: Some(body),
-        };
-        let mut send = self.control_send.lock().await;
-        // This is the responder's first control record, so it carries its own
-        // direction-local ANCR preface even though the initiator already sent
-        // one on the reverse half of the QUIC stream.
-        write_record(&mut send, &envelope, true).await
-    }
-
-    /// Wait for the remote enrollment decision. This is used by a pairing
-    /// initiator after presenting its local approval UI.
-    pub async fn next_resolution(&self) -> Result<v1::control_envelope::Body, SessionError> {
-        let mut recv = self.control_recv.lock().await;
-        let envelope = recv.read_record().await?;
-        match envelope.body {
-            Some(body @ v1::control_envelope::Body::PairingApprove(_))
-            | Some(body @ v1::control_envelope::Body::PairingReject(_)) => Ok(body),
-            _ => Err(SessionError::UnexpectedRecord(
-                "expected pairing resolution",
-            )),
-        }
-    }
-}
-
-impl Session {
-    /// Connects to a peer using the endpoint's configured, pinned Quinn client
-    /// config. `server_name` is the certificate name, not a routing identity.
-    pub async fn connect(
-        endpoint: &quinn::Endpoint,
-        address: SocketAddr,
-        server_name: &str,
-        local: SessionIdentity,
-    ) -> Result<Self, SessionError> {
-        let connection = endpoint.connect(address, server_name)?.await?;
-        Self::establish(connection, local, SessionRole::Initiator).await
-    }
-
-    /// Accepts an incoming Quinn connection. The caller should perform its
-    /// certificate-pin decision in the endpoint's TLS verifier before passing
-    /// the `Incoming` handle here.
-    pub async fn accept(
-        incoming: quinn::Incoming,
-        local: SessionIdentity,
-    ) -> Result<Self, SessionError> {
-        match Self::accept_classified(incoming, local).await? {
-            AcceptedSession::Session(session) => Ok(session),
-            AcceptedSession::Pairing(_) => Err(SessionError::UnexpectedRecord(
-                "pairing connection passed to normal session acceptor",
-            )),
-        }
-    }
-
-    /// Accepts a connection after classifying its first control record. Hosts
-    /// must route `Pairing` to an explicit user-approval flow.
-    pub async fn accept_classified(
-        incoming: quinn::Incoming,
-        local: SessionIdentity,
-    ) -> Result<AcceptedSession, SessionError> {
-        let connection = incoming.await?;
-        validate_alpn(&connection)?;
-        let (send, mut reader) = {
-            let (send, recv) = connection.accept_bi().await?;
-            (send, ControlReader::new(recv))
-        };
-        let first = reader.read_record().await?;
-        match first.body.as_ref() {
-            Some(v1::control_envelope::Body::PairingHello(hello)) => {
-                let hello = pairing::Hello::from_wire(hello)?;
-                Ok(AcceptedSession::Pairing(Box::new(PairingSession {
-                    connection,
-                    control_send: Mutex::new(send),
-                    control_recv: Mutex::new(reader),
-                    hello,
-                })))
-            }
-            Some(v1::control_envelope::Body::SessionHello(_)) => Ok(AcceptedSession::Session(
-                Self::establish_responder(connection, local, send, reader, first).await?,
-            )),
-            _ => Err(SessionError::UnexpectedRecord(
-                "first control record must be SessionHello or PairingHello",
-            )),
-        }
-    }
-
-    pub fn peer(&self) -> &SessionPeer {
-        // The peer is immutable for the lifetime of a QUIC connection. This
-        // accessor avoids forcing callers to clone metadata for every event.
-        &self.0.peer
-    }
-
-    /// Returns the peer leaf certificate DER after the QUIC/TLS handshake.
-    /// Host pairing policy may compare it to its own persisted certificate pin.
-    pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
-        peer_certificate_der(&self.0.connection)
-    }
-
-    /// End this session without exposing the underlying QUIC connection.
-    pub fn close(&self, code: u32, reason: &[u8]) {
-        self.0.connection.close(code.into(), reason);
-    }
-
-    /// Reads and validates the next control event. Only one task should call
-    /// this at a time; concurrent writers are supported by the session mutex.
-    pub async fn next_event(&self) -> Result<SessionEvent, SessionError> {
-        if let Some(event) = self.0.queued_events.lock().await.pop_front() {
-            return Ok(event);
-        }
-        self.read_event().await
-    }
-
-    async fn read_event(&self) -> Result<SessionEvent, SessionError> {
-        let mut reader = self.0.control_recv.lock().await;
-        let envelope = reader.read_record().await?;
-        let event = decode_event(envelope)?;
-        self.validate_incoming_event(&event).await?;
-        Ok(event)
-    }
-
-    async fn wait_for_event<F>(&self, matches: F) -> Result<SessionEvent, SessionError>
-    where
-        F: Fn(&SessionEvent) -> bool,
-    {
-        let _wait = self.0.event_wait.lock().await;
-        loop {
-            let queued = {
-                let mut events = self.0.queued_events.lock().await;
-                events
-                    .iter()
-                    .position(&matches)
-                    .and_then(|index| events.remove(index))
-            };
-            if let Some(event) = queued {
-                return Ok(event);
-            }
-            let event = self.read_event().await?;
-            if matches(&event) {
-                return Ok(event);
-            }
-            self.0.queued_events.lock().await.push_back(event);
-        }
-    }
-
-    async fn ensure_capability_open(
-        &self,
-        capability_session_id: u64,
-        type_url: &str,
-        requires_datagrams: bool,
-    ) -> Result<(), SessionError> {
-        let capabilities = self.0.capabilities.lock().await;
-        let state = capabilities
-            .get(&capability_session_id)
-            .filter(|state| state.open)
-            .ok_or(SessionError::UnexpectedRecord(
-                "capability session is not open",
-            ))?;
-        if !state
-            .allowed_type_urls
-            .iter()
-            .any(|allowed| allowed == type_url)
-        {
-            return Err(SessionError::UnexpectedRecord(
-                "record type URL was not advertised",
-            ));
-        }
-        if requires_datagrams && !state.supports_datagrams {
-            return Err(SessionError::UnexpectedRecord(
-                "capability does not advertise datagrams",
-            ));
-        }
+    async fn write_record(&mut self, envelope: &v2::ControlEnvelope) -> Result<(), SessionError> {
+        encode_control_record_into(envelope, &mut self.scratch)?;
+        self.stream.write_all(&self.scratch).await?;
         Ok(())
     }
+}
 
-    async fn validate_incoming_event(&self, event: &SessionEvent) -> Result<(), SessionError> {
-        match event {
-            SessionEvent::CapabilityRecord {
-                capability_session_id,
-                type_url,
-                ..
-            } => {
-                self.ensure_capability_open(*capability_session_id, type_url, false)
-                    .await
+/// Pure, testable incremental decoder for length-delimited `ControlEnvelope`s.
+pub struct ControlRecordBuffer {
+    buf: BytesMut,
+}
+
+impl ControlRecordBuffer {
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::with_capacity(4096),
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Attempts to decode the next complete length-delimited `ControlEnvelope`
+    /// without allocating an intermediate payload `Vec`.
+    pub fn try_pop(&mut self) -> Result<Option<v2::ControlEnvelope>, ProtocolViolation> {
+        let mut value = 0u64;
+        for (index, &b) in self.buf.iter().take(10).enumerate() {
+            let length_bytes = index + 1;
+            if index == 9 && b > 1 {
+                return Err(ProtocolViolation::ControlRecordTooLarge);
             }
-            SessionEvent::CapabilityClosed {
-                capability_session_id,
-                ..
-            } => {
-                let mut capabilities = self.0.capabilities.lock().await;
-                let state = capabilities
-                    .get_mut(capability_session_id)
-                    .ok_or(SessionError::UnexpectedRecord("unknown capability session"))?;
-                state.open = false;
-                Ok(())
+            value |= u64::from(b & 0x7f) << (index * 7);
+            if b & 0x80 == 0 {
+                let len =
+                    usize::try_from(value).map_err(|_| ProtocolViolation::ControlRecordTooLarge)?;
+                if len > MAX_CONTROL_RECORD_BYTES {
+                    return Err(ProtocolViolation::ControlRecordTooLarge);
+                }
+                let total = length_bytes
+                    .checked_add(len)
+                    .ok_or(ProtocolViolation::ControlRecordTooLarge)?;
+                if self.buf.len() < total {
+                    return Ok(None);
+                }
+                let envelope = v2::ControlEnvelope::decode(&self.buf[length_bytes..total])
+                    .map_err(|_| ProtocolViolation::MalformedControlRecord)?;
+                self.buf.advance(total);
+                validate_control_envelope(&envelope)?;
+                return Ok(Some(envelope));
             }
-            SessionEvent::DatagramFlowOpenRequested {
-                capability_session_id,
-                payload_type_url,
-                ..
-            } => {
-                self.ensure_capability_open(*capability_session_id, payload_type_url, true)
-                    .await
-            }
-            _ => Ok(()),
         }
-    }
-
-    /// Opens a peer-advertised capability and waits for its positive reply.
-    /// Unrelated events are preserved for the next `next_event` call.
-    pub async fn open_capability(
-        &self,
-        endpoint_id: &str,
-        capability_name: &str,
-        capability_major: u32,
-    ) -> Result<Capability, SessionError> {
-        let advertisement = self
-            .peer()
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.endpoint_id == endpoint_id)
-            .and_then(|endpoint| {
-                endpoint.capabilities.iter().find(|capability| {
-                    capability.name == capability_name && capability.major == capability_major
-                })
-            })
-            .ok_or_else(|| SessionError::CapabilityUnavailable {
-                name: capability_name.to_owned(),
-                major: capability_major,
-            })?;
-        let capability_session_id = self.allocate_capability_id();
-        let request_id = self.allocate_request_id();
-        self.send_with_request(
-            request_id,
-            v1::control_envelope::Body::CapabilityOpen(v1::CapabilityOpen {
-                capability_session_id,
-                endpoint_id: endpoint_id.to_owned(),
-                capability_name: capability_name.to_owned(),
-                capability_major,
-            }),
-        )
-        .await?;
-
-        self.wait_for_event(|event| {
-            matches!(event, SessionEvent::CapabilityOpened {
-            response_to, capability_session_id: opened
-        } if *response_to == request_id && *opened == capability_session_id)
-        })
-        .await?;
-        let state = CapabilityState {
-            allowed_type_urls: Arc::new(advertisement.record_type_urls.clone()),
-            supports_datagrams: advertisement.supports_datagrams,
-            open: true,
-        };
-        self.0
-            .capabilities
-            .lock()
-            .await
-            .insert(capability_session_id, state.clone());
-        Ok(Capability {
-            session: self.clone(),
-            session_id: capability_session_id,
-            allowed_type_urls: state.allowed_type_urls,
-            supports_datagrams: state.supports_datagrams,
-        })
-    }
-
-    /// Sends a typed control record for a capability after the host has
-    /// approved an incoming request. The approval policy is intentionally
-    /// outside the connection object.
-    pub async fn send_capability_opened(
-        &self,
-        request_id: u64,
-        capability_session_id: u64,
-    ) -> Result<(), SessionError> {
-        self.send_response(
-            request_id,
-            v1::control_envelope::Body::CapabilityOpened(v1::CapabilityOpened {
-                capability_session_id,
-            }),
-        )
-        .await
-    }
-
-    /// Approves an incoming capability request and returns the provider-side
-    /// handle for sending records back on that negotiated session.
-    pub async fn accept_capability(
-        &self,
-        request_id: u64,
-        capability_session_id: u64,
-        endpoint_id: &str,
-        capability_name: &str,
-        capability_major: u32,
-    ) -> Result<Capability, SessionError> {
-        let advertisement = self
-            .0
-            .local_endpoints
-            .iter()
-            .find(|endpoint| endpoint.endpoint_id == endpoint_id)
-            .and_then(|endpoint| {
-                endpoint.capabilities.iter().find(|capability| {
-                    capability.name == capability_name && capability.major == capability_major
-                })
-            })
-            .ok_or_else(|| SessionError::CapabilityUnavailable {
-                name: capability_name.to_owned(),
-                major: capability_major,
-            })?;
-        let state = CapabilityState {
-            allowed_type_urls: Arc::new(advertisement.record_type_urls.clone()),
-            supports_datagrams: advertisement.supports_datagrams,
-            open: true,
-        };
-        self.0
-            .capabilities
-            .lock()
-            .await
-            .insert(capability_session_id, state.clone());
-        self.send_capability_opened(request_id, capability_session_id)
-            .await?;
-        Ok(Capability {
-            session: self.clone(),
-            session_id: capability_session_id,
-            allowed_type_urls: state.allowed_type_urls,
-            supports_datagrams: state.supports_datagrams,
-        })
-    }
-
-    pub async fn send_stream_opened(
-        &self,
-        request_id: u64,
-        quic_stream_id: u64,
-    ) -> Result<(), SessionError> {
-        self.send_response(
-            request_id,
-            v1::control_envelope::Body::StreamOpened(v1::StreamOpened { quic_stream_id }),
-        )
-        .await
-    }
-
-    /// Accept a peer-requested capability stream. The SDK rejects IDs that
-    /// cannot name a peer-initiated bidirectional stream, then verifies that
-    /// the accepted QUIC stream ID matches the negotiated ID before returning
-    /// application byte handles.
-    pub async fn accept_stream(
-        &self,
-        request_id: u64,
-        expected_stream_id: u64,
-    ) -> Result<ReliableStream, SessionError> {
-        if expected_stream_id == 0
-            || expected_stream_id > (1_u64 << 62) - 1
-            || expected_stream_id & 0b11 != 0
-        {
-            return Err(SessionError::UnexpectedRecord(
-                "StreamOpen did not name a client-initiated bidirectional stream",
-            ));
+        if self.buf.len() >= 10 {
+            return Err(ProtocolViolation::ControlRecordTooLarge);
         }
-        self.send_stream_opened(request_id, expected_stream_id)
-            .await?;
-        let (send, recv) = self.0.connection.accept_bi().await?;
-        let stream_id = u64::from(recv.id());
-        if stream_id != expected_stream_id {
-            return Err(SessionError::UnexpectedRecord(
-                "accepted QUIC stream ID did not match StreamOpen",
-            ));
-        }
-        Ok(ReliableStream {
-            stream_id,
-            send: ReliableSendStream {
-                stream_id,
-                inner: send,
-            },
-            recv: ReliableRecvStream {
-                stream_id,
-                inner: recv,
-            },
-        })
-    }
-
-    pub async fn send_capability_closed(
-        &self,
-        capability_session_id: u64,
-        reason: i32,
-    ) -> Result<(), SessionError> {
-        self.send(v1::control_envelope::Body::CapabilityClose(
-            v1::CapabilityClose {
-                capability_session_id,
-                reason,
-            },
-        ))
-        .await
-    }
-
-    pub async fn send_stream_closed(&self, quic_stream_id: u64) -> Result<(), SessionError> {
-        self.send(v1::control_envelope::Body::StreamClose(v1::StreamClose {
-            quic_stream_id,
-        }))
-        .await
-    }
-
-    pub async fn send_datagram_flow_opened(
-        &self,
-        request_id: u64,
-        flow_id: u64,
-    ) -> Result<(), SessionError> {
-        self.send_response(
-            request_id,
-            v1::control_envelope::Body::DatagramFlowOpened(v1::DatagramFlowOpened { flow_id }),
-        )
-        .await
-    }
-
-    /// Accept a peer-requested datagram flow after the application has
-    /// checked the capability session and payload type.
-    pub async fn accept_datagram_flow(
-        &self,
-        request_id: u64,
-        flow_id: u64,
-    ) -> Result<DatagramFlow, SessionError> {
-        self.send_datagram_flow_opened(request_id, flow_id).await?;
-        Ok(DatagramFlow {
-            session: self.clone(),
-            flow_id,
-            recv: Arc::new(Mutex::new(self.route_datagram_flow(flow_id))),
-        })
-    }
-
-    pub async fn send_datagram_flow_closed(&self, flow_id: u64) -> Result<(), SessionError> {
-        self.send(v1::control_envelope::Body::DatagramFlowClose(
-            v1::DatagramFlowClose { flow_id },
-        ))
-        .await
-    }
-
-    pub async fn send_ping(&self, nonce: u64) -> Result<(), SessionError> {
-        self.send(v1::control_envelope::Body::Ping(v1::Ping { nonce }))
-            .await
-    }
-
-    pub async fn send_pong(&self, nonce: u64) -> Result<(), SessionError> {
-        self.send(v1::control_envelope::Body::Pong(v1::Pong { nonce }))
-            .await
-    }
-
-    /// Sends an application datagram. Flow negotiation and the capability's
-    /// fixed binary header remain explicit at the capability layer.
-    pub fn send_datagram(&self, payload: Bytes) -> Result<(), DatagramSendError> {
-        self.send_datagrams(std::slice::from_ref(&payload))
-    }
-
-    /// Register a receive route for one datagram flow and lazily start the
-    /// connection-level dispatcher. Each route is a bounded channel: a full
-    /// queue drops the datagram, preserving QUIC's lossy semantics for media
-    /// without letting a stalled consumer grow unbounded.
-    fn route_datagram_flow(&self, flow_id: u64) -> tokio::sync::mpsc::Receiver<Bytes> {
-        // Room for one whole maximum-size access unit (~8007 fragments at
-        // MAX_FRAME_BYTES) plus slack: anything smaller can be dropped
-        // mid-frame only by a genuinely stalled consumer. The channel grows
-        // by allocation chunks, so the bound costs nothing while queues stay
-        // short.
-        const DATAGRAM_ROUTE_CAPACITY: usize = 8192;
-        let (tx, rx) = tokio::sync::mpsc::channel(DATAGRAM_ROUTE_CAPACITY);
-        self.0
-            .datagram_routes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(flow_id, tx);
-        if !self
-            .0
-            .datagram_dispatch_started
-            .swap(true, Ordering::AcqRel)
-        {
-            tokio::spawn(dispatch_datagrams(self.clone()));
-        }
-        rx
-    }
-
-    fn send_datagrams(&self, payloads: &[Bytes]) -> Result<(), DatagramSendError> {
-        if payloads.is_empty() {
-            return Ok(());
-        }
-        let _guard = self
-            .0
-            .datagram_send
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let available = self.0.connection.datagram_send_buffer_space();
-        let required = payloads
-            .iter()
-            .map(|payload| payload.len().saturating_add(DATAGRAM_QUEUE_ITEM_BYTES))
-            .sum::<usize>()
-            .saturating_add(DATAGRAM_QUEUE_HEADROOM_BYTES);
-        if self.datagram_admission_denied(available, required) {
-            return Err(DatagramSendError::BufferFull {
-                available,
-                required,
-            });
-        }
-        for payload in payloads {
-            self.0
-                .connection
-                .send_datagram(payload.clone())
-                .map_err(|error| DatagramSendError::Transport(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    /// All-or-nothing admission: the burst must physically fit in Quinn's
-    /// queue, and the backlog already waiting there must not exceed the
-    /// staleness bound. Oversized access units are not special-cased — they
-    /// pass as soon as congestion drains the backlog under the bound, which
-    /// is also what keeps a huge keyframe from starving forever.
-    fn datagram_admission_denied(&self, available: usize, required: usize) -> bool {
-        if required > available {
-            return true;
-        }
-        let queued = crate::quinn_transport::DATAGRAM_SEND_BUFFER_BYTES.saturating_sub(available);
-        // The staleness bound is clamped below by STALE_QUEUE_MIN_BYTES, so a
-        // backlog at or under that floor can never deny — skip the stats
-        // snapshot entirely on an empty or near-empty queue.
-        if queued <= DATAGRAM_STALE_QUEUE_MIN_BYTES {
-            return false;
-        }
-        let stats = self.0.connection.stats();
-        // cwnd/RTT approximates the pacing rate congestion control is
-        // enforcing right now; backlog beyond ~40 ms of drain time is stale.
-        let rate_bps = stats.path.cwnd as f64 / stats.path.rtt.as_secs_f64().max(1e-6);
-        let bound = (rate_bps * DATAGRAM_STALE_QUEUE_MAX.as_secs_f64()) as usize;
-        queued > bound.clamp(DATAGRAM_STALE_QUEUE_MIN_BYTES, DATAGRAM_STALE_QUEUE_BYTES)
-    }
-
-    /// Owned-packet variant of `send_datagrams`: identical admission logic,
-    /// but each `Bytes` moves into Quinn's queue instead of taking a refcount.
-    fn send_datagrams_owned(&self, payloads: Vec<Bytes>) -> Result<(), DatagramSendError> {
-        if payloads.is_empty() {
-            return Ok(());
-        }
-        let _guard = self
-            .0
-            .datagram_send
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let available = self.0.connection.datagram_send_buffer_space();
-        let required = payloads
-            .iter()
-            .map(|payload| payload.len().saturating_add(DATAGRAM_QUEUE_ITEM_BYTES))
-            .sum::<usize>()
-            .saturating_add(DATAGRAM_QUEUE_HEADROOM_BYTES);
-        if self.datagram_admission_denied(available, required) {
-            return Err(DatagramSendError::BufferFull {
-                available,
-                required,
-            });
-        }
-        for payload in payloads {
-            self.0
-                .connection
-                .send_datagram(payload)
-                .map_err(|error| DatagramSendError::Transport(error.to_string()))?;
-        }
-        Ok(())
-    }
-
-    async fn establish(
-        connection: quinn::Connection,
-        local: SessionIdentity,
-        role: SessionRole,
-    ) -> Result<Self, SessionError> {
-        validate_alpn(&connection)?;
-        let (mut send, recv) = connection.open_bi().await?;
-        let mut reader = ControlReader::new(recv);
-        // Both peers send their two handshake records immediately. Keep the
-        // pair in one QUIC write: this makes the initial control batch
-        // indivisible across implementations with different send schedulers.
-        let ready = v1::ControlEnvelope {
-            request_id: 0,
-            response_to: 0,
-            body: Some(v1::control_envelope::Body::SessionReady(v1::SessionReady {
-                protocol_version: Some(v1::ProtocolVersion {
-                    major: u32::from(PROTOCOL_MAJOR),
-                    minor: u32::from(PROTOCOL_MINOR),
-                }),
-            })),
-        };
-        write_records(&mut send, &[(&local.hello(), true), (&ready, false)]).await?;
-        let peer_hello = reader.read_record().await?;
-        let peer = peer_from_hello(peer_hello)?;
-        let ready = reader.read_record().await?;
-        validate_session_ready(ready)?;
-        let next_capability_id = match role {
-            SessionRole::Initiator => 1,
-        };
-        Ok(Self(Arc::new(SessionInner {
-            connection,
-            datagram_send: std::sync::Mutex::new(()),
-            datagram_routes: std::sync::Mutex::new(FxHashMap::default()),
-            datagram_dispatch_started: std::sync::atomic::AtomicBool::new(false),
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(reader),
-            event_wait: Mutex::new(()),
-            queued_events: Mutex::new(VecDeque::new()),
-            capabilities: Mutex::new(HashMap::new()),
-            next_request_id: AtomicU64::new(1),
-            next_capability_id: AtomicU64::new(next_capability_id),
-            next_flow_id: AtomicU64::new(next_capability_id),
-            peer,
-            local_endpoints: local.endpoints,
-        })))
-    }
-
-    async fn establish_responder(
-        connection: quinn::Connection,
-        local: SessionIdentity,
-        mut send: quinn::SendStream,
-        mut reader: ControlReader,
-        first: v1::ControlEnvelope,
-    ) -> Result<Self, SessionError> {
-        let peer = peer_from_hello(first)?;
-        let ready = v1::ControlEnvelope {
-            request_id: 0,
-            response_to: 0,
-            body: Some(v1::control_envelope::Body::SessionReady(v1::SessionReady {
-                protocol_version: Some(v1::ProtocolVersion {
-                    major: u32::from(PROTOCOL_MAJOR),
-                    minor: u32::from(PROTOCOL_MINOR),
-                }),
-            })),
-        };
-        write_records(&mut send, &[(&local.hello(), true), (&ready, false)]).await?;
-        let ready = reader.read_record().await?;
-        validate_session_ready(ready)?;
-        Ok(Self(Arc::new(SessionInner {
-            connection,
-            datagram_send: std::sync::Mutex::new(()),
-            datagram_routes: std::sync::Mutex::new(FxHashMap::default()),
-            datagram_dispatch_started: std::sync::atomic::AtomicBool::new(false),
-            control_send: Mutex::new(send),
-            control_recv: Mutex::new(reader),
-            event_wait: Mutex::new(()),
-            queued_events: Mutex::new(VecDeque::new()),
-            capabilities: Mutex::new(HashMap::new()),
-            next_request_id: AtomicU64::new(1),
-            next_capability_id: AtomicU64::new(2),
-            next_flow_id: AtomicU64::new(2),
-            peer,
-            local_endpoints: local.endpoints,
-        })))
-    }
-
-    async fn send(&self, body: v1::control_envelope::Body) -> Result<(), SessionError> {
-        self.send_envelope(v1::ControlEnvelope {
-            request_id: 0,
-            response_to: 0,
-            body: Some(body),
-        })
-        .await
-    }
-
-    async fn send_with_request(
-        &self,
-        request_id: u64,
-        body: v1::control_envelope::Body,
-    ) -> Result<(), SessionError> {
-        self.send_envelope(v1::ControlEnvelope {
-            request_id,
-            response_to: 0,
-            body: Some(body),
-        })
-        .await
-    }
-
-    async fn send_response(
-        &self,
-        response_to: u64,
-        body: v1::control_envelope::Body,
-    ) -> Result<(), SessionError> {
-        self.send_envelope(v1::ControlEnvelope {
-            request_id: 0,
-            response_to,
-            body: Some(body),
-        })
-        .await
-    }
-
-    async fn send_envelope(&self, envelope: v1::ControlEnvelope) -> Result<(), SessionError> {
-        // encode_record applies the envelope invariants; validating here too
-        // would double the check on every control send.
-        let mut send = self.0.control_send.lock().await;
-        write_record(&mut send, &envelope, false).await
-    }
-
-    fn allocate_request_id(&self) -> u64 {
-        allocate_nonzero(&self.0.next_request_id)
-    }
-    fn allocate_capability_id(&self) -> u64 {
-        allocate_nonzero(&self.0.next_capability_id)
-    }
-
-    fn allocate_flow_id(&self) -> u64 {
-        allocate_nonzero(&self.0.next_flow_id)
+        Ok(None)
     }
 }
 
-fn peer_certificate_der(connection: &quinn::Connection) -> Option<Vec<u8>> {
-    connection
-        .peer_identity()
-        .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
-        .and_then(|certificates| {
-            certificates
-                .first()
-                .map(|certificate| certificate.as_ref().to_vec())
-        })
-}
-
-fn validate_alpn(connection: &quinn::Connection) -> Result<(), SessionError> {
-    if connection
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|data| data.protocol)
-        .as_deref()
-        != Some(ALPN)
-    {
-        return Err(SessionError::UnexpectedRecord("QUIC ALPN is not anchor/1"));
-    }
-    Ok(())
-}
-
-fn allocate_nonzero(counter: &AtomicU64) -> u64 {
-    loop {
-        let value = counter.fetch_add(1, Ordering::Relaxed);
-        if value != 0 {
-            return value;
-        }
+impl Default for ControlRecordBuffer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-async fn write_record(
-    send: &mut quinn::SendStream,
-    envelope: &v1::ControlEnvelope,
-    first: bool,
-) -> Result<(), SessionError> {
-    let mut frame = Vec::new();
-    encode_record_into(envelope, first, &mut frame)?;
-    send.write_all(&frame).await?;
-    send.flush().await?;
-    Ok(())
-}
-
-async fn write_records(
-    send: &mut quinn::SendStream,
-    records: &[(&v1::ControlEnvelope, bool)],
-) -> Result<(), SessionError> {
-    let mut frame = Vec::new();
-    for (envelope, first) in records {
-        encode_record_into(envelope, *first, &mut frame)?;
-    }
-    send.write_all(&frame).await?;
-    send.flush().await?;
-    Ok(())
-}
-
-/// Encode one control record directly into `frame`. Prost's
-/// `encode_length_delimited` emits the same LEB128 length prefix as
-/// `encode_varint`, so this avoids the intermediate `encode_to_vec`
-/// allocation and payload memcpy the old two-step path needed.
-fn encode_record_into(
-    envelope: &v1::ControlEnvelope,
-    first: bool,
-    frame: &mut Vec<u8>,
-) -> Result<(), SessionError> {
+/// Encodes one length-delimited `ControlEnvelope` into a reusable scratch buffer,
+/// clearing it first so no trailing bytes from prior larger records ever leak.
+pub fn encode_control_record_into(
+    envelope: &v2::ControlEnvelope,
+    scratch: &mut Vec<u8>,
+) -> Result<(), ProtocolViolation> {
     validate_control_envelope(envelope)?;
-    if envelope.encoded_len() > MAX_CONTROL_RECORD_BYTES {
-        return Err(ProtocolViolation::ControlRecordTooLarge.into());
+    let len = envelope.encoded_len();
+    if len > MAX_CONTROL_RECORD_BYTES {
+        return Err(ProtocolViolation::ControlRecordTooLarge);
     }
-    frame.reserve(envelope.encoded_len() + 16);
-    if first {
-        frame.extend_from_slice(&CONTROL_MAGIC);
-        frame.push(PROTOCOL_MAJOR);
-        frame.push(PROTOCOL_MINOR);
-    }
+    scratch.clear();
+    scratch.reserve(10 + len);
     envelope
-        .encode_length_delimited(frame)
+        .encode_length_delimited(scratch)
         .map_err(|_| ProtocolViolation::MalformedControlRecord)?;
     Ok(())
 }
 
-/// Read connection-scoped QUIC datagrams and fan them out to per-flow
-/// channels by the ANFR flow ID. Datagrams for unregistered or closed flows
-/// are dropped; a full flow queue drops too — the receiver treats that as
-/// ordinary media loss and recovers from the next keyframe.
-async fn dispatch_datagrams(session: Session) {
-    // Media flows deliver thousands of consecutive datagrams to one flow ID;
-    // remember the last route so the common case skips the map lock, the hash
-    // probe, and the per-datagram `Sender` refcount churn.
-    let mut cached_route: Option<(u64, tokio::sync::mpsc::Sender<Bytes>)> = None;
-    loop {
-        let Ok(datagram) = session.0.connection.read_datagram().await else {
-            // Connection ended; dropping the session closes every channel.
-            return;
-        };
-        let Some(flow_id) = crate::video_frame::datagram_flow_id(&datagram) else {
-            continue;
-        };
-        if !matches!(&cached_route, Some((id, _)) if *id == flow_id) {
-            cached_route = session
-                .0
-                .datagram_routes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&flow_id)
-                .cloned()
-                .map(|sender| (flow_id, sender));
-        }
-        let Some((_, sender)) = &cached_route else {
-            continue;
-        };
-        if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = sender.try_send(datagram) {
-            session
-                .0
-                .datagram_routes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&flow_id);
-            cached_route = None;
-        }
-    }
+struct BufferedControlRecv {
+    stream: quinn::RecvStream,
+    buffer: ControlRecordBuffer,
+    chunk: [u8; 4096],
 }
 
-struct ControlReader {
-    recv: quinn::RecvStream,
-    first: bool,
-}
-
-impl ControlReader {
-    fn new(recv: quinn::RecvStream) -> Self {
-        Self { recv, first: true }
+impl BufferedControlRecv {
+    fn new(stream: quinn::RecvStream) -> Self {
+        Self {
+            stream,
+            buffer: ControlRecordBuffer::new(),
+            chunk: [0u8; 4096],
+        }
     }
 
-    async fn read_record(&mut self) -> Result<v1::ControlEnvelope, SessionError> {
-        if self.first {
-            let mut prefix = [0_u8; FIRST_RECORD_HEADER_BYTES];
-            read_control_exact(&mut self.recv, &mut prefix).await?;
-            if prefix[..CONTROL_MAGIC.len()] != CONTROL_MAGIC {
-                return Err(ProtocolViolation::InvalidControlMagic.into());
+    async fn read_record(&mut self) -> Result<v2::ControlEnvelope, SessionError> {
+        loop {
+            if let Some(env) = self.buffer.try_pop()? {
+                return Ok(env);
             }
-            // Major must match exactly. A peer's minor may be behind or equal
-            // to ours (minor changes are additive by policy); a peer ahead of
-            // us may rely on control-layer behavior we don't understand yet.
-            if prefix[CONTROL_MAGIC.len()] != PROTOCOL_MAJOR
-                || prefix[CONTROL_MAGIC.len() + 1] > PROTOCOL_MINOR
-            {
-                return Err(ProtocolViolation::UnsupportedControlVersion {
-                    major: prefix[CONTROL_MAGIC.len()],
-                    minor: prefix[CONTROL_MAGIC.len() + 1],
+            match self.stream.read(&mut self.chunk).await? {
+                Some(n) if n > 0 => self.buffer.push(&self.chunk[..n]),
+                _ => return Err(SessionError::ControlStreamEnded),
+            }
+        }
+    }
+}
+
+/// An authenticated, handshake-complete Anchor v2 session.
+///
+/// Cheap to clone: internal handles are synchronized per direction so control
+/// reads, control writes, in-band stream accepts, and datagram I/O can run
+/// concurrently without blocking one another.
+#[derive(Clone)]
+pub struct Session {
+    connection: quinn::Connection,
+    control_send: Arc<Mutex<BufferedControlSend>>,
+    control_recv: Arc<Mutex<BufferedControlRecv>>,
+    local_identity: Arc<SessionIdentity>,
+    peer: Arc<SessionPeer>,
+    next_request_id: Arc<AtomicU64>,
+    next_capability_id: Arc<AtomicU64>,
+    next_flow_id: Arc<AtomicU64>,
+    open_capabilities: Arc<RwLock<FxHashMap<u64, OpenCapability>>>,
+    max_datagram_backlog_bytes: usize,
+}
+
+impl Session {
+    /// Complete the outbound `SessionHello` / `SessionReady` handshake on an
+    /// already-connected QUIC connection.
+    pub(crate) async fn connect_on(
+        connection: quinn::Connection,
+        local_identity: SessionIdentity,
+    ) -> Result<Self, SessionError> {
+        let (mut send, mut recv) = connection.open_bi().await?;
+        write_first_control_record(&mut send, &local_identity.hello()).await?;
+
+        let peer_hello_env = read_first_control_record(&mut recv).await?;
+        let peer = match peer_hello_env.body {
+            Some(v2::control_envelope::Body::SessionHello(hello)) => parse_session_hello(hello)?,
+            _ => return Err(SessionError::UnexpectedRecord("expected SessionHello")),
+        };
+
+        write_control_record(&mut send, &session_ready_envelope()).await?;
+        let peer_ready = read_control_record(&mut recv).await?;
+        match peer_ready.body {
+            Some(v2::control_envelope::Body::SessionReady(ready)) => {
+                validate_protocol_version(ready.protocol_version.as_ref())?;
+            }
+            _ => return Err(SessionError::UnexpectedRecord("expected SessionReady")),
+        }
+
+        Ok(Self::new(
+            connection,
+            send,
+            recv,
+            local_identity,
+            peer,
+            SessionRole::Initiator,
+        ))
+    }
+
+    /// Accept an incoming QUIC connection and classify whether the peer opened
+    /// a normal session (`SessionHello`) or a pairing session (`PairingHello`).
+    pub(crate) async fn accept_classified(
+        incoming: quinn::Incoming,
+        local_identity: SessionIdentity,
+    ) -> Result<AcceptedSession, SessionError> {
+        let connection = incoming.await?;
+        let (mut send, mut recv) = connection.accept_bi().await?;
+        let first = read_first_control_record(&mut recv).await?;
+
+        match first.body {
+            Some(v2::control_envelope::Body::SessionHello(hello)) => {
+                let peer = parse_session_hello(hello)?;
+                write_first_control_record(&mut send, &local_identity.hello()).await?;
+                let peer_ready = read_control_record(&mut recv).await?;
+                match peer_ready.body {
+                    Some(v2::control_envelope::Body::SessionReady(ready)) => {
+                        validate_protocol_version(ready.protocol_version.as_ref())?;
+                    }
+                    _ => return Err(SessionError::UnexpectedRecord("expected SessionReady")),
                 }
-                .into());
+                write_control_record(&mut send, &session_ready_envelope()).await?;
+                Ok(AcceptedSession::Normal(Self::new(
+                    connection,
+                    send,
+                    recv,
+                    local_identity,
+                    peer,
+                    SessionRole::Responder,
+                )))
             }
-            self.first = false;
-        }
-        let length = read_varint(&mut self.recv).await?;
-        let length =
-            usize::try_from(length).map_err(|_| ProtocolViolation::ControlRecordTooLarge)?;
-        if length > MAX_CONTROL_RECORD_BYTES {
-            return Err(ProtocolViolation::ControlRecordTooLarge.into());
-        }
-        let mut payload = vec![0_u8; length];
-        read_control_exact(&mut self.recv, &mut payload).await?;
-        let envelope = v1::ControlEnvelope::decode(payload.as_slice())
-            .map_err(|_| ProtocolViolation::MalformedControlRecord)?;
-        validate_control_envelope(&envelope)?;
-        Ok(envelope)
-    }
-}
-
-async fn read_control_exact(
-    recv: &mut quinn::RecvStream,
-    bytes: &mut [u8],
-) -> Result<(), SessionError> {
-    match recv.read_exact(bytes).await {
-        Err(quinn::ReadExactError::FinishedEarly(_)) => Err(SessionError::ControlStreamEnded),
-        Err(error) => Err(SessionError::ReadExact(error)),
-        Ok(()) => Ok(()),
-    }
-}
-
-async fn read_varint(recv: &mut quinn::RecvStream) -> Result<u64, SessionError> {
-    let mut value = 0_u64;
-    for index in 0..10 {
-        let byte = match recv.read_u8().await {
-            Ok(byte) => byte,
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(SessionError::ControlStreamEnded);
+            Some(v2::control_envelope::Body::PairingHello(hello)) => {
+                let validated = pairing::Hello::from_wire(&hello)?;
+                Ok(AcceptedSession::Pairing(PairingSession {
+                    connection,
+                    send: Mutex::new(send),
+                    recv: Mutex::new(recv),
+                    first_record_written: Mutex::new(false),
+                    received_hello: Some(validated),
+                }))
             }
-            Err(error) => return Err(SessionError::Io(error)),
+            _ => Err(SessionError::UnexpectedRecord(
+                "expected SessionHello or PairingHello",
+            )),
+        }
+    }
+
+    fn new(
+        connection: quinn::Connection,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        local_identity: SessionIdentity,
+        peer: SessionPeer,
+        role: SessionRole,
+    ) -> Self {
+        let first_id = role.first_id();
+        Self {
+            connection,
+            control_send: Arc::new(Mutex::new(BufferedControlSend::new(send))),
+            control_recv: Arc::new(Mutex::new(BufferedControlRecv::new(recv))),
+            local_identity: Arc::new(local_identity),
+            peer: Arc::new(peer),
+            next_request_id: Arc::new(AtomicU64::new(first_id)),
+            next_capability_id: Arc::new(AtomicU64::new(first_id)),
+            next_flow_id: Arc::new(AtomicU64::new(first_id)),
+            open_capabilities: Arc::new(RwLock::new(FxHashMap::default())),
+            max_datagram_backlog_bytes: DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES,
+        }
+    }
+
+    pub fn peer(&self) -> &SessionPeer {
+        &self.peer
+    }
+
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        extract_peer_cert_der(&self.connection)
+    }
+
+    pub fn peer_certificate_fingerprint(&self) -> Option<[u8; SHA256_BYTES]> {
+        let der = self.peer_certificate_der()?;
+        Some(Sha256::digest(&der).into())
+    }
+
+    fn alloc_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(2, Ordering::Relaxed)
+    }
+
+    fn alloc_capability_id(&self) -> u64 {
+        self.next_capability_id.fetch_add(2, Ordering::Relaxed)
+    }
+
+    fn alloc_flow_id(&self) -> u64 {
+        self.next_flow_id.fetch_add(2, Ordering::Relaxed)
+    }
+
+    async fn send_control(&self, envelope: v2::ControlEnvelope) -> Result<(), SessionError> {
+        let mut send = self.control_send.lock().await;
+        send.write_record(&envelope).await
+    }
+
+    /// Request opening a capability advertised by the peer.
+    /// Returns `(request_id, capability_session_id)`. Wait for
+    /// `SessionEvent::CapabilityOpened` before sending records or streams.
+    pub async fn request_capability_open(
+        &self,
+        endpoint_id: &str,
+        capability_name: &str,
+        capability_major: u32,
+    ) -> Result<(u64, u64), SessionError> {
+        let (_, cap) = self
+            .peer
+            .find_capability(Some(endpoint_id), capability_name, capability_major)
+            .ok_or_else(|| SessionError::CapabilityUnavailable {
+                name: capability_name.to_string(),
+                major: capability_major,
+            })?;
+        let allowed_type_urls = cap.record_type_urls.clone();
+        let request_id = self.alloc_request_id();
+        let capability_session_id = self.alloc_capability_id();
+
+        self.open_capabilities.write().unwrap().insert(
+            capability_session_id,
+            OpenCapability { allowed_type_urls },
+        );
+
+        self.send_control(v2::ControlEnvelope {
+            request_id,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::CapabilityOpen(
+                v2::CapabilityOpen {
+                    capability_session_id,
+                    endpoint_id: endpoint_id.to_string(),
+                    capability_name: capability_name.to_string(),
+                    capability_major,
+                },
+            )),
+        })
+        .await?;
+
+        Ok((request_id, capability_session_id))
+    }
+
+    /// Approve an incoming `CapabilityOpenRequested` event and register its
+    /// advertised type URLs so incoming records and in-band streams are
+    /// validated against them.
+    pub async fn accept_capability_open(
+        &self,
+        request_id: u64,
+        capability_session_id: u64,
+        endpoint_id: &str,
+        capability_name: &str,
+        capability_major: u32,
+    ) -> Result<(), SessionError> {
+        let allowed_type_urls = self
+            .local_identity
+            .endpoints
+            .iter()
+            .find(|ep| ep.endpoint_id == endpoint_id)
+            .and_then(|ep| {
+                ep.capabilities
+                    .iter()
+                    .find(|cap| cap.name == capability_name && cap.major == capability_major)
+            })
+            .map(|cap| cap.record_type_urls.clone())
+            .ok_or_else(|| SessionError::CapabilityUnavailable {
+                name: capability_name.to_string(),
+                major: capability_major,
+            })?;
+
+        self.open_capabilities.write().unwrap().insert(
+            capability_session_id,
+            OpenCapability { allowed_type_urls },
+        );
+
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: request_id,
+            body: Some(v2::control_envelope::Body::CapabilityOpened(
+                v2::CapabilityOpened {
+                    capability_session_id,
+                },
+            )),
+        })
+        .await
+    }
+
+    /// Reject an incoming `CapabilityOpenRequested` with a protocol error code.
+    pub async fn reject_request(
+        &self,
+        request_id: u64,
+        code: v2::ErrorCode,
+        message: impl Into<String>,
+    ) -> Result<(), SessionError> {
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: request_id,
+            body: Some(v2::control_envelope::Body::ProtocolError(
+                v2::ProtocolError {
+                    code: code as i32,
+                    message: message.into(),
+                },
+            )),
+        })
+        .await
+    }
+
+    pub async fn close_capability(
+        &self,
+        capability_session_id: u64,
+        reason: v2::ErrorCode,
+    ) -> Result<(), SessionError> {
+        self.open_capabilities
+            .write()
+            .unwrap()
+            .remove(&capability_session_id);
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::CapabilityClose(
+                v2::CapabilityClose {
+                    capability_session_id,
+                    reason: reason as i32,
+                },
+            )),
+        })
+        .await
+    }
+
+    /// Send a typed protobuf record on the control stream for an open
+    /// capability session.
+    pub async fn send_record(
+        &self,
+        capability_session_id: u64,
+        type_url: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<(), SessionError> {
+        let type_url = type_url.into();
+        self.validate_capability_type_url(capability_session_id, &type_url)?;
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::CapabilityRecord(
+                v2::CapabilityRecord {
+                    capability_session_id,
+                    type_url,
+                    payload,
+                },
+            )),
+        })
+        .await
+    }
+
+    /// Open a reliable bidirectional data stream with an in-band
+    /// `StreamHeader` (0 extra RTT, no control-stream round-trip).
+    pub async fn open_stream(
+        &self,
+        capability_session_id: u64,
+        payload_type_url: impl Into<String>,
+    ) -> Result<ReliableStream, SessionError> {
+        let payload_type_url = payload_type_url.into();
+        self.validate_capability_type_url(capability_session_id, &payload_type_url)?;
+
+        let header = v2::StreamHeader {
+            capability_session_id,
+            payload_type_url,
         };
-        if index == 9 && byte > 1 {
-            return Err(ProtocolViolation::ControlRecordTooLarge.into());
+        let header_bytes = encode_stream_header(&header)?;
+
+        let (mut send, recv) = self.connection.open_bi().await?;
+        send.write_all(&header_bytes).await?;
+        Ok(ReliableStream {
+            send: ReliableSendStream { inner: send },
+            recv: ReliableRecvStream { inner: recv },
+        })
+    }
+
+    /// Accept the next incoming data QUIC bidirectional stream and validate its
+    /// in-band `StreamHeader` against currently open capabilities.
+    ///
+    /// Invalid or unauthorized headers immediately reset the stream with
+    /// `ERROR_CODE_PROTOCOL_VIOLATION` so malformed peers cannot consume
+    /// application resources.
+    pub async fn accept_stream(&self) -> Result<AcceptedStream, SessionError> {
+        let (mut send, mut recv) = self.connection.accept_bi().await?;
+        let header = match read_stream_header(&mut recv).await {
+            Ok(header) => header,
+            Err(err) => {
+                let code = (v2::ErrorCode::ProtocolViolation as u32).into();
+                let _ = send.reset(code);
+                let _ = recv.stop(code);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) =
+            self.validate_capability_type_url(header.capability_session_id, &header.payload_type_url)
+        {
+            let code = (v2::ErrorCode::ProtocolViolation as u32).into();
+            let _ = send.reset(code);
+            let _ = recv.stop(code);
+            return Err(err);
         }
-        value |= u64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            return Ok(value);
+
+        Ok(AcceptedStream {
+            capability_session_id: header.capability_session_id,
+            payload_type_url: header.payload_type_url,
+            stream: ReliableStream {
+                send: ReliableSendStream { inner: send },
+                recv: ReliableRecvStream { inner: recv },
+            },
+        })
+    }
+
+    pub async fn request_datagram_flow_open(
+        &self,
+        capability_session_id: u64,
+        payload_type_url: impl Into<String>,
+    ) -> Result<(u64, u64), SessionError> {
+        let payload_type_url = payload_type_url.into();
+        self.validate_capability_type_url(capability_session_id, &payload_type_url)?;
+        let request_id = self.alloc_request_id();
+        let flow_id = self.alloc_flow_id();
+        self.send_control(v2::ControlEnvelope {
+            request_id,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::DatagramFlowOpen(
+                v2::DatagramFlowOpen {
+                    capability_session_id,
+                    flow_id,
+                    payload_type_url,
+                },
+            )),
+        })
+        .await?;
+        Ok((request_id, flow_id))
+    }
+
+    pub async fn accept_datagram_flow_open(
+        &self,
+        request_id: u64,
+        flow_id: u64,
+    ) -> Result<(), SessionError> {
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: request_id,
+            body: Some(v2::control_envelope::Body::DatagramFlowOpened(
+                v2::DatagramFlowOpened { flow_id },
+            )),
+        })
+        .await
+    }
+
+    pub async fn close_datagram_flow(&self, flow_id: u64) -> Result<(), SessionError> {
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::DatagramFlowClose(
+                v2::DatagramFlowClose { flow_id },
+            )),
+        })
+        .await
+    }
+
+    pub fn datagram_stats(&self) -> DatagramTransportStats {
+        DatagramTransportStats {
+            max_datagram_size: self.connection.max_datagram_size(),
+            queued_bytes: quinn_transport::DATAGRAM_SEND_BUFFER_BYTES
+                .saturating_sub(self.connection.datagram_send_buffer_space()),
         }
     }
-    Err(ProtocolViolation::ControlRecordTooLarge.into())
+
+    pub fn send_datagram(&self, payload: Bytes) -> Result<(), DatagramSendError> {
+        let Some(max_bytes) = self.connection.max_datagram_size() else {
+            return Err(DatagramSendError::UnsupportedByPeer);
+        };
+        if payload.len() > max_bytes {
+            return Err(DatagramSendError::TooLarge { max_bytes });
+        }
+        let stats = self.datagram_stats();
+        if stats.queued_bytes.saturating_add(payload.len()) > self.max_datagram_backlog_bytes {
+            return Err(DatagramSendError::QueueFull);
+        }
+        self.connection
+            .send_datagram(payload)
+            .map_err(|err| match err {
+                quinn::SendDatagramError::UnsupportedByPeer => {
+                    DatagramSendError::UnsupportedByPeer
+                }
+                quinn::SendDatagramError::TooLarge => DatagramSendError::TooLarge { max_bytes },
+                quinn::SendDatagramError::Disabled => DatagramSendError::UnsupportedByPeer,
+                quinn::SendDatagramError::ConnectionLost(_) => DatagramSendError::ConnectionClosed,
+            })
+    }
+
+    /// Send a batch of datagrams (e.g. one fragmented video frame), checking
+    /// MTU and bounded backlog once for the whole batch to cut per-packet overhead.
+    pub fn send_datagrams(&self, packets: &[Bytes]) -> Result<(), DatagramSendError> {
+        let Some(max_bytes) = self.connection.max_datagram_size() else {
+            return Err(DatagramSendError::UnsupportedByPeer);
+        };
+        let mut total_bytes = 0usize;
+        for p in packets {
+            if p.len() > max_bytes {
+                return Err(DatagramSendError::TooLarge { max_bytes });
+            }
+            total_bytes = total_bytes.saturating_add(p.len());
+        }
+        let queued = quinn_transport::DATAGRAM_SEND_BUFFER_BYTES
+            .saturating_sub(self.connection.datagram_send_buffer_space());
+        if queued.saturating_add(total_bytes) > self.max_datagram_backlog_bytes {
+            return Err(DatagramSendError::QueueFull);
+        }
+        for p in packets {
+            self.connection
+                .send_datagram(p.clone())
+                .map_err(|err| match err {
+                    quinn::SendDatagramError::UnsupportedByPeer => {
+                        DatagramSendError::UnsupportedByPeer
+                    }
+                    quinn::SendDatagramError::TooLarge => {
+                        DatagramSendError::TooLarge { max_bytes }
+                    }
+                    quinn::SendDatagramError::Disabled => DatagramSendError::UnsupportedByPeer,
+                    quinn::SendDatagramError::ConnectionLost(_) => {
+                        DatagramSendError::ConnectionClosed
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
+    pub async fn recv_datagram(&self) -> Result<Bytes, SessionError> {
+        self.connection
+            .read_datagram()
+            .await
+            .map_err(|_| SessionError::DatagramFlowEnded)
+    }
+
+    pub async fn ping(&self, nonce: u64) -> Result<u64, SessionError> {
+        let request_id = self.alloc_request_id();
+        self.send_control(v2::ControlEnvelope {
+            request_id,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::Ping(v2::Ping { nonce })),
+        })
+        .await?;
+        Ok(request_id)
+    }
+
+    pub async fn pong(&self, request_id: u64, nonce: u64) -> Result<(), SessionError> {
+        self.send_control(v2::ControlEnvelope {
+            request_id: 0,
+            response_to: request_id,
+            body: Some(v2::control_envelope::Body::Pong(v2::Pong { nonce })),
+        })
+        .await
+    }
+
+    /// Read the next control event from the peer.
+    pub async fn next_event(&self) -> Result<SessionEvent, SessionError> {
+        let mut recv = self.control_recv.lock().await;
+        let env = recv.read_record().await?;
+        drop(recv);
+
+        match env.body {
+            Some(v2::control_envelope::Body::CapabilityOpen(open)) => {
+                Ok(SessionEvent::CapabilityOpenRequested {
+                    request_id: env.request_id,
+                    capability_session_id: open.capability_session_id,
+                    endpoint_id: open.endpoint_id,
+                    capability_name: open.capability_name,
+                    capability_major: open.capability_major,
+                })
+            }
+            Some(v2::control_envelope::Body::CapabilityOpened(opened)) => {
+                Ok(SessionEvent::CapabilityOpened {
+                    response_to: env.response_to,
+                    capability_session_id: opened.capability_session_id,
+                })
+            }
+            Some(v2::control_envelope::Body::CapabilityClose(close)) => {
+                self.open_capabilities
+                    .write()
+                    .unwrap()
+                    .remove(&close.capability_session_id);
+                Ok(SessionEvent::CapabilityClosed {
+                    capability_session_id: close.capability_session_id,
+                    reason: close.reason,
+                })
+            }
+            Some(v2::control_envelope::Body::CapabilityRecord(record)) => {
+                self.validate_capability_type_url(record.capability_session_id, &record.type_url)?;
+                Ok(SessionEvent::CapabilityRecord {
+                    capability_session_id: record.capability_session_id,
+                    type_url: record.type_url,
+                    payload: record.payload,
+                })
+            }
+            Some(v2::control_envelope::Body::DatagramFlowOpen(open)) => {
+                self.validate_capability_type_url(
+                    open.capability_session_id,
+                    &open.payload_type_url,
+                )?;
+                Ok(SessionEvent::DatagramFlowOpenRequested {
+                    request_id: env.request_id,
+                    capability_session_id: open.capability_session_id,
+                    flow_id: open.flow_id,
+                    payload_type_url: open.payload_type_url,
+                })
+            }
+            Some(v2::control_envelope::Body::DatagramFlowOpened(opened)) => {
+                Ok(SessionEvent::DatagramFlowOpened {
+                    response_to: env.response_to,
+                    flow_id: opened.flow_id,
+                })
+            }
+            Some(v2::control_envelope::Body::DatagramFlowClose(close)) => {
+                Ok(SessionEvent::DatagramFlowClosed {
+                    flow_id: close.flow_id,
+                })
+            }
+            Some(v2::control_envelope::Body::Ping(ping)) => Ok(SessionEvent::Ping {
+                request_id: env.request_id,
+                nonce: ping.nonce,
+            }),
+            Some(v2::control_envelope::Body::Pong(pong)) => Ok(SessionEvent::Pong {
+                response_to: env.response_to,
+                nonce: pong.nonce,
+            }),
+            Some(v2::control_envelope::Body::ProtocolError(err)) => {
+                Ok(SessionEvent::ProtocolError {
+                    response_to: env.response_to,
+                    code: err.code,
+                    message: err.message,
+                })
+            }
+            Some(v2::control_envelope::Body::SessionClose(close)) => {
+                Ok(SessionEvent::SessionClosed {
+                    reason: close.reason,
+                })
+            }
+            _ => Err(SessionError::UnexpectedRecord(
+                "unexpected control message in active session",
+            )),
+        }
+    }
+
+    pub async fn close(&self, reason: v2::ErrorCode) {
+        let _ = self
+            .send_control(v2::ControlEnvelope {
+                request_id: 0,
+                response_to: 0,
+                body: Some(v2::control_envelope::Body::SessionClose(v2::SessionClose {
+                    reason: reason as i32,
+                })),
+            })
+            .await;
+        self.connection.close((reason as u32).into(), b"closed");
+    }
+
+    fn validate_capability_type_url(
+        &self,
+        session_id: u64,
+        type_url: &str,
+    ) -> Result<(), SessionError> {
+        let guard = self.open_capabilities.read().unwrap();
+        let cap = guard
+            .get(&session_id)
+            .ok_or(SessionError::CapabilityNotOpen(session_id))?;
+        if cap.allowed_type_urls.iter().any(|u| u == type_url) {
+            Ok(())
+        } else {
+            Err(SessionError::TypeUrlNotAllowed {
+                session_id,
+                type_url: type_url.to_string(),
+            })
+        }
+    }
 }
 
-fn peer_from_hello(envelope: v1::ControlEnvelope) -> Result<SessionPeer, SessionError> {
-    let Some(v1::control_envelope::Body::SessionHello(hello)) = envelope.body else {
-        return Err(SessionError::UnexpectedRecord("expected SessionHello"));
-    };
-    let version = hello
-        .protocol_version
-        .ok_or(SessionError::UnexpectedRecord(
-            "SessionHello missing version",
-        ))?;
-    if version.major != u32::from(PROTOCOL_MAJOR) || version.minor > u32::from(PROTOCOL_MINOR) {
-        return Err(ProtocolViolation::UnsupportedControlVersion {
-            major: version.major as u8,
-            minor: version.minor as u8,
-        }
-        .into());
+/// A pairing-only QUIC session. Cannot open capabilities, streams, or datagrams.
+pub struct PairingSession {
+    connection: quinn::Connection,
+    send: Mutex<quinn::SendStream>,
+    recv: Mutex<quinn::RecvStream>,
+    first_record_written: Mutex<bool>,
+    received_hello: Option<pairing::Hello>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairingOutcome {
+    Approved {
+        transcript_hash: [u8; SHA256_BYTES],
+        approver_certificate_der: Vec<u8>,
+    },
+    Rejected,
+}
+
+impl PairingSession {
+    pub(crate) async fn connect_on(connection: quinn::Connection) -> Result<Self, SessionError> {
+        let (send, recv) = connection.open_bi().await?;
+        Ok(Self {
+            connection,
+            send: Mutex::new(send),
+            recv: Mutex::new(recv),
+            first_record_written: Mutex::new(false),
+            received_hello: None,
+        })
     }
-    let node_id = hello.node_id.ok_or(SessionError::UnexpectedRecord(
-        "SessionHello missing node ID",
-    ))?;
-    let node_id_bytes = node_id.value;
-    let node_id_length = node_id_bytes.len();
-    let node_id = node_id_bytes
-        .try_into()
-        .map_err(|_| ProtocolViolation::InvalidLength {
+
+    pub fn received_hello(&self) -> Option<&pairing::Hello> {
+        self.received_hello.as_ref()
+    }
+
+    pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        extract_peer_cert_der(&self.connection)
+    }
+
+    pub fn peer_certificate_fingerprint(&self) -> Option<[u8; SHA256_BYTES]> {
+        let der = self.peer_certificate_der()?;
+        Some(Sha256::digest(&der).into())
+    }
+
+    async fn write_record(&self, env: &v2::ControlEnvelope) -> Result<(), SessionError> {
+        let mut written = self.first_record_written.lock().await;
+        let mut send = self.send.lock().await;
+        if !*written {
+            write_first_control_record(&mut send, env).await?;
+            *written = true;
+        } else {
+            write_control_record(&mut send, env).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_hello(&self, hello: &pairing::Hello) -> Result<(), SessionError> {
+        self.write_record(&v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::PairingHello(hello.to_wire())),
+        })
+        .await
+    }
+
+    pub async fn approve(
+        &self,
+        transcript_hash: [u8; SHA256_BYTES],
+        approver_certificate_der: Vec<u8>,
+    ) -> Result<(), SessionError> {
+        self.write_record(&v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::PairingApprove(
+                v2::PairingApprove {
+                    transcript_hash: transcript_hash.to_vec(),
+                    approver_certificate_der,
+                },
+            )),
+        })
+        .await
+    }
+
+    pub async fn reject(&self) -> Result<(), SessionError> {
+        self.write_record(&v2::ControlEnvelope {
+            request_id: 0,
+            response_to: 0,
+            body: Some(v2::control_envelope::Body::PairingReject(
+                v2::PairingReject {},
+            )),
+        })
+        .await
+    }
+
+    pub async fn wait_outcome(&self) -> Result<PairingOutcome, SessionError> {
+        let mut recv = self.recv.lock().await;
+        let env = if self.received_hello.is_some() {
+            read_control_record(&mut recv).await?
+        } else {
+            read_first_control_record(&mut recv).await?
+        };
+        match env.body {
+            Some(v2::control_envelope::Body::PairingApprove(approve)) => {
+                let hash: [u8; SHA256_BYTES] = approve
+                    .transcript_hash
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| {
+                        SessionError::Protocol(ProtocolViolation::InvalidLength {
+                            field: "transcript_hash",
+                            expected: SHA256_BYTES,
+                            actual: approve.transcript_hash.len(),
+                        })
+                    })?;
+                Ok(PairingOutcome::Approved {
+                    transcript_hash: hash,
+                    approver_certificate_der: approve.approver_certificate_der,
+                })
+            }
+            Some(v2::control_envelope::Body::PairingReject(_)) => Ok(PairingOutcome::Rejected),
+            _ => Err(SessionError::UnexpectedRecord(
+                "expected PairingApprove or PairingReject",
+            )),
+        }
+    }
+
+    pub fn close(&self) {
+        self.connection.close(0u32.into(), b"pairing finished");
+    }
+}
+
+// ── Wire helpers ────────────────────────────────────────────────────────────
+
+fn session_ready_envelope() -> v2::ControlEnvelope {
+    v2::ControlEnvelope {
+        request_id: 0,
+        response_to: 0,
+        body: Some(v2::control_envelope::Body::SessionReady(v2::SessionReady {
+            protocol_version: Some(v2::ProtocolVersion {
+                major: u32::from(PROTOCOL_MAJOR),
+                minor: u32::from(PROTOCOL_MINOR),
+            }),
+        })),
+    }
+}
+
+fn validate_protocol_version(
+    version: Option<&v2::ProtocolVersion>,
+) -> Result<(), ProtocolViolation> {
+    let v = version.ok_or(ProtocolViolation::UnsupportedMajor(0))?;
+    if v.major != u32::from(PROTOCOL_MAJOR) {
+        return Err(ProtocolViolation::UnsupportedMajor(v.major));
+    }
+    if v.minor > u32::from(PROTOCOL_MINOR) {
+        return Err(ProtocolViolation::UnsupportedMinor(v.minor));
+    }
+    Ok(())
+}
+
+fn parse_session_hello(hello: v2::SessionHello) -> Result<SessionPeer, SessionError> {
+    validate_protocol_version(hello.protocol_version.as_ref())?;
+    let node_id_msg = hello
+        .node_id
+        .ok_or(ProtocolViolation::InvalidLength {
             field: "node_id",
             expected: NODE_ID_BYTES,
-            actual: node_id_length,
+            actual: 0,
         })?;
-    let display = hello.display.ok_or(SessionError::UnexpectedRecord(
-        "SessionHello missing display",
-    ))?;
+    let node_id: [u8; NODE_ID_BYTES] =
+        node_id_msg
+            .value
+            .as_slice()
+            .try_into()
+            .map_err(|_| ProtocolViolation::InvalidLength {
+                field: "node_id",
+                expected: NODE_ID_BYTES,
+                actual: node_id_msg.value.len(),
+            })?;
+    let display = hello.display.unwrap_or_default();
     Ok(SessionPeer {
         node_id,
         display_name: display.display_name,
@@ -1597,132 +1246,142 @@ fn peer_from_hello(envelope: v1::ControlEnvelope) -> Result<SessionPeer, Session
     })
 }
 
-fn validate_session_ready(envelope: v1::ControlEnvelope) -> Result<(), SessionError> {
-    let Some(v1::control_envelope::Body::SessionReady(ready)) = envelope.body else {
-        return Err(SessionError::UnexpectedRecord("expected SessionReady"));
-    };
-    let version = ready
-        .protocol_version
-        .ok_or(SessionError::UnexpectedRecord(
-            "SessionReady missing version",
-        ))?;
-    if version.major != u32::from(PROTOCOL_MAJOR) || version.minor > u32::from(PROTOCOL_MINOR) {
-        return Err(ProtocolViolation::UnsupportedControlVersion {
-            major: version.major as u8,
-            minor: version.minor as u8,
-        }
-        .into());
-    }
+fn extract_peer_cert_der(connection: &quinn::Connection) -> Option<Vec<u8>> {
+    let identity = connection.peer_identity()?;
+    let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
+    certs.first().map(|cert| cert.as_ref().to_vec())
+}
+
+async fn write_first_control_record(
+    send: &mut quinn::SendStream,
+    envelope: &v2::ControlEnvelope,
+) -> Result<(), SessionError> {
+    let bytes = crate::encode_first_control_record(envelope)?;
+    send.write_all(&bytes).await?;
     Ok(())
 }
 
-fn decode_event(envelope: v1::ControlEnvelope) -> Result<SessionEvent, SessionError> {
-    let response_to = envelope.response_to;
-    match envelope.body.ok_or(ProtocolViolation::MissingBody)? {
-        v1::control_envelope::Body::CapabilityOpen(message) => {
-            Ok(SessionEvent::CapabilityOpenRequested {
-                request_id: envelope.request_id,
-                capability_session_id: message.capability_session_id,
-                endpoint_id: message.endpoint_id,
-                capability_name: message.capability_name,
-                capability_major: message.capability_major,
-            })
-        }
-        v1::control_envelope::Body::CapabilityOpened(message) => {
-            Ok(SessionEvent::CapabilityOpened {
-                response_to,
-                capability_session_id: message.capability_session_id,
-            })
-        }
-        v1::control_envelope::Body::CapabilityClose(message) => {
-            Ok(SessionEvent::CapabilityClosed {
-                capability_session_id: message.capability_session_id,
-                reason: message.reason,
-            })
-        }
-        v1::control_envelope::Body::CapabilityRecord(message) => {
-            Ok(SessionEvent::CapabilityRecord {
-                capability_session_id: message.capability_session_id,
-                type_url: message.type_url,
-                payload: message.payload,
-            })
-        }
-        v1::control_envelope::Body::StreamOpen(message) => Ok(SessionEvent::StreamOpenRequested {
-            request_id: envelope.request_id,
-            quic_stream_id: message.quic_stream_id,
-            capability_session_id: message.capability_session_id,
-            payload_type_url: message.payload_type_url,
-        }),
-        v1::control_envelope::Body::StreamOpened(message) => Ok(SessionEvent::StreamOpened {
-            response_to,
-            quic_stream_id: message.quic_stream_id,
-        }),
-        v1::control_envelope::Body::StreamClose(message) => Ok(SessionEvent::StreamClosed {
-            quic_stream_id: message.quic_stream_id,
-        }),
-        v1::control_envelope::Body::DatagramFlowOpen(message) => {
-            Ok(SessionEvent::DatagramFlowOpenRequested {
-                request_id: envelope.request_id,
-                capability_session_id: message.capability_session_id,
-                flow_id: message.flow_id,
-                payload_type_url: message.payload_type_url,
-            })
-        }
-        v1::control_envelope::Body::DatagramFlowOpened(message) => {
-            Ok(SessionEvent::DatagramFlowOpened {
-                response_to,
-                flow_id: message.flow_id,
-            })
-        }
-        v1::control_envelope::Body::DatagramFlowClose(message) => {
-            Ok(SessionEvent::DatagramFlowClosed {
-                flow_id: message.flow_id,
-            })
-        }
-        v1::control_envelope::Body::Ping(message) => Ok(SessionEvent::Ping {
-            nonce: message.nonce,
-        }),
-        v1::control_envelope::Body::Pong(message) => Ok(SessionEvent::Pong {
-            nonce: message.nonce,
-        }),
-        v1::control_envelope::Body::ProtocolError(message) => Ok(SessionEvent::ProtocolError {
-            response_to,
-            code: message.code,
-            message: message.message,
-        }),
-        v1::control_envelope::Body::SessionClose(message) => Ok(SessionEvent::SessionClosed {
-            reason: message.reason,
-        }),
-        _ => Err(SessionError::UnexpectedRecord(
-            "session setup record after handshake",
-        )),
+async fn write_control_record(
+    send: &mut quinn::SendStream,
+    envelope: &v2::ControlEnvelope,
+) -> Result<(), SessionError> {
+    validate_control_envelope(envelope)?;
+    let len = envelope.encoded_len();
+    if len > MAX_CONTROL_RECORD_BYTES {
+        return Err(SessionError::Protocol(
+            ProtocolViolation::ControlRecordTooLarge,
+        ));
     }
+    let mut buf = Vec::with_capacity(10 + len);
+    envelope
+        .encode_length_delimited(&mut buf)
+        .map_err(|_| SessionError::Protocol(ProtocolViolation::MalformedControlRecord))?;
+    send.write_all(&buf).await?;
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ids_are_nonzero_and_skip_wraparound() {
-        let counter = AtomicU64::new(u64::MAX);
-        assert_eq!(allocate_nonzero(&counter), u64::MAX);
-        assert_eq!(allocate_nonzero(&counter), 1);
+async fn read_first_control_record(
+    recv: &mut quinn::RecvStream,
+) -> Result<v2::ControlEnvelope, SessionError> {
+    let mut header = [0u8; FIRST_RECORD_HEADER_BYTES];
+    recv.read_exact(&mut header).await.map_err(|err| match err {
+        quinn::ReadExactError::FinishedEarly(_) => SessionError::ControlStreamEnded,
+        other => SessionError::ReadExact(other),
+    })?;
+    if header[..CONTROL_MAGIC.len()] != CONTROL_MAGIC {
+        return Err(SessionError::Protocol(
+            ProtocolViolation::InvalidControlMagic,
+        ));
     }
-
-    #[test]
-    fn capability_records_require_advertised_type_url() {
-        let capability = v1::CapabilityAdvertisement {
-            name: "org.anchor.clipboard".into(),
-            major: 1,
-            record_type_urls: vec!["type.googleapis.com/example.Clipboard".into()],
-            supports_datagrams: false,
-        };
-        assert!(
-            capability
-                .record_type_urls
-                .iter()
-                .any(|url| url == "type.googleapis.com/example.Clipboard")
-        );
+    let major = header[CONTROL_MAGIC.len()];
+    let minor = header[CONTROL_MAGIC.len() + 1];
+    if major != PROTOCOL_MAJOR || minor > PROTOCOL_MINOR {
+        return Err(SessionError::Protocol(
+            ProtocolViolation::UnsupportedControlVersion { major, minor },
+        ));
     }
+    read_control_record(recv).await
+}
+
+async fn read_control_record(
+    recv: &mut quinn::RecvStream,
+) -> Result<v2::ControlEnvelope, SessionError> {
+    let length = read_varint_from_stream(recv, MAX_CONTROL_RECORD_BYTES).await?;
+    let mut payload = vec![0u8; length];
+    recv.read_exact(&mut payload).await?;
+    let envelope = v2::ControlEnvelope::decode(payload.as_slice())
+        .map_err(|_| SessionError::Protocol(ProtocolViolation::MalformedControlRecord))?;
+    validate_control_envelope(&envelope)?;
+    Ok(envelope)
+}
+
+async fn read_stream_header(
+    recv: &mut quinn::RecvStream,
+) -> Result<v2::StreamHeader, SessionError> {
+    let mut raw = Vec::with_capacity(128);
+    // Read varint length prefix first, enforcing MAX_STREAM_HEADER_BYTES before allocation.
+    let mut value = 0u64;
+    for index in 0..10 {
+        let mut byte = [0u8; 1];
+        recv.read_exact(&mut byte).await?;
+        let b = byte[0];
+        raw.push(b);
+        if index == 9 && b > 1 {
+            return Err(SessionError::Protocol(
+                ProtocolViolation::StreamHeaderTooLarge,
+            ));
+        }
+        value |= u64::from(b & 0x7f) << (index * 7);
+        if b & 0x80 == 0 {
+            let len = usize::try_from(value)
+                .map_err(|_| SessionError::Protocol(ProtocolViolation::StreamHeaderTooLarge))?;
+            if len > MAX_STREAM_HEADER_BYTES {
+                return Err(SessionError::Protocol(
+                    ProtocolViolation::StreamHeaderTooLarge,
+                ));
+            }
+            let prefix_len = raw.len();
+            raw.resize(prefix_len + len, 0);
+            recv.read_exact(&mut raw[prefix_len..]).await?;
+            let (header, _) = decode_stream_header(&raw)?;
+            return Ok(header);
+        }
+    }
+    Err(SessionError::Protocol(
+        ProtocolViolation::StreamHeaderTooLarge,
+    ))
+}
+
+async fn read_varint_from_stream(
+    recv: &mut quinn::RecvStream,
+    max_bytes: usize,
+) -> Result<usize, SessionError> {
+    let mut value = 0u64;
+    for index in 0..10 {
+        let mut byte = [0u8; 1];
+        recv.read_exact(&mut byte).await.map_err(|err| match err {
+            quinn::ReadExactError::FinishedEarly(_) => SessionError::ControlStreamEnded,
+            other => SessionError::ReadExact(other),
+        })?;
+        let b = byte[0];
+        if index == 9 && b > 1 {
+            return Err(SessionError::Protocol(
+                ProtocolViolation::ControlRecordTooLarge,
+            ));
+        }
+        value |= u64::from(b & 0x7f) << (index * 7);
+        if b & 0x80 == 0 {
+            let len = usize::try_from(value)
+                .map_err(|_| SessionError::Protocol(ProtocolViolation::ControlRecordTooLarge))?;
+            if len > max_bytes {
+                return Err(SessionError::Protocol(
+                    ProtocolViolation::ControlRecordTooLarge,
+                ));
+            }
+            return Ok(len);
+        }
+    }
+    Err(SessionError::Protocol(
+        ProtocolViolation::ControlRecordTooLarge,
+    ))
 }

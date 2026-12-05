@@ -147,16 +147,11 @@ class FileTransferPlugin(
         sdkExpectedHashes.clear()
     }
 
-    /** A single SDK event reader calls this for a peer-opened stream. */
-    suspend fun acceptSdkStream(session: AnchorSession, event: AnchorSessionEvent.StreamOpenRequested) {
-        val capability = sdkCapability
-        if (capability == null || capability.sessionId != event.capabilitySessionId) {
-            // Keep the control protocol moving for streams belonging to another
-            // capability; their provider may consume them independently.
-            session.sendStreamOpened(event.requestId, event.quicStreamId)
-            return
-        }
-        sdkStreams[event.quicStreamId] = session.acceptStream(event.requestId, event.quicStreamId)
+    /** Receives a peer-opened v2 in-band stream already validated by `AnchorSession.acceptStream()`. */
+    fun onSdkStreamAccepted(accepted: org.anchor.sdk.AcceptedAnchorStream) {
+        val capability = sdkCapability ?: return
+        if (capability.sessionId != accepted.capabilitySessionId) return
+        sdkStreams[accepted.stream.streamId] = accepted.stream
     }
 
     /** Handles typed file metadata and consumes a previously accepted stream. */

@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+import "anchor/v2/common.proto";
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// A service implemented by one named endpoint. `name` is a reverse-DNS
+// capability namespace (including role where asymmetric, e.g.
+// "org.anchor.screen.source", "org.anchor.screen.sink", or symmetric
+// "org.anchor.clipboard"). `major` is its independently versioned contract.
+message CapabilityAdvertisement {
+  string name = 1;
+  uint32 major = 2;
+
+  // Exact protobuf type URLs accepted in CapabilityRecord and StreamHeader
+  // for this capability.
+  repeated string record_type_urls = 3;
+
+  // The capability may request datagram flows only when this is true.
+  bool supports_datagrams = 4;
+}
+
+// An application-defined provider namespace on a node (routing metadata, not
+// an identity).
+message EndpointAdvertisement {
+  string endpoint_id = 1;
+  repeated CapabilityAdvertisement capabilities = 2;
+}
+
+// Opens one advertised endpoint/capability pair. The opener allocates a
+// non-zero session ID: the QUIC connection initiator uses odd IDs, the
+// responder uses even IDs. Both peers can open sessions concurrently without
+// collision.
+message CapabilityOpen {
+  uint64 capability_session_id = 1;
+  string endpoint_id = 2;
+  string capability_name = 3;
+  uint32 capability_major = 4;
+}
+
+message CapabilityOpened {
+  uint64 capability_session_id = 1;
+}
+
+// Idempotent close. Future records or streams for the session are protocol
+// violations.
+message CapabilityClose {
+  uint64 capability_session_id = 1;
+  ErrorCode reason = 2;
+}
+
+// Typed reliable record carried on the control stream for an open capability
+// session. `type_url` must match one of the session's advertised
+// record_type_urls.
+message CapabilityRecord {
+  uint64 capability_session_id = 1;
+  string type_url = 2;
+  bytes payload = 3;
+}

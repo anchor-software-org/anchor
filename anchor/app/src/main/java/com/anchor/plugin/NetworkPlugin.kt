@@ -75,9 +75,7 @@ class NetworkPlugin(
     private val onSdkFilesReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkTransportStopped: () -> Unit = {},
     private val onSdkRecord: suspend (AnchorSessionEvent) -> Unit = { _ -> },
-    private val onSdkStreamOpen: suspend (AnchorSession, AnchorSessionEvent.StreamOpenRequested) -> Unit = { session, event ->
-        session.sendStreamOpened(event.requestId, event.quicStreamId)
-    },
+    private val onSdkStreamAccepted: suspend (org.anchor.sdk.AcceptedAnchorStream) -> Unit = { _ -> },
 ) : Plugin {
 
     @Volatile private var deviceCapability: AnchorCapability? = null
@@ -241,27 +239,23 @@ class NetworkPlugin(
                         if (!resolution.transcriptHash.contentEquals(transcriptHash)) {
                             throw IllegalStateException("desktop pairing approval did not match this invitation")
                         }
-                        // Refuse to trust a responder that does not match the
-                        // advertised identity.
-                        require(resolution.approverDeviceId == invitation.inviterDeviceId &&
-                            resolution.approverCertificateDer.contentEquals(invitation.inviterCertificateDer)) {
+                        // Refuse to trust a responder whose leaf certificate does
+                        // not match the advertised pin.
+                        require(resolution.approverCertificateDer.contentEquals(invitation.inviterCertificateDer)) {
                             "paired desktop identity does not match the advertised device"
                         }
                         CertificateFactory.getInstance("X.509").generateCertificate(
                             ByteArrayInputStream(resolution.approverCertificateDer)
                         )
+                        val peerIdHex = invitation.inviterNodeId.joinToString("") { "%02x".format(it) }
                         val pem = "-----BEGIN CERTIFICATE-----\n" +
                             android.util.Base64.encodeToString(resolution.approverCertificateDer, android.util.Base64.NO_WRAP) +
                             "\n-----END CERTIFICATE-----\n"
-                        trustedStore.addDevice(resolution.approverDeviceId, "Anchor Desktop", pem)
-                        Log.i(TAG, "SDK pairing approved for ${invitation.inviterDeviceId}")
+                        trustedStore.addDevice(peerIdHex, "Anchor Desktop", pem)
+                        Log.i(TAG, "SDK v2 pairing approved for $peerIdHex")
                         pairing.close()
-                        // This coroutine owns the pairing session. Release
-                        // that slot before starting the separate normal SDK
-                        // session, otherwise connect() correctly treats us as
-                        // already connected and ignores the handoff.
                         sdkSessionJob = null
-                        connect(host, invitation.inviterDeviceId)
+                        connect(host, peerIdHex)
                     }
                     PairingResolution.Rejected -> {
                         pairing.close()
@@ -295,9 +289,10 @@ class NetworkPlugin(
             )))
             return
         }
+        val inviterNodeId = MessageDigest.getInstance("SHA-256").digest(certificate)
         val invitation = AnchorProtocol.createPairingInvitation(
             endpoint = "${device.ip}:${device.port}",
-            inviterDeviceId = id,
+            inviterNodeId = inviterNodeId,
             inviterCertificateDer = certificate,
             expiresAtUnixMs = System.currentTimeMillis() + 60_000,
         )
@@ -374,20 +369,22 @@ class NetworkPlugin(
                             "desktop pairing approval did not match this request"
                         }
                         require(resolution.approverCertificateDer.isNotEmpty() &&
-                            resolution.approverCertificateDer.size <= 4096 &&
-                            resolution.approverDeviceId.isNotBlank()) {
+                            resolution.approverCertificateDer.size <= 4096) {
                             "desktop returned an invalid pairing identity"
                         }
                         CertificateFactory.getInstance("X.509").generateCertificate(
                             ByteArrayInputStream(resolution.approverCertificateDer)
                         )
+                        val peerIdHex = MessageDigest.getInstance("SHA-256")
+                            .digest(resolution.approverCertificateDer)
+                            .joinToString("") { "%02x".format(it) }
                         val certificatePem = "-----BEGIN CERTIFICATE-----\n" +
                             android.util.Base64.encodeToString(resolution.approverCertificateDer, android.util.Base64.NO_WRAP) +
                             "\n-----END CERTIFICATE-----\n"
-                        trustedStore.addDevice(resolution.approverDeviceId, "Anchor Desktop", certificatePem)
+                        trustedStore.addDevice(peerIdHex, "Anchor Desktop", certificatePem)
                         pairing.close()
                         sdkSessionJob = null
-                        connect(clean, resolution.approverDeviceId)
+                        connect(clean, peerIdHex)
                     }
                     PairingResolution.Rejected -> {
                         pairing.close()
@@ -704,6 +701,12 @@ class NetworkPlugin(
         val generation = sdkSessionGeneration.get()
         sdkEventJob?.cancel()
         sdkEventJob = processScope.launch(Dispatchers.IO) {
+            val streamJob = launch {
+                while (isActive) {
+                    val accepted = runCatching { session.acceptStream() }.getOrNull() ?: break
+                    onSdkStreamAccepted(accepted)
+                }
+            }
             try {
                 while (isActive) {
                     when (val event = session.nextEvent()) {
@@ -712,7 +715,6 @@ class NetworkPlugin(
                             onSdkRecord(event)
                             routeSdkRecord(event)
                         }
-                        is AnchorSessionEvent.StreamOpenRequested -> onSdkStreamOpen(session, event)
                         is AnchorSessionEvent.SessionClosed -> {
                             Log.i(TAG, "SDK peer closed the session (reason=${event.reasonValue})")
                             finishSdkSession(generation)
@@ -720,16 +722,14 @@ class NetworkPlugin(
                         }
                         is AnchorSessionEvent.Ping -> session.sendPong(event.nonce)
                         is AnchorSessionEvent.Pong -> reportLatency(event.nonce)
-                        // A capability/stream/flow operation may be waiting
-                        // for its acknowledgement. Preserve events the
-                        // router does not handle instead of dropping a
-                        // response when it wins the single-reader race.
                         else -> session.queueEvent(event)
                     }
                 }
             } catch (error: Exception) {
                 Log.w(TAG, "SDK event router ended: ${error.message}")
                 if (isActive) finishSdkSession(generation, error.localizedMessage)
+            } finally {
+                streamJob.cancel()
             }
         }
     }

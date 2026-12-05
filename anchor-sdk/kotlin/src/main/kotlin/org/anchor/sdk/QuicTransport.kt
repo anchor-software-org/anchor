@@ -25,6 +25,31 @@ interface QuicTransport : AutoCloseable {
     fun metrics(): QuicTransportMetrics = QuicTransportMetrics.ZERO
 }
 
+/** Symmetric inbound QUIC listener boundary for peer-to-peer connections. */
+data class QuicListenRequest(
+    val bindHost: String = "0.0.0.0",
+    val port: Int = 5027,
+    val localIdentity: QuicClientIdentity,
+) {
+    init {
+        require(bindHost.isNotBlank()) { "bindHost must not be blank" }
+        require(port in 0..65535) { "port must be in 0..65535" }
+    }
+}
+
+/** An accepted inbound QUIC connection with its transport-verified leaf certificate DER. */
+data class AcceptedQuicConnection(
+    val transport: QuicTransport,
+    val peerCertificateDer: ByteArray,
+    val controlStreamId: Long,
+)
+
+interface QuicListener : AutoCloseable {
+    fun listen(request: QuicListenRequest)
+    fun localPort(): Int
+    fun accept(): AcceptedQuicConnection?
+}
+
 data class QuicConnectRequest(
     val host: String,
     val port: Int,

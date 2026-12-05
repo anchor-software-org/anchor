@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// A stable 32-byte peer identity derived from the node's public identity key.
+//
+// Implementations must validate its exact 32-byte encoding at the protocol
+// boundary. Receiving this value does not authenticate the peer; TLS leaf
+// certificate pinning does that.
+message NodeId {
+  bytes value = 1;
+}
+
+// Protocol version advertised by a peer in pairing and session handshakes.
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// Display-only metadata supplied by a peer (for UI icons and labels).
+// Do not use this data for routing, feature availability, or security decisions.
+message PeerDisplayInfo {
+  string display_name = 1;
+  DeviceKind device_kind = 2;
+}
+
+enum DeviceKind {
+  DEVICE_KIND_UNSPECIFIED = 0;
+  DEVICE_KIND_DESKTOP = 1;
+  DEVICE_KIND_PHONE = 2;
+  DEVICE_KIND_TABLET = 3;
+}
+
+// Stable protocol-visible failures.
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_PROTOCOL_VIOLATION = 1;
+  ERROR_CODE_VERSION_UNSUPPORTED = 2;
+  ERROR_CODE_PAIRING_REQUIRED = 3;
+  ERROR_CODE_PAIRING_EXPIRED = 4;
+  ERROR_CODE_TRUST_REJECTED = 5;
+  ERROR_CODE_PERMISSION_DENIED = 6;
+  ERROR_CODE_CAPABILITY_UNAVAILABLE = 7;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 8;
+  ERROR_CODE_REQUEST_CANCELLED = 9;
+  ERROR_CODE_CONNECTION_CLOSING = 10;
+}
+
+message ProtocolError {
+  ErrorCode code = 1;
+
+  // Concise diagnostic text for logs. Must never contain credentials, private
+  // paths, payloads, or stack traces.
+  string message = 2;
+}

@@ -1,0 +1,704 @@
+use std::time::Duration;
+
+use anchor_core::{
+    AnchorCore, CoreConfig, DisplayMode, DisplaySessionState, EnvironmentCapabilities, FileError,
+    MediaTrack, OperationId, OperationState, VirtualOutputBackend,
+};
+use anchor_sdk::{
+    EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
+    PeerId, PeersHandle, SHA256_BYTES, SessionIdentity, TrustedPeer, clipboard, commands, files,
+    input, media, notifications, screen, sms, v2,
+};
+use rcgen::generate_simple_self_signed;
+use sha2::{Digest, Sha256};
+
+struct Node {
+    id: PeerId,
+    fp: [u8; SHA256_BYTES],
+    name: String,
+    kind: v2::DeviceKind,
+    core: AnchorCore,
+    _dir: tempfile::TempDir,
+}
+
+impl Node {
+    fn start(
+        byte: u8,
+        name: &str,
+        kind: v2::DeviceKind,
+        caps: Vec<v2::CapabilityAdvertisement>,
+    ) -> Self {
+        let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
+        let identity =
+            EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
+        let fp = identity.certificate_fingerprint().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let core = AnchorCore::start(CoreConfig {
+            endpoint: EndpointConfig {
+                bind_address: "127.0.0.1:0".parse().unwrap(),
+                identity,
+                session_identity: SessionIdentity {
+                    node_id: [byte; NODE_ID_BYTES],
+                    display_name: name.into(),
+                    device_kind: kind as i32,
+                    endpoints: vec![v2::EndpointAdvertisement {
+                        endpoint_id: "io.anchor.node".into(),
+                        capabilities: caps,
+                    }],
+                },
+            },
+            shared_folder: dir.path().to_path_buf(),
+            environment: EnvironmentCapabilities {
+                compositor: "sway".into(),
+                screen_sharing: true,
+                virtual_displays: true,
+                pointer_input: true,
+                keyboard_input: true,
+            },
+            output_backend: Box::new(VirtualOutputBackend::default()),
+        })
+        .unwrap();
+        Self {
+            id: PeerId([byte; NODE_ID_BYTES]),
+            fp,
+            name: name.into(),
+            kind,
+            core,
+            _dir: dir,
+        }
+    }
+
+    async fn pair_with(&self, other: &Node) {
+        self.core
+            .peers
+            .add_trusted_peer(TrustedPeer {
+                id: other.id,
+                display_name: other.name.clone(),
+                device_kind: other.kind as i32,
+                certificate_fingerprint: other.fp,
+                server_name: "anchor.local".into(),
+            })
+            .await
+            .unwrap();
+        self.core
+            .peers
+            .record_address(
+                other.id,
+                PeerEndpoint::Udp(other.core.peers.local_addr()),
+                LinkKind::LanWifi,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn wait_connected(peers: &PeersHandle, target: PeerId) {
+    let mut rx = peers.watch();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rx.borrow().iter().any(|p| {
+                p.id == target && matches!(p.connection, PeerConnectionState::Connected { .. })
+            }) {
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("peer should connect");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_device_display_sessions_are_isolated_on_disconnect() {
+    let laptop = Node::start(
+        0x01,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![screen::advertisement()],
+    );
+    let phone_a = Node::start(
+        0x02,
+        "Phone A",
+        v2::DeviceKind::Phone,
+        vec![screen::advertisement()],
+    );
+    let phone_b = Node::start(
+        0x03,
+        "Phone B",
+        v2::DeviceKind::Phone,
+        vec![screen::advertisement()],
+    );
+
+    for phone in [&phone_a, &phone_b] {
+        laptop.pair_with(phone).await;
+        phone.pair_with(&laptop).await;
+        laptop.core.peers.connect(phone.id).await.unwrap();
+        wait_connected(&phone.core.peers, laptop.id).await;
+    }
+
+    // Start two independent extended displays: Output A -> Phone A, Output B -> Phone B.
+    let sess_a = laptop
+        .core
+        .display
+        .start_session(
+            phone_a.id,
+            DisplayMode::Extend {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60_000),
+            },
+        )
+        .await
+        .unwrap();
+    let sess_b = laptop
+        .core
+        .display
+        .start_session(
+            phone_b.id,
+            DisplayMode::Extend {
+                width: 2360,
+                height: 1640,
+                refresh_mhz: Some(60_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    let state = laptop.core.display.state();
+    assert_eq!(state.sessions.len(), 2);
+    assert_ne!(state.sessions[0].output, state.sessions[1].output);
+
+    // Disconnect Phone B — Session B becomes Disconnected, Session A stays Live & bound to Phone A.
+    laptop.core.peers.disconnect(phone_b.id).await.unwrap();
+    let mut rx = laptop.core.display.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = rx.borrow().clone();
+            let a = s.sessions.iter().find(|x| x.id == sess_a).unwrap();
+            let b = s.sessions.iter().find(|x| x.id == sess_b).unwrap();
+            if b.state == DisplaySessionState::Disconnected {
+                assert_eq!(a.state, DisplaySessionState::Live);
+                assert_eq!(a.peer, phone_a.id);
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Stopping Session A removes only A, leaving B intact.
+    laptop.core.display.stop_session(sess_a).await.unwrap();
+    let after_stop = laptop.core.display.state();
+    assert_eq!(after_stop.sessions.len(), 1);
+    assert_eq!(after_stop.sessions[0].id, sess_b);
+
+    laptop.core.shutdown().await;
+    phone_a.core.shutdown().await;
+    phone_b.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipboard_receive_deduplicates_and_never_rebroadcasts() {
+    let laptop = Node::start(
+        0x10,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone_a = PeerId([0x20; NODE_ID_BYTES]);
+
+    // Receive from Phone A: applied once, zero outbound sends.
+    let applied_first = laptop
+        .core
+        .clipboard
+        .receive_from_peer(phone_a, OperationId(7), "hello-from-a")
+        .await
+        .unwrap();
+    assert!(applied_first);
+    assert_eq!(
+        laptop.core.clipboard.state().last_applied_text.as_deref(),
+        Some("hello-from-a")
+    );
+    assert_eq!(laptop.core.clipboard.state().outbound_sent_count, 0);
+
+    // Duplicate (peer, op_id) is suppressed.
+    let applied_dup = laptop
+        .core
+        .clipboard
+        .receive_from_peer(phone_a, OperationId(7), "hello-from-a")
+        .await
+        .unwrap();
+    assert!(!applied_dup);
+    assert_eq!(laptop.core.clipboard.state().outbound_sent_count, 0);
+
+    laptop.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_staging_publishes_only_after_sha256_integrity_check() {
+    let laptop = Node::start(
+        0x30,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![files::advertisement()],
+    );
+    let phone = PeerId([0x31; NODE_ID_BYTES]);
+    let data = b"verified-file-payload".to_vec();
+    let good_hash: [u8; 32] = Sha256::digest(&data).into();
+    let bad_hash = [0xFF; 32];
+
+    // Corrupt transfer must fail, leave no published file, and leave no temp file behind.
+    let err = laptop
+        .core
+        .files
+        .receive_staged_file(phone, "corrupt.bin", data.clone(), bad_hash)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, FileError::IntegrityMismatch));
+    assert!(!laptop.core.files.state().shared_folder.join("corrupt.bin").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&laptop.core.files.state().shared_folder)
+        .unwrap()
+        .collect();
+    assert!(leftovers.is_empty(), "temp file must be cleaned up on failure");
+
+    // Valid transfer publishes atomically and records Completed.
+    let (_, final_path) = laptop
+        .core
+        .files
+        .receive_staged_file(phone, "good.bin", data.clone(), good_hash)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&final_path).unwrap(), data);
+    assert_eq!(
+        laptop.core.files.state().transfers[0].state,
+        OperationState::Completed
+    );
+
+    laptop.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unknown() {
+    let laptop = Node::start(
+        0x40,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone = Node::start(
+        0x41,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+    laptop.pair_with(&phone).await;
+    phone.pair_with(&laptop).await;
+    let session_gen = laptop.core.peers.connect(phone.id).await.unwrap();
+    wait_connected(&phone.core.peers, laptop.id).await;
+
+    // Hold a key + mouse button, send an SMS, and start a remote command.
+    laptop.core.input.key_down(phone.id, session_gen, 42).await;
+    laptop.core.input.button_down(phone.id, session_gen, 1).await;
+    let sms_op = laptop.core.sms.send(phone.id, 99, "on my way").await.unwrap();
+    let cmd_op = laptop
+        .core
+        .commands
+        .run_remote(phone.id, "lock-screen")
+        .await
+        .unwrap();
+
+    // Disconnect before any ack arrives.
+    laptop.core.peers.disconnect(phone.id).await.unwrap();
+
+    // Input must auto-release held keys/buttons.
+    let mut input_rx = laptop.core.input.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = input_rx.borrow().clone();
+            if s.held_keys_by_peer.is_empty() && s.held_buttons_by_peer.is_empty() {
+                assert_eq!(s.total_auto_releases, 2);
+                return;
+            }
+            input_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Non-idempotent SMS must report OutcomeUnknown (never auto-retry).
+    let mut sms_rx = laptop.core.sms.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = sms_rx.borrow().clone();
+            if let Some(op) = s.pending.iter().find(|o| o.id == sms_op)
+                && op.state == OperationState::OutcomeUnknown
+            {
+                return;
+            }
+            sms_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Non-idempotent remote command must report OutcomeUnknown.
+    let mut cmd_rx = laptop.core.commands.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = cmd_rx.borrow().clone();
+            if let Some(op) = s.runs.iter().find(|o| o.id == cmd_op)
+                && op.state == OperationState::OutcomeUnknown
+            {
+                return;
+            }
+            cmd_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    laptop.core.shutdown().await;
+    phone.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_sends_over_real_quic_and_never_loops_to_third_peer() {
+    let laptop = Node::start(
+        0x70,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone_a = Node::start(
+        0x71,
+        "Phone A",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+    let phone_b = Node::start(
+        0x72,
+        "Phone B",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+
+    // Laptop <-> Phone A and Phone A <-> Phone B.
+    for (x, y) in [(&laptop, &phone_a), (&phone_a, &phone_b)] {
+        x.pair_with(y).await;
+        y.pair_with(x).await;
+        x.core.peers.connect(y.id).await.unwrap();
+        wait_connected(&y.core.peers, x.id).await;
+    }
+
+    // Laptop sends clipboard text explicitly to Phone A over real anchor/2 QUIC.
+    let (_op, results) = laptop
+        .core
+        .clipboard
+        .send_text("real-quic-clipboard", &[phone_a.id])
+        .await
+        .unwrap();
+    assert_eq!(results, vec![(phone_a.id, OperationState::Sent)]);
+
+    // Phone A must receive it over QUIC and apply it locally.
+    let mut rx_a = phone_a.core.clipboard.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if rx_a.borrow().last_applied_text.as_deref() == Some("real-quic-clipboard") {
+                return;
+            }
+            rx_a.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Phone A should receive clipboard over real QUIC");
+
+    // Phone A must NOT rebroadcast it to Phone B.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(phone_a.core.clipboard.state().outbound_sent_count, 0);
+    assert_eq!(phone_b.core.clipboard.state().last_applied_text, None);
+
+    laptop.core.shutdown().await;
+    phone_a.core.shutdown().await;
+    phone_b.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_transfer_end_to_end_over_in_band_quic_stream() {
+    let laptop = Node::start(
+        0x80,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![files::advertisement()],
+    );
+    let phone = Node::start(
+        0x81,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![files::advertisement()],
+    );
+
+    laptop.pair_with(&phone).await;
+    phone.pair_with(&laptop).await;
+    laptop.core.peers.connect(phone.id).await.unwrap();
+    wait_connected(&phone.core.peers, laptop.id).await;
+
+    // Create a real source file on Laptop and send it over 0-RTT in-band QUIC stream.
+    let src_path = laptop.core.files.state().shared_folder.join("notes.txt");
+    let payload = b"anchor v2 0-rtt in-band file stream payload!".to_vec();
+    std::fs::write(&src_path, &payload).unwrap();
+
+    let ops = laptop
+        .core
+        .files
+        .send_files(phone.id, vec![src_path])
+        .await
+        .unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(
+        laptop.core.files.state().transfers[0].state,
+        OperationState::Completed
+    );
+
+    // Phone must have verified SHA-256 and atomically published notes.txt.
+    let dest_path = phone.core.files.state().shared_folder.join("notes.txt");
+    assert_eq!(std::fs::read(&dest_path).unwrap(), payload);
+    assert_eq!(
+        phone.core.files.state().transfers[0].state,
+        OperationState::Completed
+    );
+
+    laptop.core.shutdown().await;
+    phone.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notifications_and_media_round_trip_over_real_quic() {
+    let laptop = Node::start(
+        0x90,
+        "Laptop",
+        v2::DeviceKind::Desktop,
+        vec![notifications::advertisement(), media::advertisement()],
+    );
+    let phone = Node::start(
+        0x91,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![notifications::advertisement(), media::advertisement()],
+    );
+
+    laptop.pair_with(&phone).await;
+    phone.pair_with(&laptop).await;
+    laptop.core.peers.connect(phone.id).await.unwrap();
+    wait_connected(&phone.core.peers, laptop.id).await;
+
+    // Phone sends a NotificationPosted + MediaState to Laptop over anchor/2 QUIC.
+    phone
+        .core
+        .notifications
+        .send_posted(laptop.id, "Signal", "Alex", "See you at 7")
+        .await
+        .unwrap();
+    phone
+        .core
+        .media
+        .publish_state(
+            laptop.id,
+            MediaTrack {
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                album: "Hurry Up".into(),
+                playing: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Laptop receives both over QUIC, tagged with Phone's PeerId.
+    let mut n_rx = laptop.core.notifications.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if n_rx
+                .borrow()
+                .iter()
+                .any(|n| n.source_peer == phone.id && n.body == "See you at 7")
+            {
+                return;
+            }
+            n_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Laptop should receive notification over QUIC");
+
+    let mut m_rx = laptop.core.media.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if m_rx
+                .borrow()
+                .remote_by_peer
+                .get(&phone.id)
+                .is_some_and(|t| t.title == "Midnight City" && t.playing)
+            {
+                return;
+            }
+            m_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Laptop should receive media state over QUIC");
+
+    laptop.core.shutdown().await;
+    phone.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sms_commands_input_and_display_all_round_trip_over_real_quic() {
+    let all_caps = || {
+        vec![
+            screen::advertisement(),
+            input::advertisement(),
+            sms::advertisement(),
+            commands::advertisement(),
+        ]
+    };
+    let laptop = Node::start(0xA0, "Laptop", v2::DeviceKind::Desktop, all_caps());
+    let phone = Node::start(0xA1, "Phone", v2::DeviceKind::Phone, all_caps());
+
+    laptop.pair_with(&phone).await;
+    phone.pair_with(&laptop).await;
+    let session_gen = laptop.core.peers.connect(phone.id).await.unwrap();
+    wait_connected(&phone.core.peers, laptop.id).await;
+
+    // 1. SMS over real anchor/2 QUIC -> Phone receives & acks -> Laptop marks Completed.
+    let sms_op = laptop
+        .core
+        .sms
+        .send(phone.id, 42, "hello over anchor/2")
+        .await
+        .unwrap();
+    let mut sms_rx = laptop.core.sms.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if sms_rx
+                .borrow()
+                .pending
+                .iter()
+                .any(|o| o.id == sms_op && o.state == OperationState::Completed)
+            {
+                return;
+            }
+            sms_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("SMS should round-trip and complete over QUIC");
+    assert!(
+        phone
+            .core
+            .sms
+            .state()
+            .incoming_sends
+            .iter()
+            .any(|(p, _, body)| *p == laptop.id && body == "hello over anchor/2")
+    );
+
+    // 2. Commands over real anchor/2 QUIC -> Phone receives & acks -> Laptop marks Completed.
+    let cmd_op = laptop
+        .core
+        .commands
+        .run_remote(phone.id, "lock-screen")
+        .await
+        .unwrap();
+    let mut cmd_rx = laptop.core.commands.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if cmd_rx
+                .borrow()
+                .runs
+                .iter()
+                .any(|r| r.id == cmd_op && r.state == OperationState::Completed)
+            {
+                return;
+            }
+            cmd_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("CommandRun should round-trip and complete over QUIC");
+    assert!(
+        phone
+            .core
+            .commands
+            .state()
+            .incoming_runs
+            .iter()
+            .any(|(p, cid)| *p == laptop.id && cid == "lock-screen")
+    );
+
+    // 3. Input over real anchor/2 QUIC -> Phone receives InputKey + InputPointerButton.
+    laptop.core.input.key_down(phone.id, session_gen, 0x04).await;
+    laptop.core.input.button_down(phone.id, session_gen, 1).await;
+    let mut in_rx = phone.core.input.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let s = in_rx.borrow().clone();
+            if s.received_keys.contains(&(laptop.id, 0x04, true))
+                && s.received_buttons.contains(&(laptop.id, 1, true))
+            {
+                return;
+            }
+            in_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Input key + button should arrive over QUIC");
+
+    // 4. Display ScreenStart / ScreenStop over real anchor/2 QUIC.
+    let disp_id = laptop
+        .core
+        .display
+        .start_session(
+            phone.id,
+            DisplayMode::Extend {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: Some(60_000),
+            },
+        )
+        .await
+        .unwrap();
+    let mut disp_rx = phone.core.display.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if disp_rx.borrow().remote_screen_starts.contains_key(&laptop.id) {
+                return;
+            }
+            disp_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Phone should receive ScreenStart over QUIC");
+
+    laptop.core.display.stop_session(disp_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !disp_rx.borrow().remote_screen_starts.contains_key(&laptop.id) {
+                return;
+            }
+            disp_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Phone should receive ScreenStop over QUIC");
+
+    // 5. Trust store persistence round-trip.
+    let trust_file = laptop.core.files.state().shared_folder.join("trusted.txt");
+    let trusted = laptop.core.peers.trusted_peers().await.unwrap();
+    anchor_core::trust_store::save_trusted_peers(&trust_file, &trusted).unwrap();
+    let reloaded = anchor_core::trust_store::load_trusted_peers(&trust_file);
+    assert_eq!(reloaded, trusted);
+
+    laptop.core.shutdown().await;
+    phone.core.shutdown().await;
+}

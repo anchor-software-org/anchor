@@ -1,19 +1,19 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.sms.SmsMessage
-import org.anchor.sdk.v1.capabilities.sms.SmsSend
-import org.anchor.sdk.v1.capabilities.sms.SmsSendResult
-import org.anchor.sdk.v1.capabilities.sms.ConversationRequest as ProtoConversationRequest
-import org.anchor.sdk.v1.capabilities.sms.ConversationListRequest as ProtoConversationListRequest
-import org.anchor.sdk.v1.capabilities.sms.AttachmentRequest
-import org.anchor.sdk.v1.capabilities.sms.ConversationList
-import org.anchor.sdk.v1.capabilities.sms.ConversationMessage
-import org.anchor.sdk.v1.capabilities.sms.ConversationSnapshot
-import org.anchor.sdk.v1.capabilities.sms.SmsAddress
-import org.anchor.sdk.v1.capabilities.sms.SmsAttachment
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.sms.SmsMessage
+import org.anchor.sdk.v2.capabilities.sms.SmsSend
+import org.anchor.sdk.v2.capabilities.sms.SmsSendResult
+import org.anchor.sdk.v2.capabilities.sms.ConversationRequest as ProtoConversationRequest
+import org.anchor.sdk.v2.capabilities.sms.ConversationListRequest as ProtoConversationListRequest
+import org.anchor.sdk.v2.capabilities.sms.AttachmentRequest
+import org.anchor.sdk.v2.capabilities.sms.ConversationList
+import org.anchor.sdk.v2.capabilities.sms.ConversationMessage
+import org.anchor.sdk.v2.capabilities.sms.ConversationSnapshot
+import org.anchor.sdk.v2.capabilities.sms.SmsAddress
+import org.anchor.sdk.v2.capabilities.sms.SmsAttachment
 
 /** Typed SMS records. Platform permissions remain outside the SDK. */
 object SmsProtocol {
@@ -48,14 +48,14 @@ object SmsProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.sms"
     const val CAPABILITY_MAJOR = 1
-    const val MESSAGE_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.SmsMessage"
-    const val SEND_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.SmsSend"
-    const val SEND_RESULT_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.SmsSendResult"
-    const val CONVERSATION_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.ConversationRequest"
-    const val CONVERSATION_LIST_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.ConversationListRequest"
-    const val CONVERSATION_SNAPSHOT_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.ConversationSnapshot"
-    const val CONVERSATION_LIST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.ConversationList"
-    const val ATTACHMENT_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.sms.AttachmentRequest"
+    const val MESSAGE_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.SmsMessage"
+    const val SEND_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.SmsSend"
+    const val SEND_RESULT_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.SmsSendResult"
+    const val CONVERSATION_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.ConversationRequest"
+    const val CONVERSATION_LIST_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.ConversationListRequest"
+    const val CONVERSATION_SNAPSHOT_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.ConversationSnapshot"
+    const val CONVERSATION_LIST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.ConversationList"
+    const val ATTACHMENT_REQUEST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.sms.AttachmentRequest"
     fun advertisement() = CapabilityAdvertisement.newBuilder().setName(CAPABILITY_NAME).setMajor(1)
         .addRecordTypeUrls(MESSAGE_TYPE_URL).addRecordTypeUrls(SEND_TYPE_URL).addRecordTypeUrls(SEND_RESULT_TYPE_URL)
         .addRecordTypeUrls(CONVERSATION_REQUEST_TYPE_URL).addRecordTypeUrls(CONVERSATION_LIST_REQUEST_TYPE_URL)

@@ -1,10 +1,10 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.notifications.NotificationDismissed
-import org.anchor.sdk.v1.capabilities.notifications.NotificationInvokeAction
-import org.anchor.sdk.v1.capabilities.notifications.NotificationPosted
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.notifications.NotificationDismissed
+import org.anchor.sdk.v2.capabilities.notifications.NotificationInvokeAction
+import org.anchor.sdk.v2.capabilities.notifications.NotificationPosted
 
 /** Canonical v1 notification capability names and protobuf helpers. */
 object NotificationsProtocol {
@@ -27,11 +27,11 @@ object NotificationsProtocol {
     const val CAPABILITY_NAME = "org.anchor.notifications"
     const val CAPABILITY_MAJOR = 1
     const val POSTED_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationPosted"
+        "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationPosted"
     const val DISMISSED_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationDismissed"
+        "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationDismissed"
     const val INVOKE_ACTION_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationInvokeAction"
+        "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationInvokeAction"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME)

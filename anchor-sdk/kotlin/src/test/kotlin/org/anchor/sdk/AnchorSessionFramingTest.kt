@@ -1,7 +1,7 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.ControlEnvelope
-import org.anchor.sdk.v1.Ping
+import org.anchor.sdk.v2.ControlEnvelope
+import org.anchor.sdk.v2.Ping
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test

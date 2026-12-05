@@ -1,20 +1,20 @@
 //! Wire helpers for the `org.anchor.input@1` capability.
 
-use crate::v1::{self, CapabilityAdvertisement, EndpointAdvertisement};
+use crate::v2::{self, CapabilityAdvertisement, EndpointAdvertisement};
 use prost::Message;
 
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.input";
 pub const CAPABILITY_MAJOR: u32 = 1;
-pub const KEY_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.input.InputKey";
-pub const TEXT_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.input.InputText";
+pub const KEY_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.input.InputKey";
+pub const TEXT_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.input.InputText";
 pub const POINTER_ABSOLUTE_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.input.InputPointerAbsolute";
+    "type.googleapis.com/anchor.v2.capabilities.input.InputPointerAbsolute";
 pub const POINTER_RELATIVE_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.input.InputPointerRelative";
+    "type.googleapis.com/anchor.v2.capabilities.input.InputPointerRelative";
 pub const POINTER_BUTTON_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.input.InputPointerButton";
-pub const SCROLL_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.input.InputScroll";
+    "type.googleapis.com/anchor.v2.capabilities.input.InputPointerButton";
+pub const SCROLL_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.input.InputScroll";
 
 pub fn advertisement() -> CapabilityAdvertisement {
     CapabilityAdvertisement {
@@ -37,19 +37,19 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
         capabilities: vec![advertisement()],
     }
 }
-pub fn decode_key(bytes: &[u8]) -> Result<v1::capabilities::input::InputKey, prost::DecodeError> {
-    v1::capabilities::input::InputKey::decode(bytes)
+pub fn decode_key(bytes: &[u8]) -> Result<v2::capabilities::input::InputKey, prost::DecodeError> {
+    v2::capabilities::input::InputKey::decode(bytes)
 }
-pub fn decode_text(bytes: &[u8]) -> Result<v1::capabilities::input::InputText, prost::DecodeError> {
-    v1::capabilities::input::InputText::decode(bytes)
+pub fn decode_text(bytes: &[u8]) -> Result<v2::capabilities::input::InputText, prost::DecodeError> {
+    v2::capabilities::input::InputText::decode(bytes)
 }
 pub fn decode_pointer_absolute(
     bytes: &[u8],
-) -> Result<v1::capabilities::input::InputPointerAbsolute, prost::DecodeError> {
-    v1::capabilities::input::InputPointerAbsolute::decode(bytes)
+) -> Result<v2::capabilities::input::InputPointerAbsolute, prost::DecodeError> {
+    v2::capabilities::input::InputPointerAbsolute::decode(bytes)
 }
 pub fn encode_pointer_relative(dx_1000ths: i32, dy_1000ths: i32) -> Vec<u8> {
-    v1::capabilities::input::InputPointerRelative {
+    v2::capabilities::input::InputPointerRelative {
         dx_1000ths,
         dy_1000ths,
     }
@@ -57,18 +57,18 @@ pub fn encode_pointer_relative(dx_1000ths: i32, dy_1000ths: i32) -> Vec<u8> {
 }
 pub fn decode_pointer_relative(
     bytes: &[u8],
-) -> Result<v1::capabilities::input::InputPointerRelative, prost::DecodeError> {
-    v1::capabilities::input::InputPointerRelative::decode(bytes)
+) -> Result<v2::capabilities::input::InputPointerRelative, prost::DecodeError> {
+    v2::capabilities::input::InputPointerRelative::decode(bytes)
 }
 pub fn decode_pointer_button(
     bytes: &[u8],
-) -> Result<v1::capabilities::input::InputPointerButton, prost::DecodeError> {
-    v1::capabilities::input::InputPointerButton::decode(bytes)
+) -> Result<v2::capabilities::input::InputPointerButton, prost::DecodeError> {
+    v2::capabilities::input::InputPointerButton::decode(bytes)
 }
 pub fn decode_scroll(
     bytes: &[u8],
-) -> Result<v1::capabilities::input::InputScroll, prost::DecodeError> {
-    v1::capabilities::input::InputScroll::decode(bytes)
+) -> Result<v2::capabilities::input::InputScroll, prost::DecodeError> {
+    v2::capabilities::input::InputScroll::decode(bytes)
 }
 
 #[cfg(test)]
@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn absolute_motion_round_trip_preserves_selected_output_name() {
-        let expected = v1::capabilities::input::InputPointerAbsolute {
+        let expected = v2::capabilities::input::InputPointerAbsolute {
             x: 12_345,
             y: 54_321,
             target_output_name: "HEADLESS-3".into(),

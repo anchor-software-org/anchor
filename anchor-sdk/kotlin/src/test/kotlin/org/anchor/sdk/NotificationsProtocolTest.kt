@@ -1,6 +1,6 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.capabilities.notifications.NotificationPosted
+import org.anchor.sdk.v2.capabilities.notifications.NotificationPosted
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

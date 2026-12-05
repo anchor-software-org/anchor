@@ -11,7 +11,7 @@
 
 #include "msquic.h"
 
-#define ANCHOR_ALPN "anchor/1"
+#define ANCHOR_ALPN "anchor/2"
 #define ANCHOR_EVENT_CONNECTED 0x1u
 #define ANCHOR_EVENT_FAILED 0x2u
 #define ANCHOR_EVENT_CLOSED 0x4u

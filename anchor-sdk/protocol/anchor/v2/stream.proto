@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// In-band header written as the first length-delimited record on every newly
+// opened data QUIC bidirectional stream:
+//
+//   unsigned-varint length + StreamHeader + <application bytes...>
+//
+// Eliminates out-of-band StreamOpen/StreamOpened round-trips and removes all
+// dependency on raw transport QUIC stream IDs. QUIC FIN / RESET is the sole
+// stream completion and rejection signal.
+message StreamHeader {
+  uint64 capability_session_id = 1;
+
+  // Must match one of the type URLs advertised for the bound capability
+  // session. Bounded by MAX_STREAM_HEADER_BYTES before allocation.
+  string payload_type_url = 2;
+}

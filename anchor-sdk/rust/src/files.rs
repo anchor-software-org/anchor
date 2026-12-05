@@ -1,18 +1,18 @@
 //! Typed records for `org.anchor.files@1`.
-use crate::v1::{self, CapabilityAdvertisement, EndpointAdvertisement};
+use crate::v2::{self, CapabilityAdvertisement, EndpointAdvertisement};
 use prost::Message;
 
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.files";
 pub const CAPABILITY_MAJOR: u32 = 1;
-pub const OFFER_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.files.FileOffer";
-pub const DECISION_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.files.FileDecision";
+pub const OFFER_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.files.FileOffer";
+pub const DECISION_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.files.FileDecision";
 pub const CONTENT_START_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.files.FileContentStart";
+    "type.googleapis.com/anchor.v2.capabilities.files.FileContentStart";
 /// Identifies the reliable byte stream carrying the offered file contents.
 pub const CONTENT_STREAM_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.files.FileContent";
-pub const COMPLETE_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.files.FileComplete";
+    "type.googleapis.com/anchor.v2.capabilities.files.FileContent";
+pub const COMPLETE_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.files.FileComplete";
 
 pub fn advertisement() -> CapabilityAdvertisement {
     CapabilityAdvertisement {
@@ -34,10 +34,10 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
         capabilities: vec![advertisement()],
     }
 }
-pub type FileOffer = v1::capabilities::files::FileOffer;
-pub type FileDecision = v1::capabilities::files::FileDecision;
-pub type FileContentStart = v1::capabilities::files::FileContentStart;
-pub type FileComplete = v1::capabilities::files::FileComplete;
+pub type FileOffer = v2::capabilities::files::FileOffer;
+pub type FileDecision = v2::capabilities::files::FileDecision;
+pub type FileContentStart = v2::capabilities::files::FileContentStart;
+pub type FileComplete = v2::capabilities::files::FileComplete;
 pub fn encode_offer(v: FileOffer) -> Vec<u8> {
     v.encode_to_vec()
 }

@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+import "anchor/v2/common.proto";
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// A short-lived, single-use bootstrap record encoded as a QR code or manual
+// invitation. Not a credential; must not be persisted after expiry or use.
+message PairingInvitation {
+  ProtocolVersion protocol_version = 1;
+  bytes invitation_id = 2; // Exactly 16 random bytes.
+  string endpoint = 3; // Host or numeric address with a UDP port.
+  NodeId inviter_node_id = 4;
+  bytes inviter_certificate_fingerprint = 5; // SHA-256: exactly 32 bytes.
+  uint64 expires_at_unix_ms = 6;
+  bytes pairing_nonce = 7; // Exactly 32 random bytes, bound into the SAS.
+
+  // Exact self-signed leaf certificate presented by the inviter during the
+  // pairing-only QUIC handshake. Bounded to 4096 bytes; SHA-256 must match
+  // inviter_certificate_fingerprint.
+  bytes inviter_certificate_der = 8;
+}
+
+// First pairing message after TLS. The TLS certificate is supplied by the
+// transport and verified by the SDK.
+message PairingHello {
+  bytes invitation_id = 1; // Empty only for direct/manual pairing mode.
+  NodeId node_id = 2;
+  PeerDisplayInfo display = 3;
+
+  // SHA-256 of the canonical pairing transcript known so far.
+  bytes transcript_hash = 4;
+}
+
+// Sent only after explicit local user approval. The short authentication
+// string is derived locally from the transcript and never sent on the wire.
+message PairingApprove {
+  bytes transcript_hash = 1; // SHA-256: exactly 32 bytes.
+
+  // Present for direct-address pairing where discovery did not supply a
+  // certificate pin before TLS started. Persisted only after approval.
+  bytes approver_certificate_der = 2;
+}
+
+// A refusal reveals no local policy details.
+message PairingReject {}
