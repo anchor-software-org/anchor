@@ -497,23 +497,32 @@ impl AnchorApp {
         let match_dpi = self.match_phone_dpi;
 
         div()
+            .max_w(px(560.0))
             .p(px(14.0))
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             // Row 1: Size mode (Match device vs Custom size) + Match phone DPI toggle
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(88.0))
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(theme::rock())
+                            .child("Mode"),
+                    )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -537,22 +546,22 @@ impl AnchorApp {
                                     this.virtual_size_mode = VirtualSizeMode::Custom;
                                     cx.notify();
                                 })),
+                            )
+                            .child(
+                                seg_btn(
+                                    "vd-match-dpi",
+                                    if match_dpi {
+                                        "Match DPI: On"
+                                    } else {
+                                        "Match DPI: Off"
+                                    },
+                                    match_dpi,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.match_phone_dpi = !this.match_phone_dpi;
+                                    cx.notify();
+                                })),
                             ),
-                    )
-                    .child(
-                        seg_btn(
-                            "vd-match-dpi",
-                            if match_dpi {
-                                "Match phone DPI: On"
-                            } else {
-                                "Match phone DPI: Off"
-                            },
-                            match_dpi,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.match_phone_dpi = !this.match_phone_dpi;
-                            cx.notify();
-                        })),
                     ),
             )
             // Row 2: Device mode controls (Device picker, Orientation, Scale) OR Custom W × H
@@ -560,23 +569,26 @@ impl AnchorApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .when(fixed_peer.is_none() && display_devices.len() > 1, |el| {
                         let sel_id = selected_device.as_ref().map(|(id, _, _)| *id);
                         el.child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(12.0))
                                 .child(
                                     div()
+                                        .w(px(88.0))
+                                        .flex_none()
                                         .text_size(px(12.0))
-                                        .text_color(theme::rock_highlight())
+                                        .text_color(theme::rock())
                                         .child("Device"),
                                 )
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(4.0))
                                         .children(display_devices.iter().map(|(id, name, info)| {
@@ -598,11 +610,13 @@ impl AnchorApp {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
+                                    .w(px(88.0))
+                                    .flex_none()
                                     .text_size(px(12.0))
-                                    .text_color(theme::rock_highlight())
+                                    .text_color(theme::rock())
                                     .child("Orientation"),
                             )
                             .child(
@@ -638,11 +652,13 @@ impl AnchorApp {
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
+                                    .w(px(88.0))
+                                    .flex_none()
                                     .text_size(px(12.0))
-                                    .text_color(theme::rock_highlight())
+                                    .text_color(theme::rock())
                                     .child("Scale"),
                             )
                             .child(
