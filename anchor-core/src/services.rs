@@ -1496,12 +1496,13 @@ pub enum MediaTarget {
     Peer(PeerId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaTrack {
     pub title: String,
     pub artist: String,
     pub album: String,
     pub playing: bool,
+    pub artwork_jpeg: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1582,6 +1583,11 @@ impl MediaHandle {
                                         artist: ms.artist,
                                         album: ms.album,
                                         playing: ms.playing,
+                                        artwork_jpeg: if ms.artwork_jpeg.len() <= 262_144 {
+                                            ms.artwork_jpeg
+                                        } else {
+                                            Vec::new()
+                                        },
                                     },
                                 );
                             });

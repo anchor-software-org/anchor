@@ -6,11 +6,11 @@ use std::fs;
 use anchor_core::AnchorCore;
 use gpui::{
     Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px, rgb,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb,
 };
 use tokio::runtime::Handle as TokioHandle;
 
-use super::theme::{self, SCHEMA_VERSION, ThemeColors, ThemeConfig};
+use super::theme::{self, SCHEMA_VERSION, ThemeColors, ThemeConfig, spx as px};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DraftField {

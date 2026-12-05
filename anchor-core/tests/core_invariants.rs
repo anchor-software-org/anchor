@@ -509,6 +509,7 @@ async fn notifications_and_media_round_trip_over_real_quic() {
                 artist: "M83".into(),
                 album: "Hurry Up".into(),
                 playing: true,
+                artwork_jpeg: Vec::new(),
             },
         )
         .await

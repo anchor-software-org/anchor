@@ -10,18 +10,21 @@ use std::{
 
 use gpui::{
     AnyElement, AssetSource, Image, ImageFormat, Img, IntoElement, Result, Rgba, SharedString,
-    Styled, StyledImage, Svg, img, px, svg,
+    Styled, StyledImage, Svg, img, svg,
 };
+
+use crate::ui::theme::spx as px;
 
 static ANCHOR_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 
-/// Your one canonical Anchor logo (`assets/anchor_logo_transparent.png`, 800×800 RGBA), cached once.
+/// Your one canonical Anchor logo (`assets/icons/anchor_logo_ui.png`, pre-filtered
+/// 40×40 Lanczos3 from `anchor_logo_transparent.png` so thin strokes stay crisp at 16–20px).
 pub fn anchor_logo(size: f32) -> Img {
     let data = ANCHOR_LOGO_IMAGE
         .get_or_init(|| {
             Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../../assets/anchor_logo_transparent.png").to_vec(),
+                include_bytes!("../../assets/icons/anchor_logo_ui.png").to_vec(),
             ))
         })
         .clone();

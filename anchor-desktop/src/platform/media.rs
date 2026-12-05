@@ -114,6 +114,7 @@ pub fn parse_playerctl_metadata(raw: &str) -> Option<MediaTrack> {
         artist: artist.to_string(),
         album: album.to_string(),
         playing,
+        artwork_jpeg: Vec::new(),
     })
 }
 
@@ -282,6 +283,7 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             artist: String::new(),
             album: String::new(),
             playing: false,
+            artwork_jpeg: Vec::new(),
         });
 
         let mut any_sent = false;
@@ -589,6 +591,7 @@ mod tests {
                 artist: "Queen".into(),
                 album: "A Night at the Opera".into(),
                 playing: true,
+                artwork_jpeg: Vec::new(),
             })
         );
 
@@ -600,6 +603,7 @@ mod tests {
                 artist: String::new(),
                 album: String::new(),
                 playing: false,
+                artwork_jpeg: Vec::new(),
             })
         );
     }
@@ -687,6 +691,7 @@ mod tests {
             artist: "Artist".into(),
             album: "Album".into(),
             playing: true,
+            artwork_jpeg: Vec::new(),
         };
         let now = Instant::now();
 

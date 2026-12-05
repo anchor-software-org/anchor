@@ -11,6 +11,37 @@ use std::{
 use gpui::{Rgba, rgb};
 use serde::{Deserialize, Serialize};
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static UI_SCALE_PCT: AtomicU32 = AtomicU32::new(100);
+
+pub fn ui_scale() -> f32 {
+    UI_SCALE_PCT.load(Ordering::Relaxed) as f32 / 100.0
+}
+
+pub fn ui_scale_pct() -> u32 {
+    UI_SCALE_PCT.load(Ordering::Relaxed)
+}
+
+pub fn adjust_ui_scale(delta_pct: i32) -> u32 {
+    let cur = UI_SCALE_PCT.load(Ordering::Relaxed) as i32;
+    let next = (cur + delta_pct).clamp(75, 200) as u32;
+    UI_SCALE_PCT.store(next, Ordering::Relaxed);
+    next
+}
+
+pub fn reset_ui_scale() -> u32 {
+    UI_SCALE_PCT.store(100, Ordering::Relaxed);
+    100
+}
+
+/// Scaled pixel helper used by UI views so `Ctrl+` / `Ctrl-` / `Ctrl+0` scales
+/// typography, spacing, icons, and layout uniformly.
+#[inline]
+pub fn spx(v: f32) -> gpui::Pixels {
+    gpui::px(v * ui_scale())
+}
+
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_THEME_JSON_BYTES: usize = 32 * 1024;
 pub const DEFAULT_THEME_ID: &str = "anchor-nord";

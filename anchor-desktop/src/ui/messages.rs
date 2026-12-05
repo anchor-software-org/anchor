@@ -17,11 +17,11 @@ use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, ScrollHandle, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
-    div, img, prelude::FluentBuilder, px, rgb, uniform_list,
+    div, img, prelude::FluentBuilder, rgb, uniform_list,
 };
 use tokio::runtime::Handle as TokioHandle;
 
-use super::theme;
+use super::theme::{self, spx as px};
 
 const INITIAL_PAGE_LIMIT: u32 = 40;
 const OLDER_PAGE_LIMIT: u32 = 30;
