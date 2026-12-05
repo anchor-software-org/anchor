@@ -21,7 +21,7 @@ class ThemeStoreTest {
         return base.copy(
             id = id,
             name = name,
-            colors = base.colors.copy(accent = accent),
+            colors = base.colors.copy(accent = accent, icon = accent),
         )
     }
 

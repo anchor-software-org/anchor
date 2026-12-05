@@ -19,6 +19,7 @@ object ActiveAnchorPalette {
 
     var accent by mutableStateOf(Color(0xFF5B9BEA))
     var accentHover by mutableStateOf(Color(0xFF73AEF0))
+    var icon by mutableStateOf(Color(0xFF5B9BEA))
     var connected by mutableStateOf(Color(0xFFA3BE8C))
     var danger by mutableStateOf(Color(0xFFBF616A))
     var warning by mutableStateOf(Color(0xFFEBCB8B))
@@ -40,8 +41,10 @@ object ActiveAnchorPalette {
         border = parsedBorder
         surfaceHigh = lerp(parsedBorder, Color.White, 0.08f)
 
-        accent = ThemeSchema.parseHexColor(c.accent) ?: Color(0xFF5B9BEA)
+        val parsedAccent = ThemeSchema.parseHexColor(c.accent) ?: Color(0xFF5B9BEA)
+        accent = parsedAccent
         accentHover = ThemeSchema.parseHexColor(c.accent_hover) ?: Color(0xFF73AEF0)
+        icon = ThemeSchema.parseHexColor(c.icon) ?: parsedAccent
         connected = ThemeSchema.parseHexColor(c.connected) ?: Color(0xFFA3BE8C)
         danger = ThemeSchema.parseHexColor(c.danger) ?: Color(0xFFBF616A)
         warning = ThemeSchema.parseHexColor(c.warning) ?: Color(0xFFEBCB8B)
@@ -65,6 +68,7 @@ val NordDark3: Color get() = ActiveAnchorPalette.surfaceHigh
 
 val AnchorSky: Color get() = ActiveAnchorPalette.accent
 val AnchorSkyHover: Color get() = ActiveAnchorPalette.accentHover
+val AnchorIconColor: Color get() = ActiveAnchorPalette.icon
 val AnchorGreen: Color get() = ActiveAnchorPalette.connected
 val AnchorRed: Color get() = ActiveAnchorPalette.danger
 val AnchorAmber: Color get() = ActiveAnchorPalette.warning

@@ -33,6 +33,7 @@ private enum class ThemeColorSlot(val key: String, val label: String) {
     BORDER("border", "Border"),
     ACCENT("accent", "Accent"),
     ACCENT_HOVER("accent_hover", "Accent Hover"),
+    ICON("icon", "App Icon"),
     CONNECTED("connected", "Connected"),
     DANGER("danger", "Danger"),
     WARNING("warning", "Warning"),
@@ -46,6 +47,7 @@ private enum class ThemeColorSlot(val key: String, val label: String) {
         BORDER -> c.border
         ACCENT -> c.accent
         ACCENT_HOVER -> c.accent_hover
+        ICON -> c.icon.ifBlank { c.accent }
         CONNECTED -> c.connected
         DANGER -> c.danger
         WARNING -> c.warning
@@ -60,6 +62,7 @@ private enum class ThemeColorSlot(val key: String, val label: String) {
         BORDER -> c.copy(border = value)
         ACCENT -> c.copy(accent = value)
         ACCENT_HOVER -> c.copy(accent_hover = value)
+        ICON -> c.copy(icon = value)
         CONNECTED -> c.copy(connected = value)
         DANGER -> c.copy(danger = value)
         WARNING -> c.copy(warning = value)

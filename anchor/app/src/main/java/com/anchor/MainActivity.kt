@@ -609,7 +609,8 @@ private fun DrawerContentLayout(
             Image(
                 painter = painterResource(id = R.drawable.anchor_logo),
                 contentDescription = null,
-                alpha = 0.15f,
+                alpha = 0.22f,
+                colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(AnchorIconColor),
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .offset(y = (-10).dp)
@@ -907,7 +908,7 @@ private fun StreamControls(
             Box(
                 modifier = Modifier
                     .size(34.dp)
-                    .background(NordDark0, RectangleShape)
+                    .background(NordDark2, RectangleShape)
                     .border(1.dp, NordDark2, RectangleShape),
                 contentAlignment = Alignment.Center
             ) {

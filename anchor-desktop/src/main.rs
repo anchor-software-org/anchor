@@ -357,7 +357,9 @@ fn main() {
     let window_hidden = Arc::new(AtomicBool::new(false));
     let quitting = Arc::new(AtomicBool::new(false));
 
-    Application::new().run(move |cx| {
+    Application::new()
+        .with_assets(anchor::ui::icons::AnchorAssets)
+        .run(move |cx| {
         load_bundled_fonts(cx);
         let bounds = Bounds::centered(None, size(px(980.0), px(660.0)), cx);
         let core_clone = core.clone();

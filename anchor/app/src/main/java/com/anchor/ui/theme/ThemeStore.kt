@@ -24,6 +24,7 @@ data class AnchorThemeColors(
     val text_primary: String,
     val text_secondary: String,
     val text_muted: String,
+    val icon: String = "",
 )
 
 @Serializable
@@ -203,11 +204,17 @@ object ThemeSchema {
         val id = validateId(config.id).getOrElse { return Result.failure(it) }
         val name = sanitizeName(config.name).getOrElse { return Result.failure(it) }
         val c = config.colors
+        val normalizedAccent = validateHex("accent", c.accent).getOrElse { return Result.failure(it) }
+        val normalizedIcon = if (c.icon.isBlank()) {
+            normalizedAccent
+        } else {
+            validateHex("icon", c.icon).getOrElse { return Result.failure(it) }
+        }
         val normalizedColors = AnchorThemeColors(
             bg = validateHex("bg", c.bg).getOrElse { return Result.failure(it) },
             surface = validateHex("surface", c.surface).getOrElse { return Result.failure(it) },
             border = validateHex("border", c.border).getOrElse { return Result.failure(it) },
-            accent = validateHex("accent", c.accent).getOrElse { return Result.failure(it) },
+            accent = normalizedAccent,
             accent_hover = validateHex("accent_hover", c.accent_hover).getOrElse { return Result.failure(it) },
             connected = validateHex("connected", c.connected).getOrElse { return Result.failure(it) },
             danger = validateHex("danger", c.danger).getOrElse { return Result.failure(it) },
@@ -215,6 +222,7 @@ object ThemeSchema {
             text_primary = validateHex("text_primary", c.text_primary).getOrElse { return Result.failure(it) },
             text_secondary = validateHex("text_secondary", c.text_secondary).getOrElse { return Result.failure(it) },
             text_muted = validateHex("text_muted", c.text_muted).getOrElse { return Result.failure(it) },
+            icon = normalizedIcon,
         )
         return Result.success(
             AnchorThemeConfig(

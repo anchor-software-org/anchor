@@ -1,3 +1,4 @@
+pub mod icons;
 pub mod messages;
 pub mod theme;
 pub mod themes_view;
@@ -45,6 +46,18 @@ impl PeerTab {
             PeerTab::Camera => "Camera",
             PeerTab::Media => "Media",
             PeerTab::Commands => "Commands",
+        }
+    }
+
+    fn icon_path(self) -> &'static str {
+        match self {
+            PeerTab::Overview => icons::IC_BELL,
+            PeerTab::Display => icons::IC_SAILBOAT,
+            PeerTab::Files => icons::IC_FOLDER,
+            PeerTab::Messages => icons::IC_MESSAGE,
+            PeerTab::Camera => icons::IC_CAMERA,
+            PeerTab::Media => icons::IC_MUSIC,
+            PeerTab::Commands => icons::IC_TERMINAL,
         }
     }
 
@@ -120,10 +133,23 @@ impl GlobalView {
             GlobalView::System => "Logs",
         }
     }
+
+    fn icon_path(self) -> &'static str {
+        match self {
+            GlobalView::Devices => icons::IC_ANCHOR,
+            GlobalView::DisplayTopology => icons::IC_MONITOR,
+            GlobalView::Clipboard => icons::IC_CLIPBOARD,
+            GlobalView::Transfers => icons::IC_FOLDER,
+            GlobalView::Themes => icons::IC_PALETTE,
+            GlobalView::Settings => icons::IC_SLIDERS,
+            GlobalView::System => icons::IC_TERMINAL,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct PaletteItem {
+    icon: &'static str,
     label: String,
     hint: String,
     action: PaletteAction,
@@ -307,6 +333,7 @@ impl AnchorApp {
         let mut items = Vec::new();
         for p in peers {
             items.push(PaletteItem {
+                icon: icons::IC_ANCHOR,
                 label: p.display_name.clone(),
                 hint: format!("{:?}", p.connection),
                 action: PaletteAction::SelectPeer(p.id),
@@ -314,12 +341,14 @@ impl AnchorApp {
         }
         for view in GlobalView::ALL {
             items.push(PaletteItem {
+                icon: view.icon_path(),
                 label: view.label().into(),
                 hint: "view".into(),
                 action: PaletteAction::OpenGlobal(*view),
             });
         }
         items.push(PaletteItem {
+            icon: icons::IC_TRASH,
             label: "Clear clipboard history".into(),
             hint: "action".into(),
             action: PaletteAction::ClearClipboard,
@@ -1027,10 +1056,17 @@ impl AnchorApp {
                     .gap(px(16.0))
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.5))
-                            .text_color(theme::splash())
-                            .child("Anchor"),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icons::icon(icons::IC_ANCHOR, 15.0, theme::app_icon()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.5))
+                                    .text_color(theme::splash())
+                                    .child("Anchor"),
+                            ),
                     )
                     .child(
                         div()
@@ -1039,26 +1075,29 @@ impl AnchorApp {
                             .items_center()
                             .children(GlobalView::ALL.iter().copied().map(|view| {
                                 let active = self.route == Route::Global(view);
+                                let fg = if active {
+                                    theme::splash()
+                                } else {
+                                    theme::rock_highlight()
+                                };
                                 div()
                                     .id(SharedString::from(format!("top-{}", view.label())))
                                     .h_full()
                                     .px(px(10.0))
                                     .flex()
                                     .items_center()
+                                    .gap(px(6.0))
                                     .border_b_2()
                                     .border_color(if active { theme::sky() } else { theme::ink() })
                                     .text_size(px(12.5))
-                                    .text_color(if active {
-                                        theme::splash()
-                                    } else {
-                                        theme::rock_highlight()
-                                    })
+                                    .text_color(fg)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::splash()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.route = Route::Global(view);
                                         cx.notify();
                                     }))
+                                    .child(icons::icon(view.icon_path(), 13.5, fg))
                                     .child(view.label())
                             })),
                     ),
@@ -1350,17 +1389,21 @@ impl AnchorApp {
                     .gap(px(16.0))
                     .children(tabs.into_iter().map(|t| {
                         let active = tab == t;
+                        let fg = if active {
+                            theme::splash()
+                        } else {
+                            theme::rock_highlight()
+                        };
                         div()
                             .id(SharedString::from(format!("ptab-{}", t.label())))
                             .pb(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .border_b_2()
                             .border_color(if active { theme::sky() } else { theme::ink() })
                             .text_size(px(12.5))
-                            .text_color(if active {
-                                theme::splash()
-                            } else {
-                                theme::rock_highlight()
-                            })
+                            .text_color(fg)
                             .cursor_pointer()
                             .hover(|s| s.text_color(theme::splash()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1370,6 +1413,7 @@ impl AnchorApp {
                                 };
                                 cx.notify();
                             }))
+                            .child(icons::icon(t.icon_path(), 13.0, fg))
                             .child(t.label())
                     })),
             )
@@ -3342,9 +3386,24 @@ impl AnchorApp {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .text_color(theme::splash())
-                                            .child(item.label),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(icons::icon(
+                                                item.icon,
+                                                14.0,
+                                                if is_sel {
+                                                    theme::sky()
+                                                } else {
+                                                    theme::rock_highlight()
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme::splash())
+                                                    .child(item.label),
+                                            ),
                                     )
                                     .child(
                                         div()

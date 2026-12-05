@@ -108,6 +108,7 @@ fun VideoSurface(
                     Image(
                         painter = painterResource(id = R.drawable.anchor_logo),
                         contentDescription = "Waiting for stream",
+                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(com.anchor.ui.theme.AnchorIconColor),
                         modifier = Modifier
                             .size(56.dp)
                             .graphicsLayer { rotationZ = rotation },

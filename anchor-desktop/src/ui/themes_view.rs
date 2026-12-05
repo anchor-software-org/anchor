@@ -28,6 +28,7 @@ enum DraftField {
     TextPrimary,
     TextSecondary,
     TextMuted,
+    Icon,
 }
 
 impl DraftField {
@@ -45,6 +46,7 @@ impl DraftField {
         DraftField::TextPrimary,
         DraftField::TextSecondary,
         DraftField::TextMuted,
+        DraftField::Icon,
     ];
 
     fn next(self) -> Self {
@@ -56,7 +58,7 @@ impl DraftField {
 
     fn prev(self) -> Self {
         let Some(idx) = Self::ORDER.iter().position(|f| *f == self) else {
-            return DraftField::TextMuted;
+            return DraftField::Icon;
         };
         Self::ORDER[(idx + Self::ORDER.len() - 1) % Self::ORDER.len()]
     }
@@ -131,6 +133,7 @@ impl ThemesPanel {
             DraftField::TextPrimary => Some(&mut self.draft_colors.text_primary),
             DraftField::TextSecondary => Some(&mut self.draft_colors.text_secondary),
             DraftField::TextMuted => Some(&mut self.draft_colors.text_muted),
+            DraftField::Icon => Some(&mut self.draft_colors.icon),
         }
     }
 
@@ -929,6 +932,13 @@ impl Render for ThemesPanel {
                                         "Text muted",
                                         DraftField::TextMuted,
                                         &self.draft_colors.text_muted,
+                                        cx,
+                                    ))
+                                    .child(self.render_color_input(
+                                        "tm-icon",
+                                        "App Icon",
+                                        DraftField::Icon,
+                                        &self.draft_colors.icon,
                                         cx,
                                     )),
                             ),

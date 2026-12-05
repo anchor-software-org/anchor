@@ -28,6 +28,8 @@ pub struct ThemeColors {
     pub text_primary: String,
     pub text_secondary: String,
     pub text_muted: String,
+    #[serde(default)]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +158,11 @@ impl ThemeConfig {
             text_primary: validate_hex("text_primary", &self.colors.text_primary)?,
             text_secondary: validate_hex("text_secondary", &self.colors.text_secondary)?,
             text_muted: validate_hex("text_muted", &self.colors.text_muted)?,
+            icon: if self.colors.icon.trim().is_empty() {
+                validate_hex("accent", &self.colors.accent)?
+            } else {
+                validate_hex("icon", &self.colors.icon)?
+            },
         };
         Ok(Self {
             schema_version: SCHEMA_VERSION,
@@ -207,6 +214,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
                 text_primary: "#ECEFF4".into(),
                 text_secondary: "#E5E9F0".into(),
                 text_muted: "#D8DEE9".into(),
+                icon: "#5B9BEA".into(),
             },
         },
         ThemeConfig {
@@ -225,6 +233,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
                 text_primary: "#CDD6F4".into(),
                 text_secondary: "#BAC2DE".into(),
                 text_muted: "#A6ADC8".into(),
+                icon: "#89B4FA".into(),
             },
         },
         ThemeConfig {
@@ -243,6 +252,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
                 text_primary: "#C0CAF5".into(),
                 text_secondary: "#A9B1D6".into(),
                 text_muted: "#9AA5CE".into(),
+                icon: "#7AA2F7".into(),
             },
         },
         ThemeConfig {
@@ -261,6 +271,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
                 text_primary: "#EBDBB2".into(),
                 text_secondary: "#D5C4A1".into(),
                 text_muted: "#BDAE93".into(),
+                icon: "#83A598".into(),
             },
         },
         ThemeConfig {
@@ -279,6 +290,7 @@ pub fn builtin_themes() -> Vec<ThemeConfig> {
                 text_primary: "#D3C6AA".into(),
                 text_secondary: "#C5B9A0".into(),
                 text_muted: "#9DA9A0".into(),
+                icon: "#7FBBB3".into(),
             },
         },
     ]
@@ -305,6 +317,7 @@ struct ActivePalette {
     text_secondary: u32,
     text_muted: u32,
     text_faint: u32,
+    icon: u32,
 }
 
 impl Default for ActivePalette {
@@ -316,17 +329,19 @@ impl Default for ActivePalette {
 impl ActivePalette {
     fn from_config(cfg: &ThemeConfig) -> Self {
         let bg = parse_hex_u32(&cfg.colors.bg).unwrap_or(0x2E3440);
+        let accent = parse_hex_u32(&cfg.colors.accent).unwrap_or(0x5B9BEA);
         let text_muted = parse_hex_u32(&cfg.colors.text_muted).unwrap_or(0xD8DEE9);
         let text_faint = if cfg.id == DEFAULT_THEME_ID && bg == 0x2E3440 && text_muted == 0xD8DEE9 {
             0x9AA5B8
         } else {
             blend_rgb(text_muted, bg, 0.62)
         };
+        let icon = parse_hex_u32(&cfg.colors.icon).unwrap_or(accent);
         Self {
             bg,
             surface: parse_hex_u32(&cfg.colors.surface).unwrap_or(0x3B4252),
             border: parse_hex_u32(&cfg.colors.border).unwrap_or(0x434C5E),
-            accent: parse_hex_u32(&cfg.colors.accent).unwrap_or(0x5B9BEA),
+            accent,
             accent_hover: parse_hex_u32(&cfg.colors.accent_hover).unwrap_or(0x73AEF0),
             connected: parse_hex_u32(&cfg.colors.connected).unwrap_or(0xA3BE8C),
             danger: parse_hex_u32(&cfg.colors.danger).unwrap_or(0xBF616A),
@@ -335,6 +350,7 @@ impl ActivePalette {
             text_secondary: parse_hex_u32(&cfg.colors.text_secondary).unwrap_or(0xE5E9F0),
             text_muted,
             text_faint,
+            icon,
         }
     }
 }
@@ -442,6 +458,11 @@ pub fn rock_highlight() -> Rgba {
 /// Faint labels / secondary hints.
 pub fn rock() -> Rgba {
     rgb(palette().text_faint)
+}
+
+/// App logo / brand icon tint.
+pub fn app_icon() -> Rgba {
+    rgb(palette().icon)
 }
 
 /// Persistent theme store backed by `<config_dir>/themes/<id>.json` and
@@ -759,10 +780,18 @@ mod tests {
         assert_eq!(parsed.name, "Ocean Slate");
         assert_eq!(parsed.colors.bg, "#1A2B3C");
         assert_eq!(parsed.colors.accent, "#5B9BEA");
+        assert_eq!(parsed.colors.icon, "#5B9BEA");
+        assert_eq!(ActivePalette::from_config(&parsed).icon, 0x5B9BEA);
 
         let serialized = parsed.to_json_pretty().expect("serialize");
         let reparsed = ThemeConfig::from_json_str(&serialized).expect("reparse");
         assert_eq!(reparsed, parsed);
+
+        let mut custom_icon = parsed.clone();
+        custom_icon.colors.icon = "#ff5500".into();
+        let normalized_icon = custom_icon.validate_and_normalize().expect("valid icon");
+        assert_eq!(normalized_icon.colors.icon, "#FF5500");
+        assert_eq!(ActivePalette::from_config(&normalized_icon).icon, 0xFF5500);
     }
 
     #[test]
