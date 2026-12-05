@@ -26,7 +26,11 @@ object SmsProtocol {
     data class ConversationRequest(val conversationId: Long, val beforeTimestampUnixMs: Long, val limit: Int)
     data object ConversationListRequest
     data class AttachmentRequestRecord(val partId: Long, val transferId: String)
-    data class Address(val address: String, val displayName: String)
+    data class Address(
+        val address: String,
+        val displayName: String,
+        val avatarJpeg: ByteArray = ByteArray(0),
+    )
     data class Attachment(
         val partId: Long,
         val mimeType: String,
@@ -101,7 +105,15 @@ object SmsProtocol {
             .setEvent(message.event)
             .setBody(message.body)
             .addAllAddresses(message.addresses.map {
-                SmsAddress.newBuilder().setAddress(it.address).setDisplayName(it.displayName).build()
+                SmsAddress.newBuilder()
+                    .setAddress(it.address)
+                    .setDisplayName(it.displayName)
+                    .apply {
+                        if (it.avatarJpeg.isNotEmpty() && it.avatarJpeg.size <= 65_536) {
+                            setAvatarJpeg(ByteString.copyFrom(it.avatarJpeg))
+                        }
+                    }
+                    .build()
             })
             .setTimestampUnixMs(message.timestampUnixMs)
             .setMessageType(message.messageType)

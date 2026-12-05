@@ -4,18 +4,28 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Sail -->
-    <path
-        android:fillColor="@android:color/white"
-        android:pathData="M11,2 L11,13 L4,13 Z"/>
-    <!-- Hull -->
-    <path
-        android:fillColor="@android:color/white"
-        android:pathData="M3,14 L21,14 L19,19 L5,19 Z"/>
-    <!-- Water wave -->
+    <!-- Main sail -->
     <path
         android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
         android:strokeWidth="1.5"
-        android:strokeColor="@android:color/white"
-        android:pathData="M2,21 Q5,19.5 8,21 Q11,22.5 14,21 Q17,19.5 20,21"/>
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M12,3.5 L12,14 L5,14 Z" />
+    <!-- Jib sail -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M12,6 L17.5,14 L12,14" />
+    <!-- Hull -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M3.5,16.5 L20.5,16.5 L18.5,20 L5.5,20 Z" />
 </vector>

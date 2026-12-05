@@ -7,12 +7,14 @@ pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.device";
 pub const CAPABILITY_MAJOR: u32 = 1;
 pub const STATE_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.device.DeviceState";
+pub const THEME_CATALOG_TYPE_URL: &str =
+    "type.googleapis.com/anchor.v2.capabilities.device.ThemeCatalog";
 
 pub fn advertisement() -> CapabilityAdvertisement {
     CapabilityAdvertisement {
         name: CAPABILITY_NAME.into(),
         major: CAPABILITY_MAJOR,
-        record_type_urls: vec![STATE_TYPE_URL.into()],
+        record_type_urls: vec![STATE_TYPE_URL.into(), THEME_CATALOG_TYPE_URL.into()],
         supports_datagrams: false,
     }
 }
@@ -25,6 +27,8 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
 }
 
 pub type DeviceState = v2::capabilities::device::DeviceState;
+pub type ThemeEntry = v2::capabilities::device::ThemeEntry;
+pub type ThemeCatalog = v2::capabilities::device::ThemeCatalog;
 
 pub fn encode_state(state: DeviceState) -> Vec<u8> {
     state.encode_to_vec()
@@ -32,4 +36,37 @@ pub fn encode_state(state: DeviceState) -> Vec<u8> {
 
 pub fn decode_state(bytes: &[u8]) -> Result<DeviceState, prost::DecodeError> {
     DeviceState::decode(bytes)
+}
+
+pub fn encode_theme_catalog(catalog: ThemeCatalog) -> Vec<u8> {
+    catalog.encode_to_vec()
+}
+
+pub fn decode_theme_catalog(bytes: &[u8]) -> Result<ThemeCatalog, prost::DecodeError> {
+    ThemeCatalog::decode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_catalog_round_trip() {
+        let catalog = ThemeCatalog {
+            themes: vec![ThemeEntry {
+                id: "anchor-nord".into(),
+                name: "Anchor Nord".into(),
+                json: r#"{"schema_version":1,"id":"anchor-nord"}"#.into(),
+            }],
+            active_theme_id: "anchor-nord".into(),
+        };
+        let encoded = encode_theme_catalog(catalog.clone());
+        let decoded = decode_theme_catalog(&encoded).expect("decode theme catalog");
+        assert_eq!(decoded, catalog);
+        assert!(
+            advertisement()
+                .record_type_urls
+                .contains(&THEME_CATALOG_TYPE_URL.to_string())
+        );
+    }
 }

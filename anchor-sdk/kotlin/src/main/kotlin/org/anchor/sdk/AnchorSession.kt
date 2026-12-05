@@ -102,6 +102,7 @@ class AnchorSession private constructor(
     initialId: Long,
 ) : AutoCloseable {
     private val queuedEvents = ArrayDeque<AnchorSessionEvent>()
+    private val pendingResponses = mutableMapOf<Long, kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent>>()
     private val queuedStreamData = mutableMapOf<Long, ArrayDeque<AnchorStreamData>>()
     private val inboundStreamBuffers = mutableMapOf<Long, ByteArrayOutputStream>()
     private val acceptedInboundStreams = ArrayDeque<AcceptedAnchorStream>()
@@ -119,7 +120,10 @@ class AnchorSession private constructor(
     private var nextRequestId = initialId
     private var nextCapabilityId = initialId
     private var nextFlowId = initialId
+    @Volatile
     private var closedReason: Int? = null
+    @Volatile
+    private var failedReason: String? = null
     private val capabilities = mutableMapOf<Long, CapabilityState>()
     private val finishedStreams = mutableSetOf<Long>()
     private val invalidStreams = mutableSetOf<Long>()
@@ -138,35 +142,36 @@ class AnchorSession private constructor(
             ?: throw AnchorSessionException("peer does not advertise $capabilityName@$capabilityMajor")
         val sessionId = allocateCapabilityId()
         val requestId = allocateRequestId()
-        send(requestId, ControlEnvelope.newBuilder().setCapabilityOpen(
-            CapabilityOpen.newBuilder()
-                .setCapabilitySessionId(sessionId)
-                .setEndpointId(endpointId)
-                .setCapabilityName(capabilityName)
-                .setCapabilityMajor(capabilityMajor),
-        ).build())
-        val deferred = ArrayDeque<AnchorSessionEvent>()
-        while (true) {
-            when (val event = readEvent()) {
-                is AnchorSessionEvent.CapabilityOpened -> if (event.responseTo == requestId && event.capabilitySessionId == sessionId) {
-                    restoreEvents(deferred)
-                    capabilities[sessionId] = CapabilityState(
-                        advertisement.recordTypeUrlsList,
-                        advertisement.supportsDatagrams,
-                        true,
-                    )
-                    return AnchorCapability(this, sessionId, advertisement.recordTypeUrlsList, advertisement.supportsDatagrams)
-                } else deferred.addLast(event)
-                is AnchorSessionEvent.SessionClosed -> {
-                    restoreEvents(deferred)
-                    throw AnchorSessionException("session closed while opening $capabilityName (reason=${event.reasonValue})")
+        val waiter = registerPendingResponse(requestId)
+        try {
+            send(requestId, ControlEnvelope.newBuilder().setCapabilityOpen(
+                CapabilityOpen.newBuilder()
+                    .setCapabilitySessionId(sessionId)
+                    .setEndpointId(endpointId)
+                    .setCapabilityName(capabilityName)
+                    .setCapabilityMajor(capabilityMajor),
+            ).build())
+            return when (val event = awaitResponse(requestId, waiter, "opening $capabilityName")) {
+                is AnchorSessionEvent.CapabilityOpened -> {
+                    if (event.capabilitySessionId != sessionId) {
+                        throw AnchorSessionException("mismatched capability session ID for $capabilityName")
+                    }
+                    synchronized(queueLock) {
+                        capabilities[sessionId] = CapabilityState(
+                            advertisement.recordTypeUrlsList,
+                            advertisement.supportsDatagrams,
+                            true,
+                        )
+                    }
+                    AnchorCapability(this, sessionId, advertisement.recordTypeUrlsList, advertisement.supportsDatagrams)
                 }
-                is AnchorSessionEvent.ProtocolError -> if (event.responseTo == requestId) {
-                    restoreEvents(deferred)
+                is AnchorSessionEvent.ProtocolError ->
                     throw AnchorSessionException("peer rejected $capabilityName: ${event.message}")
-                } else deferred.addLast(event)
-                else -> deferred.addLast(event)
+                else -> throw AnchorSessionException("unexpected response while opening $capabilityName: $event")
             }
+        } catch (t: Throwable) {
+            cancelPendingResponse(requestId)
+            throw t
         }
     }
 
@@ -203,13 +208,11 @@ class AnchorSession private constructor(
         var idlePolls = 0
         while (true) {
             synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
+            failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
-            val polled = pollMutex.withLock {
-                val events = transport.poll()
-                dispatch(events)
-                events.size
-            }
+            val polled = pumpControlOnce()
             synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
+            failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
             if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
         }
@@ -271,16 +274,99 @@ class AnchorSession private constructor(
 
     override fun close() = transport.close()
 
+    internal fun registerPendingResponse(requestId: Long): kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent> {
+        val waiter = kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent>()
+        synchronized(queueLock) {
+            pendingResponses[requestId] = waiter
+        }
+        return waiter
+    }
+
+    internal fun cancelPendingResponse(requestId: Long) {
+        synchronized(queueLock) {
+            pendingResponses.remove(requestId)
+        }
+    }
+
+    private fun failAllPendingResponses(reason: String) {
+        val waiters = synchronized(queueLock) {
+            val all = pendingResponses.values.toList()
+            pendingResponses.clear()
+            all
+        }
+        val err = AnchorSessionException(reason)
+        for (w in waiters) {
+            w.completeExceptionally(err)
+        }
+    }
+
+    private suspend fun pumpControlOnce(): Int = pollMutex.withLock {
+        val events = transport.poll()
+        try {
+            dispatch(events)
+        } catch (err: AnchorSessionException) {
+            failAllPendingResponses(err.message ?: "QUIC transport failed")
+            throw err
+        }
+        while (true) {
+            val env = framer.next() ?: break
+            val decoded = decodeEvent(env)
+            val responseTo = when (decoded) {
+                is AnchorSessionEvent.CapabilityOpened -> decoded.responseTo
+                is AnchorSessionEvent.DatagramFlowOpened -> decoded.responseTo
+                is AnchorSessionEvent.ProtocolError -> decoded.responseTo
+                else -> null
+            }
+            val waiter = if (responseTo != null) {
+                synchronized(queueLock) { pendingResponses.remove(responseTo) }
+            } else {
+                null
+            }
+            if (waiter != null) {
+                waiter.complete(decoded)
+            } else {
+                synchronized(queueLock) {
+                    queuedEvents.addLast(decoded)
+                    eventQueueAccounting.enqueue()
+                }
+            }
+        }
+        closedReason?.let { reason ->
+            failAllPendingResponses("session closed (reason=$reason)")
+        }
+        failedReason?.let { reason ->
+            failAllPendingResponses(reason)
+        }
+        events.size
+    }
+
+    internal suspend fun awaitResponse(
+        requestId: Long,
+        waiter: kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent>,
+        label: String,
+    ): AnchorSessionEvent {
+        while (!waiter.isCompleted) {
+            failedReason?.let { throw AnchorSessionException(it) }
+            closedReason?.let { throw AnchorSessionException("session closed while $label (reason=$it)") }
+            val polled = pumpControlOnce()
+            if (waiter.isCompleted) break
+            failedReason?.let { throw AnchorSessionException(it) }
+            closedReason?.let { throw AnchorSessionException("session closed while $label (reason=$it)") }
+            if (polled == 0) delay(1)
+        }
+        return waiter.await()
+    }
+
     internal suspend fun readEvent(): AnchorSessionEvent = eventMutex.withLock {
         while (true) {
-            framer.next()?.let { return@withLock validateEvent(decodeEvent(it)) }
-            takeQueuedEvent()?.let { return@withLock it }
+            takeQueuedEvent()?.let { return@withLock validateEvent(it) }
+            failedReason?.let { throw AnchorSessionException(it) }
             closedReason?.let { return@withLock AnchorSessionEvent.SessionClosed(it) }
-            pollMutex.withLock { dispatch(transport.poll()) }
-            framer.next()?.let { return@withLock validateEvent(decodeEvent(it)) }
-            takeQueuedEvent()?.let { return@withLock it }
+            val polled = pumpControlOnce()
+            takeQueuedEvent()?.let { return@withLock validateEvent(it) }
+            failedReason?.let { throw AnchorSessionException(it) }
             closedReason?.let { return@withLock AnchorSessionEvent.SessionClosed(it) }
-            delay(2)
+            if (polled == 0) delay(2)
         }
         error("unreachable control reader")
     }
@@ -293,12 +379,10 @@ class AnchorSession private constructor(
                 throw AnchorSessionException("stream received data after FIN")
             }
             takeQueuedStream(streamId)?.let { return it }
-            val polled = pollMutex.withLock {
-                val events = transport.poll()
-                dispatch(events)
-                events.size
-            }
+            failedReason?.let { throw AnchorSessionException(it) }
+            val polled = pumpControlOnce()
             takeQueuedStream(streamId)?.let { return it }
+            failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) {
                 if (closeObserved) throw AnchorSessionException("QUIC transport closed")
                 closeObserved = true
@@ -311,13 +395,11 @@ class AnchorSession private constructor(
         var idlePolls = 0
         while (true) {
             takeQueuedDatagram(flowId)?.let { return it }
+            failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
-            val polled = pollMutex.withLock {
-                val events = transport.poll()
-                dispatch(events)
-                events.size
-            }
+            val polled = pumpControlOnce()
             takeQueuedDatagram(flowId)?.let { return it }
+            failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
             if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
         }
@@ -348,7 +430,10 @@ class AnchorSession private constructor(
                         datagramQueueAccounting.enqueue(event.bytes.size)
                     }
                 }
-                is QuicEvent.Failed -> throw AnchorSessionException(event.reason)
+                is QuicEvent.Failed -> {
+                    if (failedReason == null) failedReason = event.reason
+                    throw AnchorSessionException(event.reason)
+                }
                 is QuicEvent.Closed -> if (closedReason == null) closedReason = event.code.toInt()
                 QuicEvent.Connected -> Unit
             }
@@ -419,12 +504,12 @@ class AnchorSession private constructor(
         }
     }
 
-    internal fun allocateRequestId(): Long = nextRequestId.also { nextRequestId += 2 }
-    private fun allocateCapabilityId(): Long = nextCapabilityId.also { nextCapabilityId += 2 }
-    internal fun allocateFlowId(): Long = nextFlowId.also { nextFlowId += 2 }
+    internal fun allocateRequestId(): Long = synchronized(queueLock) { nextRequestId.also { nextRequestId += 2 } }
+    private fun allocateCapabilityId(): Long = synchronized(queueLock) { nextCapabilityId.also { nextCapabilityId += 2 } }
+    internal fun allocateFlowId(): Long = synchronized(queueLock) { nextFlowId.also { nextFlowId += 2 } }
 
     internal fun requireCapability(sessionId: Long, typeUrl: String, requiresDatagrams: Boolean) {
-        val capability = capabilities[sessionId]
+        val capability = synchronized(queueLock) { capabilities[sessionId] }
             ?: throw AnchorSessionException("capability session is not open")
         if (!capability.open) throw AnchorSessionException("capability session is not open")
         if (!capability.allowedTypeUrls.contains(typeUrl)) {
@@ -438,7 +523,7 @@ class AnchorSession private constructor(
     private fun validateEvent(event: AnchorSessionEvent): AnchorSessionEvent {
         when (event) {
             is AnchorSessionEvent.CapabilityClosed -> {
-                val capability = capabilities[event.capabilitySessionId]
+                val capability = synchronized(queueLock) { capabilities[event.capabilitySessionId] }
                     ?: throw AnchorSessionException("unknown capability session")
                 capability.open = false
             }
@@ -457,7 +542,7 @@ class AnchorSession private constructor(
         return event
     }
 
-    suspend fun queueEvent(event: AnchorSessionEvent) = eventMutex.withLock {
+    suspend fun queueEvent(event: AnchorSessionEvent) {
         synchronized(queueLock) {
             queuedEvents.addLast(event)
             eventQueueAccounting.enqueue()
@@ -466,12 +551,10 @@ class AnchorSession private constructor(
 
     internal suspend fun restoreEvents(events: ArrayDeque<AnchorSessionEvent>) {
         if (events.isEmpty()) return
-        eventMutex.withLock {
-            synchronized(queueLock) {
-                for (event in events.toList().asReversed()) {
-                    queuedEvents.addFirst(event)
-                    eventQueueAccounting.enqueue()
-                }
+        synchronized(queueLock) {
+            for (event in events.toList().asReversed()) {
+                queuedEvents.addFirst(event)
+                eventQueueAccounting.enqueue()
             }
         }
     }
@@ -644,31 +727,35 @@ class AnchorCapability internal constructor(
         val flowId = session.allocateFlowId()
         session.registerDatagramFlow(flowId)
         val requestId = session.allocateRequestId()
-        session.send(requestId, ControlEnvelope.newBuilder().setDatagramFlowOpen(
-            DatagramFlowOpen.newBuilder()
-                .setCapabilitySessionId(sessionId)
-                .setFlowId(flowId)
-                .setPayloadTypeUrl(payloadTypeUrl),
-        ).build())
-        val deferred = ArrayDeque<AnchorSessionEvent>()
-        while (true) {
-            when (val event = session.readEvent()) {
-                is AnchorSessionEvent.DatagramFlowOpened -> if (event.responseTo == requestId && event.flowId == flowId) {
-                    session.restoreEvents(deferred)
-                    return AnchorDatagramFlow(session, flowId)
-                } else deferred.addLast(event)
-                is AnchorSessionEvent.SessionClosed -> {
-                    session.unregisterDatagramFlow(flowId)
-                    session.restoreEvents(deferred)
-                    throw AnchorSessionException("session closed while opening datagram flow (reason=${event.reasonValue})")
+        val waiter = session.registerPendingResponse(requestId)
+        try {
+            session.send(requestId, ControlEnvelope.newBuilder().setDatagramFlowOpen(
+                DatagramFlowOpen.newBuilder()
+                    .setCapabilitySessionId(sessionId)
+                    .setFlowId(flowId)
+                    .setPayloadTypeUrl(payloadTypeUrl),
+            ).build())
+            return when (val event = session.awaitResponse(requestId, waiter, "opening datagram flow")) {
+                is AnchorSessionEvent.DatagramFlowOpened -> {
+                    if (event.flowId != flowId) {
+                        session.unregisterDatagramFlow(flowId)
+                        throw AnchorSessionException("mismatched datagram flow ID")
+                    }
+                    AnchorDatagramFlow(session, flowId)
                 }
-                is AnchorSessionEvent.ProtocolError -> if (event.responseTo == requestId) {
+                is AnchorSessionEvent.ProtocolError -> {
                     session.unregisterDatagramFlow(flowId)
-                    session.restoreEvents(deferred)
                     throw AnchorSessionException("peer rejected datagram flow: ${event.message}")
-                } else deferred.addLast(event)
-                else -> deferred.addLast(event)
+                }
+                else -> {
+                    session.unregisterDatagramFlow(flowId)
+                    throw AnchorSessionException("unexpected response while opening datagram flow: $event")
+                }
             }
+        } catch (t: Throwable) {
+            session.cancelPendingResponse(requestId)
+            session.unregisterDatagramFlow(flowId)
+            throw t
         }
     }
 }

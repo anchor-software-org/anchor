@@ -25,6 +25,7 @@
     ibm-plex
     wayland
     wl-clipboard
+    playerctl
     xorg.libxcb
     libxkbcommon
     libdrm
@@ -32,6 +33,7 @@
     libgbm
     libva
     intel-media-driver
+    ffmpeg
     openssl
     dbus
     sqlite
@@ -53,6 +55,7 @@
     pkgs.mesa
     pkgs.libgbm
     pkgs.libva
+    pkgs.ffmpeg
     pkgs.openssl
     pkgs.dbus
     pkgs.sqlite
@@ -73,7 +76,7 @@
   scripts.check-all.exec = ''
     cargo test --manifest-path "$DEVENV_ROOT/../anchor-sdk/rust/Cargo.toml" --lib --tests
     cargo test --manifest-path "$DEVENV_ROOT/../anchor-core/Cargo.toml"
-    cargo check --manifest-path "$DEVENV_ROOT/Cargo.toml"
+    cargo test --manifest-path "$DEVENV_ROOT/Cargo.toml" --lib --bins
   '';
 
   # Run a CI job exactly as GitHub runs it (../scripts/ci.sh job list).

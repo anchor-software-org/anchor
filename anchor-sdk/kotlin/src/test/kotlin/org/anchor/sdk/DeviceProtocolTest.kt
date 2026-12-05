@@ -24,6 +24,28 @@ class DeviceProtocolTest {
         assertEquals(1440, state.displayWidth)
         assertEquals(3120, state.displayHeight)
         assertEquals(DeviceProtocol.CAPABILITY_NAME, DeviceProtocol.advertisement().name)
-        assertEquals(DeviceProtocol.STATE_TYPE_URL, DeviceProtocol.advertisement().recordTypeUrlsList.single())
+        assertEquals(
+            listOf(DeviceProtocol.STATE_TYPE_URL, DeviceProtocol.THEME_CATALOG_TYPE_URL),
+            DeviceProtocol.advertisement().recordTypeUrlsList,
+        )
+    }
+
+    @Test
+    fun themeCatalogRoundTrips() {
+        val bytes = DeviceProtocol.encodeThemeCatalog(
+            themes = listOf(
+                DeviceProtocol.ThemeItem(
+                    id = "anchor-nord",
+                    name = "Anchor Nord",
+                    json = """{"schema_version":1,"id":"anchor-nord"}""",
+                )
+            ),
+            activeThemeId = "anchor-nord",
+        )
+        val decoded = DeviceProtocol.decodeThemeCatalog(bytes)
+        assertEquals("anchor-nord", decoded.activeThemeId)
+        assertEquals(1, decoded.themes.size)
+        assertEquals("anchor-nord", decoded.themes[0].id)
+        assertEquals("Anchor Nord", decoded.themes[0].name)
     }
 }

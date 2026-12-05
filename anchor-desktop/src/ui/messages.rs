@@ -1,0 +1,1684 @@
+//! GPUI Messages UI for `org.anchor.sms@1`.
+//!
+//! Matches Anchor v2's Nord slate desktop aesthetic (`theme::ink`, `theme::surface`,
+//! `theme::border`, `theme::sky`, `theme::green`) with sharp 0px geometry and quiet
+//! 1px borders.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anchor_core::{
+    AnchorCore, OperationState, PendingSms, SmsChatMessage, SmsState, SmsThreadSummary,
+};
+use anchor_sdk::PeerId;
+use gpui::{
+    AnyElement, Context, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, ScrollHandle, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
+    div, img, prelude::FluentBuilder, px, rgb, uniform_list,
+};
+use tokio::runtime::Handle as TokioHandle;
+
+use super::theme;
+
+const INITIAL_PAGE_LIMIT: u32 = 40;
+const OLDER_PAGE_LIMIT: u32 = 30;
+const THREAD_ROW_HEIGHT: f32 = 54.0;
+const LOAD_OLDER_THRESHOLD_PX: f32 = -120.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ImageCacheKey {
+    Avatar {
+        thread_id: i64,
+        len: usize,
+        hash: u64,
+    },
+    Attachment {
+        part_id: i64,
+        len: usize,
+        hash: u64,
+    },
+}
+
+type ImageCache = HashMap<ImageCacheKey, Option<Arc<Image>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActiveField {
+    None,
+    Search,
+    Recipient,
+    Composer,
+}
+
+/// Pure UI state for the Messages panel, usable both internally by `MessagesPanel`
+/// and independently if a caller wants to drive keyboard input directly.
+#[derive(Clone, Debug, Default)]
+pub struct MessagesUiState {
+    pub selected_thread: Option<i64>,
+    pub search_query: String,
+    pub composing_new: bool,
+    pub new_recipient: String,
+    pub draft_body: String,
+    pub active_field: ActiveField,
+}
+
+impl Default for ActiveField {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessagesAction {
+    SendMessage {
+        thread_id: i64,
+        address: String,
+        body: String,
+    },
+    SelectFirstMatch,
+}
+
+impl MessagesUiState {
+    /// Process a keystroke against the currently active text field.
+    /// Returns `Some(MessagesAction)` when Enter triggers a send or thread selection.
+    pub fn handle_key_down(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl_or_alt_or_platform: bool,
+        active_thread: Option<(i64, &str)>,
+    ) -> Option<MessagesAction> {
+        if ctrl_or_alt_or_platform {
+            return None;
+        }
+        match key {
+            "escape" => {
+                match self.active_field {
+                    ActiveField::Search if !self.search_query.is_empty() => {
+                        self.search_query.clear();
+                    }
+                    _ if self.composing_new => {
+                        self.composing_new = false;
+                        self.new_recipient.clear();
+                        self.active_field = ActiveField::None;
+                    }
+                    _ => {
+                        self.active_field = ActiveField::None;
+                    }
+                }
+                None
+            }
+            "tab" => {
+                if self.composing_new {
+                    self.active_field = match self.active_field {
+                        ActiveField::Recipient => ActiveField::Composer,
+                        _ => ActiveField::Recipient,
+                    };
+                }
+                None
+            }
+            "backspace" => {
+                match self.active_field {
+                    ActiveField::Search => {
+                        self.search_query.pop();
+                    }
+                    ActiveField::Recipient => {
+                        self.new_recipient.pop();
+                    }
+                    ActiveField::Composer => {
+                        self.draft_body.pop();
+                    }
+                    ActiveField::None => {}
+                }
+                None
+            }
+            "enter" => match self.active_field {
+                ActiveField::Search => Some(MessagesAction::SelectFirstMatch),
+                ActiveField::Recipient => {
+                    if !self.new_recipient.trim().is_empty() {
+                        self.active_field = ActiveField::Composer;
+                    }
+                    None
+                }
+                ActiveField::Composer => {
+                    let body = self.draft_body.trim().to_string();
+                    if body.is_empty() {
+                        return None;
+                    }
+                    let target = if self.composing_new {
+                        let addr = self.new_recipient.trim().to_string();
+                        if addr.is_empty() {
+                            None
+                        } else {
+                            Some((0, addr))
+                        }
+                    } else {
+                        active_thread.map(|(tid, addr)| (tid, addr.to_string()))
+                    };
+                    if let Some((thread_id, address)) = target {
+                        self.draft_body.clear();
+                        Some(MessagesAction::SendMessage {
+                            thread_id,
+                            address,
+                            body,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                ActiveField::None => None,
+            },
+            _ => {
+                if let Some(ch) = key_char
+                    && !ch.is_empty()
+                    && !ch.chars().all(|c| c.is_control())
+                {
+                    match self.active_field {
+                        ActiveField::Search => self.search_query.push_str(ch),
+                        ActiveField::Recipient => self.new_recipient.push_str(ch),
+                        ActiveField::Composer => self.draft_body.push_str(ch),
+                        ActiveField::None => {}
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Self-contained GPUI view entity for SMS conversations and messaging.
+///
+/// Embed in `AnchorApp` via `cx.new(|cx| MessagesPanel::new(core, rt, cx))` and
+/// call `panel.update(cx, |p, cx| p.set_peer(peer_id, cx))` when switching peers.
+pub struct MessagesPanel {
+    core: AnchorCore,
+    rt: TokioHandle,
+    peer: Option<PeerId>,
+    ui: MessagesUiState,
+    focus_handle: FocusHandle,
+    /// Cached snapshot of `core.sms.state()`, refreshed only when `sms_watch` fires.
+    /// Avoids cloning all 328+ threads and message histories on every render/keystroke.
+    sms_state: SmsState,
+    /// Cached indices into `sms_state.conversations[&peer]` matching `ui.search_query`.
+    filtered_indices: Vec<usize>,
+    /// Cached decoded-ready `Arc<gpui::Image>` entries for contact avatars and MMS thumbnails.
+    image_cache: ImageCache,
+    /// Virtualized scroll handle for the left thread list (`uniform_list`).
+    thread_list_scroll: UniformListScrollHandle,
+    /// Scroll handle for the right message history pane.
+    message_scroll: ScrollHandle,
+    /// Scroll to the newest message once the active thread's messages are ready.
+    pending_scroll_to_bottom: bool,
+    /// `(message_id, timestamp_ms)` anchor to preserve scroll position when older messages prepend.
+    pending_prepend_anchor: Option<(i64, u64)>,
+    /// Guard preventing duplicate `request_messages` calls for the same `(peer, thread_id, oldest_ts)`.
+    last_requested_page: Option<(PeerId, i64, i64)>,
+}
+
+impl MessagesPanel {
+    pub fn new(core: AnchorCore, rt: TokioHandle, cx: &mut Context<Self>) -> Self {
+        let initial_state = core.sms.state();
+        let mut sms_watch = core.sms.watch();
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(16);
+        rt.spawn(async move {
+            while sms_watch.changed().await.is_ok() {
+                if wake_tx.try_send(()).is_err() && wake_tx.is_closed() {
+                    break;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_some() {
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.sync_from_core();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            core,
+            rt,
+            peer: None,
+            ui: MessagesUiState::default(),
+            focus_handle: cx.focus_handle(),
+            sms_state: initial_state,
+            filtered_indices: Vec::new(),
+            image_cache: HashMap::new(),
+            thread_list_scroll: UniformListScrollHandle::new(),
+            message_scroll: ScrollHandle::new(),
+            pending_scroll_to_bottom: false,
+            pending_prepend_anchor: None,
+            last_requested_page: None,
+        }
+    }
+
+    /// Switch the active peer shown by this panel.
+    /// Automatically requests the peer's conversation list if not yet cached.
+    pub fn set_peer(&mut self, peer: PeerId, cx: &mut Context<Self>) {
+        if self.peer == Some(peer) {
+            return;
+        }
+        self.peer = Some(peer);
+        self.ui = MessagesUiState::default();
+        self.image_cache.clear();
+        self.pending_scroll_to_bottom = true;
+        self.pending_prepend_anchor = None;
+        self.last_requested_page = None;
+        self.sms_state = self.core.sms.state();
+        self.rebuild_filtered_indices();
+
+        let has_threads = self
+            .sms_state
+            .conversations
+            .get(&peer)
+            .is_some_and(|list| !list.is_empty());
+        if has_threads {
+            self.maybe_auto_select_thread();
+        } else {
+            let sms = self.core.sms.clone();
+            self.rt.spawn(async move {
+                sms.request_conversations(peer).await;
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    /// Refresh the cached `SmsState` from `core.sms` and track whether the active
+    /// conversation received its initial page, prepended older messages, or appended new ones.
+    fn sync_from_core(&mut self) {
+        let new_state = self.core.sms.state();
+
+        if let (Some(peer), Some(tid)) = (self.peer, self.ui.selected_thread)
+            && !self.ui.composing_new
+        {
+            let old_thread = self.sms_state.messages.get(&(peer, tid));
+            let new_thread = new_state.messages.get(&(peer, tid));
+
+            let old_msgs = old_thread.map(|t| t.messages.as_slice()).unwrap_or(&[]);
+            let new_msgs = new_thread.map(|t| t.messages.as_slice()).unwrap_or(&[]);
+
+            let old_oldest = old_msgs.first().map(|m| (m.message_id, m.timestamp_ms));
+            let new_oldest = new_msgs.first().map(|m| (m.message_id, m.timestamp_ms));
+            let old_newest = old_msgs.last().map(|m| (m.message_id, m.timestamp_ms));
+            let new_newest = new_msgs.last().map(|m| (m.message_id, m.timestamp_ms));
+
+            if old_msgs.is_empty() && !new_msgs.is_empty() {
+                self.pending_scroll_to_bottom = true;
+                self.pending_prepend_anchor = None;
+            } else if let (Some(old_first), Some(new_first)) = (old_oldest, new_oldest)
+                && (new_first.1 < old_first.1
+                    || (new_first.1 == old_first.1 && new_first.0 < old_first.0))
+            {
+                let old_has_header =
+                    old_thread.is_some_and(|t| t.has_more_before || t.loading);
+                let header_offset = usize::from(old_has_header);
+                let top_msg_idx = self.message_scroll.top_item().saturating_sub(header_offset);
+                let anchor = old_msgs
+                    .get(top_msg_idx)
+                    .or_else(|| old_msgs.first())
+                    .map(|m| (m.message_id, m.timestamp_ms));
+                self.pending_prepend_anchor = anchor;
+                self.pending_scroll_to_bottom = false;
+            } else if let (Some(old_last), Some(new_last)) = (old_newest, new_newest)
+                && new_last != old_last
+            {
+                let max_h = self.message_scroll.max_offset().height;
+                let offset_y = self.message_scroll.offset().y;
+                let dist_from_bottom = max_h + offset_y;
+                if max_h <= px(0.0) || dist_from_bottom <= px(140.0) {
+                    self.pending_scroll_to_bottom = true;
+                }
+            }
+        }
+
+        self.sms_state = new_state;
+        self.rebuild_filtered_indices();
+        self.maybe_auto_select_thread();
+    }
+
+    fn rebuild_filtered_indices(&mut self) {
+        self.filtered_indices.clear();
+        let Some(peer) = self.peer else {
+            return;
+        };
+        let Some(threads) = self.sms_state.conversations.get(&peer) else {
+            return;
+        };
+        let q = self.ui.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            self.filtered_indices.extend(0..threads.len());
+            return;
+        }
+        for (ix, t) in threads.iter().enumerate() {
+            if t.display_name.to_lowercase().contains(&q)
+                || t.address.to_lowercase().contains(&q)
+                || t.last_body.to_lowercase().contains(&q)
+            {
+                self.filtered_indices.push(ix);
+            }
+        }
+    }
+
+    fn maybe_auto_select_thread(&mut self) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        if self.ui.composing_new || self.ui.selected_thread.is_some() {
+            return;
+        }
+        if let Some(first) = self
+            .sms_state
+            .conversations
+            .get(&peer)
+            .and_then(|v| v.first())
+        {
+            let tid = first.thread_id;
+            self.ui.selected_thread = Some(tid);
+            self.pending_scroll_to_bottom = true;
+            self.pending_prepend_anchor = None;
+            self.last_requested_page = None;
+            if !self.sms_state.messages.contains_key(&(peer, tid)) {
+                let sms = self.core.sms.clone();
+                self.rt.spawn(async move {
+                    sms.request_messages(peer, tid, 0, INITIAL_PAGE_LIMIT).await;
+                });
+            }
+        }
+    }
+
+    fn select_thread(&mut self, thread_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        let changed = self.ui.selected_thread != Some(thread_id) || self.ui.composing_new;
+        self.ui.composing_new = false;
+        self.ui.selected_thread = Some(thread_id);
+        self.ui.active_field = ActiveField::Composer;
+        window.focus(&self.focus_handle);
+
+        if changed {
+            self.pending_scroll_to_bottom = true;
+            self.pending_prepend_anchor = None;
+            self.last_requested_page = None;
+        }
+
+        let needs_load = self
+            .sms_state
+            .messages
+            .get(&(peer, thread_id))
+            .is_none_or(|m| m.messages.is_empty() && !m.loading);
+        if needs_load {
+            let sms = self.core.sms.clone();
+            self.rt.spawn(async move {
+                sms.request_messages(peer, thread_id, 0, INITIAL_PAGE_LIMIT)
+                    .await;
+            });
+        }
+        cx.notify();
+    }
+
+    fn maybe_load_older_messages(&mut self) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        if self.ui.composing_new {
+            return;
+        }
+        let Some(tid) = self.ui.selected_thread else {
+            return;
+        };
+        let Some(thread_msgs) = self.sms_state.messages.get(&(peer, tid)) else {
+            return;
+        };
+        if !thread_msgs.has_more_before || thread_msgs.loading {
+            return;
+        }
+        let Some(oldest_ts) = thread_msgs
+            .messages
+            .first()
+            .map(|m| m.timestamp_ms as i64)
+            .filter(|&ts| ts > 0)
+        else {
+            return;
+        };
+        let key = (peer, tid, oldest_ts);
+        if self.last_requested_page == Some(key) {
+            return;
+        }
+        self.last_requested_page = Some(key);
+        let sms = self.core.sms.clone();
+        self.rt.spawn(async move {
+            sms.request_messages(peer, tid, oldest_ts, OLDER_PAGE_LIMIT)
+                .await;
+        });
+    }
+
+    fn trigger_send(&mut self, thread_id: i64, address: String, body: String) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        if body.trim().is_empty() || address.trim().is_empty() {
+            return;
+        }
+        self.pending_scroll_to_bottom = true;
+        let sms = self.core.sms.clone();
+        self.rt.spawn(async move {
+            let _ = sms.send_to_address(peer, thread_id, address, body).await;
+        });
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = event.keystroke.modifiers;
+        let ctrl_or_alt_or_platform = mods.control || mods.alt || mods.platform;
+        if ctrl_or_alt_or_platform {
+            return;
+        }
+        let Some(peer) = self.peer else {
+            return;
+        };
+
+        let active_thread: Option<(i64, String)> = self.ui.selected_thread.and_then(|tid| {
+            self.sms_state
+                .conversations
+                .get(&peer)
+                .and_then(|list| list.iter().find(|t| t.thread_id == tid))
+                .map(|t| (t.thread_id, t.address.clone()))
+        });
+        let active_ref = active_thread.as_ref().map(|(tid, addr)| (*tid, addr.as_str()));
+
+        let prev_query_len = self.ui.search_query.len();
+        let was_search = self.ui.active_field == ActiveField::Search;
+
+        let action = self.ui.handle_key_down(
+            event.keystroke.key.as_str(),
+            event.keystroke.key_char.as_deref(),
+            ctrl_or_alt_or_platform,
+            active_ref,
+        );
+
+        if was_search || self.ui.search_query.len() != prev_query_len {
+            self.rebuild_filtered_indices();
+        }
+
+        match action {
+            Some(MessagesAction::SendMessage {
+                thread_id,
+                address,
+                body,
+            }) => {
+                self.trigger_send(thread_id, address, body);
+            }
+            Some(MessagesAction::SelectFirstMatch) => {
+                if let Some(&first_ix) = self.filtered_indices.first()
+                    && let Some(first) = self
+                        .sms_state
+                        .conversations
+                        .get(&peer)
+                        .and_then(|list| list.get(first_ix))
+                {
+                    let tid = first.thread_id;
+                    self.select_thread(tid, window, cx);
+                    return;
+                }
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    fn render_thread_rows(
+        &mut self,
+        peer: PeerId,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(threads) = self.sms_state.conversations.get(&peer) else {
+            return Vec::new();
+        };
+        let now_ms = current_time_ms();
+        let composing_new = self.ui.composing_new;
+        let selected_thread = self.ui.selected_thread;
+
+        let mut rows = Vec::with_capacity(range.len());
+        for filtered_pos in range {
+            let Some(&thread_ix) = self.filtered_indices.get(filtered_pos) else {
+                continue;
+            };
+            let Some(thread) = threads.get(thread_ix) else {
+                continue;
+            };
+            let tid = thread.thread_id;
+            let selected = !composing_new && selected_thread == Some(tid);
+            let time_str = format_timestamp_ms(thread.last_timestamp_ms, now_ms);
+            let preview = truncate_single_line(&thread.last_body, 38);
+            let avatar_img =
+                cached_avatar(&mut self.image_cache, tid, &thread.avatar_jpeg);
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("sms-thread-{tid}")))
+                    .w_full()
+                    .h(px(THREAD_ROW_HEIGHT))
+                    .px(px(10.0))
+                    .border_b_1()
+                    .border_l_2()
+                    .border_color(if selected {
+                        theme::sky()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(if selected {
+                        theme::water_mid()
+                    } else {
+                        theme::ink()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if selected {
+                            s.bg(theme::water_mid())
+                        } else {
+                            s.bg(theme::surface())
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_thread(tid, window, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(render_avatar(avatar_img, &thread.display_name, 28.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_size(px(12.5))
+                                            .font_weight(if thread.unread {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(theme::splash())
+                                            .child(truncate_single_line(
+                                                &thread.display_name,
+                                                22,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .when(thread.unread, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .bg(theme::sky()),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::rock())
+                                                    .child(time_str),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_size(px(11.5))
+                                    .text_color(if thread.unread {
+                                        theme::rock_highlight()
+                                    } else {
+                                        theme::rock()
+                                    })
+                                    .child(preview),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    fn render_left_pane(&self, peer: PeerId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let search_focused = self.ui.active_field == ActiveField::Search;
+        let filtered_count = self.filtered_indices.len();
+        let all_empty = self
+            .sms_state
+            .conversations
+            .get(&peer)
+            .is_none_or(|list| list.is_empty());
+
+        div()
+            .w(px(248.0))
+            .h_full()
+            .flex_none()
+            .border_r_1()
+            .border_color(theme::border())
+            .bg(theme::ink())
+            .flex()
+            .flex_col()
+            .min_h_0()
+            // Top toolbar: New message + Refresh
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        flat_primary_btn("sms-new-msg", "New message").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.ui.composing_new = true;
+                                this.ui.active_field = ActiveField::Recipient;
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        flat_quiet_btn("sms-refresh-list", "Refresh").on_click(cx.listener(
+                            move |this, _, _, _| {
+                                let sms = this.core.sms.clone();
+                                this.rt.spawn(async move {
+                                    sms.request_conversations(peer).await;
+                                });
+                            },
+                        )),
+                    ),
+            )
+            // Search filter input
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .child(
+                        div()
+                            .id("sms-search-box")
+                            .w_full()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if search_focused {
+                                theme::sky()
+                            } else {
+                                theme::border()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ui.active_field = ActiveField::Search;
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0))
+                                    .text_color(if self.ui.search_query.is_empty() {
+                                        theme::rock()
+                                    } else {
+                                        theme::splash()
+                                    })
+                                    .child(if self.ui.search_query.is_empty() {
+                                        if search_focused {
+                                            "|".to_string()
+                                        } else {
+                                            "Filter threads...".to_string()
+                                        }
+                                    } else if search_focused {
+                                        format!("{}|", self.ui.search_query)
+                                    } else {
+                                        self.ui.search_query.clone()
+                                    }),
+                            ),
+                    ),
+            )
+            // Virtualized scrollable thread list
+            .child(if filtered_count == 0 {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .text_size(px(12.0))
+                    .text_color(theme::rock())
+                    .child(if all_empty {
+                        "No conversations synced yet."
+                    } else {
+                        "No matching threads."
+                    })
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "sms-thread-list",
+                    filtered_count,
+                    cx.processor(move |this, range, _window, cx| {
+                        this.render_thread_rows(peer, range, cx)
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .track_scroll(self.thread_list_scroll.clone())
+                .into_any_element()
+            })
+    }
+
+    fn render_right_pane(&mut self, peer: PeerId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let active_summary: Option<SmsThreadSummary> = if self.ui.composing_new {
+            None
+        } else {
+            self.ui.selected_thread.and_then(|tid| {
+                self.sms_state
+                    .conversations
+                    .get(&peer)
+                    .and_then(|list| list.iter().find(|t| t.thread_id == tid))
+                    .cloned()
+            })
+        };
+
+        let can_compose = self.ui.composing_new || active_summary.is_some();
+        let send_target: Option<(i64, String)> = if self.ui.composing_new {
+            let addr = self.ui.new_recipient.trim().to_string();
+            if addr.is_empty() {
+                None
+            } else {
+                Some((0, addr))
+            }
+        } else {
+            active_summary
+                .as_ref()
+                .map(|s| (s.thread_id, s.address.clone()))
+        };
+
+        let header = self.render_conversation_header(peer, active_summary.as_ref(), cx);
+        let history = self.render_message_history(peer, active_summary.as_ref(), cx);
+
+        div()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme::ink())
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(history)
+            .when(can_compose, |el| {
+                el.child(self.render_composer(send_target, cx))
+            })
+    }
+
+    fn render_conversation_header(
+        &mut self,
+        peer: PeerId,
+        active_summary: Option<&SmsThreadSummary>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.ui.composing_new {
+            let rec_focused = self.ui.active_field == ActiveField::Recipient;
+            return div()
+                .px(px(14.0))
+                .py(px(9.0))
+                .border_b_1()
+                .border_color(theme::border())
+                .bg(theme::ink())
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::rock())
+                        .child("To:"),
+                )
+                .child(
+                    div()
+                        .id("sms-recipient-box")
+                        .flex_1()
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(if rec_focused {
+                            theme::sky()
+                        } else {
+                            theme::border()
+                        })
+                        .flex()
+                        .items_center()
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.ui.active_field = ActiveField::Recipient;
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if self.ui.new_recipient.is_empty() {
+                                    theme::rock()
+                                } else {
+                                    theme::splash()
+                                })
+                                .child(if self.ui.new_recipient.is_empty() {
+                                    if rec_focused {
+                                        "|".to_string()
+                                    } else {
+                                        "Phone number (e.g. +15551234567)".to_string()
+                                    }
+                                } else if rec_focused {
+                                    format!("{}|", self.ui.new_recipient)
+                                } else {
+                                    self.ui.new_recipient.clone()
+                                }),
+                        ),
+                )
+                .child(
+                    flat_quiet_btn("sms-cancel-new", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.ui.composing_new = false;
+                            this.ui.new_recipient.clear();
+                            this.ui.active_field = ActiveField::None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
+
+        if let Some(summary) = active_summary {
+            let tid = summary.thread_id;
+            let avatar_img = cached_avatar(&mut self.image_cache, tid, &summary.avatar_jpeg);
+            return div()
+                .px(px(14.0))
+                .py(px(9.0))
+                .border_b_1()
+                .border_color(theme::border())
+                .bg(theme::ink())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .min_w_0()
+                        .child(render_avatar(avatar_img, &summary.display_name, 26.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::splash())
+                                        .child(summary.display_name.clone()),
+                                )
+                                .when(
+                                    !summary.address.is_empty()
+                                        && summary.address != summary.display_name,
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::rock())
+                                                .child(summary.address.clone()),
+                                        )
+                                    },
+                                ),
+                        ),
+                )
+                .child(
+                    flat_quiet_btn("sms-reload-thread", "Reload").on_click(cx.listener(
+                        move |this, _, _, _| {
+                            this.last_requested_page = None;
+                            this.pending_scroll_to_bottom = true;
+                            let sms = this.core.sms.clone();
+                            this.rt.spawn(async move {
+                                sms.request_messages(peer, tid, 0, INITIAL_PAGE_LIMIT).await;
+                            });
+                        },
+                    )),
+                )
+                .into_any_element();
+        }
+
+        div()
+            .px(px(14.0))
+            .py(px(11.0))
+            .border_b_1()
+            .border_color(theme::border())
+            .text_size(px(12.5))
+            .text_color(theme::rock())
+            .child("Select a conversation or start a new message")
+            .into_any_element()
+    }
+
+    fn render_message_history(
+        &mut self,
+        peer: PeerId,
+        active_summary: Option<&SmsThreadSummary>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let now_ms = current_time_ms();
+        let tid = active_summary.map(|s| s.thread_id);
+        let thread_msgs = if self.ui.composing_new {
+            None
+        } else {
+            self.ui
+                .selected_thread
+                .and_then(|t| self.sms_state.messages.get(&(peer, t)))
+        };
+
+        let oldest_ts = thread_msgs
+            .and_then(|t| t.messages.first())
+            .map(|m| m.timestamp_ms as i64)
+            .unwrap_or(0);
+        let has_more = thread_msgs.is_some_and(|t| t.has_more_before);
+        let loading = thread_msgs.is_some_and(|t| t.loading);
+        let has_messages = thread_msgs.is_some_and(|t| !t.messages.is_empty());
+        let show_top_banner = tid.is_some() && has_messages && (has_more || loading);
+
+        let message_elements: Vec<AnyElement> = match thread_msgs {
+            Some(t) => t
+                .messages
+                .iter()
+                .map(|m| render_message_bubble(m, now_ms, &mut self.image_cache))
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let pending_elements: Vec<AnyElement> = self
+            .sms_state
+            .pending
+            .iter()
+            .filter(|p| {
+                if p.peer != peer {
+                    return false;
+                }
+                if self.ui.composing_new {
+                    let rec = self.ui.new_recipient.trim();
+                    !rec.is_empty() && p.address == rec
+                } else if let Some(selected_tid) = self.ui.selected_thread {
+                    p.thread_id == selected_tid
+                        || active_summary
+                            .is_some_and(|s| !s.address.is_empty() && p.address == s.address)
+                } else {
+                    false
+                }
+            })
+            .map(render_pending_bubble)
+            .collect();
+
+        let has_pending = !pending_elements.is_empty();
+
+        // Apply deferred scroll positioning (initial bottom scroll or prepend anchor).
+        let mut just_adjusted_scroll = false;
+        if self.pending_scroll_to_bottom {
+            if has_messages || has_pending {
+                self.message_scroll.scroll_to_bottom();
+                self.pending_scroll_to_bottom = false;
+            }
+            just_adjusted_scroll = true;
+        } else if let Some((anchor_id, anchor_ts)) = self.pending_prepend_anchor.take() {
+            if let Some(t) = thread_msgs
+                && let Some(idx) = t
+                    .messages
+                    .iter()
+                    .position(|m| m.message_id == anchor_id && m.timestamp_ms == anchor_ts)
+            {
+                let header_offset = usize::from(show_top_banner);
+                self.message_scroll.scroll_to_top_of_item(header_offset + idx);
+            }
+            just_adjusted_scroll = true;
+        }
+
+        // Auto-load older messages if the user is already scrolled near the top.
+        if !just_adjusted_scroll
+            && has_more
+            && !loading
+            && self.message_scroll.max_offset().height > px(0.0)
+            && self.message_scroll.offset().y >= px(LOAD_OLDER_THRESHOLD_PX)
+        {
+            self.maybe_load_older_messages();
+        }
+
+        div()
+            .id("sms-message-history")
+            .track_scroll(&self.message_scroll)
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, _cx| {
+                if this.pending_scroll_to_bottom || this.pending_prepend_anchor.is_some() {
+                    return;
+                }
+                let delta_y = event.delta.pixel_delta(px(20.0)).y;
+                let max_h = this.message_scroll.max_offset().height;
+                if delta_y > px(0.0) || max_h > px(0.0) {
+                    let projected_y = (this.message_scroll.offset().y + delta_y).min(px(0.0));
+                    if projected_y >= px(LOAD_OLDER_THRESHOLD_PX) {
+                        this.maybe_load_older_messages();
+                    }
+                }
+            }))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // Top pagination / loading indicator
+            .when(show_top_banner, |el| {
+                let thread_id = tid.unwrap_or(0);
+                el.child(
+                    div()
+                        .w_full()
+                        .pb(px(4.0))
+                        .flex()
+                        .justify_center()
+                        .child(if loading {
+                            div()
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .text_size(px(11.5))
+                                .text_color(theme::rock())
+                                .child("Loading earlier messages…")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("sms-load-earlier")
+                                .px(px(12.0))
+                                .py(px(4.0))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::surface())
+                                .text_size(px(11.5))
+                                .text_color(theme::rock_highlight())
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(theme::sky()).text_color(theme::splash()))
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.last_requested_page = Some((peer, thread_id, oldest_ts));
+                                    let sms = this.core.sms.clone();
+                                    this.rt.spawn(async move {
+                                        sms.request_messages(
+                                            peer,
+                                            thread_id,
+                                            oldest_ts,
+                                            OLDER_PAGE_LIMIT,
+                                        )
+                                        .await;
+                                    });
+                                }))
+                                .child("Load earlier")
+                                .into_any_element()
+                        }),
+                )
+            })
+            // Loading indicator when initial load is in flight
+            .when(loading && !has_messages, |el| {
+                el.child(
+                    div()
+                        .py(px(16.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::rock())
+                        .child("Loading messages..."),
+                )
+            })
+            // Messages
+            .children(message_elements)
+            // Pending / status-tracked outbound SMS operations
+            .children(pending_elements)
+            // Empty state
+            .when(!loading && !has_messages && !has_pending, |el| {
+                el.child(
+                    div()
+                        .py(px(24.0))
+                        .text_size(px(12.5))
+                        .text_color(theme::rock())
+                        .child(if self.ui.composing_new {
+                            "Enter a recipient above and type your message below."
+                        } else if active_summary.is_some() {
+                            "No messages in this conversation."
+                        } else {
+                            "Messages synced from your phone appear here."
+                        }),
+                )
+            })
+    }
+
+    fn render_composer(
+        &self,
+        send_target: Option<(i64, String)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let focused = self.ui.active_field == ActiveField::Composer;
+        let can_send = send_target.is_some() && !self.ui.draft_body.trim().is_empty();
+        let target_for_click = send_target;
+
+        div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .bg(theme::ink())
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("sms-composer-input")
+                    .flex_1()
+                    .min_h(px(34.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(if focused {
+                        theme::sky()
+                    } else {
+                        theme::border()
+                    })
+                    .flex()
+                    .items_center()
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.ui.active_field = ActiveField::Composer;
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.5))
+                            .text_color(if self.ui.draft_body.is_empty() {
+                                theme::rock()
+                            } else {
+                                theme::splash()
+                            })
+                            .child(if self.ui.draft_body.is_empty() {
+                                if focused {
+                                    "|".to_string()
+                                } else {
+                                    "Write a message... (Enter to send)".to_string()
+                                }
+                            } else if focused {
+                                format!("{}|", self.ui.draft_body)
+                            } else {
+                                self.ui.draft_body.clone()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sms-send-btn")
+                    .flex_none()
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .bg(if can_send {
+                        theme::sky()
+                    } else {
+                        theme::surface()
+                    })
+                    .border_1()
+                    .border_color(if can_send {
+                        theme::sky()
+                    } else {
+                        theme::border()
+                    })
+                    .text_size(px(12.5))
+                    .text_color(if can_send {
+                        theme::ink()
+                    } else {
+                        theme::rock()
+                    })
+                    .cursor_pointer()
+                    .when(can_send, |el| el.hover(|s| s.bg(theme::sky_hover())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let body = this.ui.draft_body.trim().to_string();
+                        if body.is_empty() {
+                            return;
+                        }
+                        if let Some((tid, addr)) = target_for_click.clone() {
+                            this.ui.draft_body.clear();
+                            this.trigger_send(tid, addr, body);
+                            cx.notify();
+                        }
+                    }))
+                    .child("Send"),
+            )
+    }
+}
+
+impl Render for MessagesPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(peer) = self.peer else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(theme::rock())
+                .child("No peer selected.")
+                .into_any_element();
+        };
+
+        let left = self.render_left_pane(peer, cx);
+        let right = self.render_right_pane(peer, cx);
+
+        div()
+            .size_full()
+            .min_h(px(460.0))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::ink())
+            .flex()
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+}
+
+// ── Image sniffing & caching ────────────────────────────────────────────────
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.len() >= 8
+        && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    {
+        Some(ImageFormat::Png)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        Some(ImageFormat::Bmp)
+    } else {
+        None
+    }
+}
+
+fn cached_image(cache: &mut ImageCache, key: ImageCacheKey, bytes: &[u8]) -> Option<Arc<Image>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if let Some(entry) = cache.get(&key) {
+        return entry.clone();
+    }
+    let image = detect_image_format(bytes)
+        .map(|format| Arc::new(Image::from_bytes(format, bytes.to_vec())));
+    cache.insert(key, image.clone());
+    image
+}
+
+fn cached_avatar(cache: &mut ImageCache, thread_id: i64, bytes: &[u8]) -> Option<Arc<Image>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let key = ImageCacheKey::Avatar {
+        thread_id,
+        len: bytes.len(),
+        hash: fnv1a_64(bytes),
+    };
+    cached_image(cache, key, bytes)
+}
+
+fn cached_attachment(cache: &mut ImageCache, part_id: i64, bytes: &[u8]) -> Option<Arc<Image>> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let key = ImageCacheKey::Attachment {
+        part_id,
+        len: bytes.len(),
+        hash: fnv1a_64(bytes),
+    };
+    cached_image(cache, key, bytes)
+}
+
+// ── Rendering primitives (sharp 0px geometry, Nord slate) ───────────────────
+
+fn render_initials_box(initials: String, size: f32) -> AnyElement {
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::rock_highlight())
+        .child(initials)
+        .into_any_element()
+}
+
+fn render_avatar(avatar: Option<Arc<Image>>, display_name: &str, size: f32) -> AnyElement {
+    let initials = initials_for(display_name);
+    if let Some(data) = avatar {
+        let fallback_initials = initials.clone();
+        return div()
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .overflow_hidden()
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                img(data)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .with_fallback(move || render_initials_box(fallback_initials.clone(), size)),
+            )
+            .into_any_element();
+    }
+    render_initials_box(initials, size)
+}
+
+fn render_message_bubble(
+    msg: &SmsChatMessage,
+    now_ms: u64,
+    image_cache: &mut ImageCache,
+) -> AnyElement {
+    let time_str = format_timestamp_ms(msg.timestamp_ms, now_ms);
+    let attachments: Vec<AnyElement> = msg
+        .attachments
+        .iter()
+        .map(|att| {
+            if let Some(data) = cached_attachment(image_cache, att.part_id, &att.thumbnail_jpeg) {
+                div()
+                    .max_w(px(220.0))
+                    .max_h(px(180.0))
+                    .overflow_hidden()
+                    .child(
+                        img(data)
+                            .max_w(px(220.0))
+                            .max_h(px(180.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .bg(theme::ink())
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_size(px(11.0))
+                    .text_color(theme::rock_highlight())
+                    .child(format!("Attachment · {}", att.mime_type))
+                    .into_any_element()
+            }
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .when(msg.outgoing, |el| el.justify_end())
+        .when(!msg.outgoing, |el| el.justify_start())
+        .child(
+            div()
+                .max_w(px(460.0))
+                .px(px(11.0))
+                .py(px(8.0))
+                .bg(if msg.outgoing {
+                    theme::water_mid()
+                } else {
+                    theme::surface()
+                })
+                .border_1()
+                .border_color(if msg.outgoing {
+                    theme::sky()
+                } else {
+                    theme::border()
+                })
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .when(!attachments.is_empty(), |el| {
+                    el.child(div().flex().flex_wrap().gap(px(6.0)).children(attachments))
+                })
+                .when(!msg.body.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::splash())
+                            .child(msg.body.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(10.0))
+                        .text_color(theme::rock())
+                        .child(time_str),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_pending_bubble(op: &PendingSms) -> AnyElement {
+    let (badge_label, badge_color) = match &op.state {
+        OperationState::Queued | OperationState::Sent | OperationState::Accepted => {
+            ("Sending...".to_string(), theme::sky())
+        }
+        OperationState::Completed => ("Sent".to_string(), theme::green()),
+        OperationState::OutcomeUnknown => (
+            "Outcome unknown (disconnected before ack — not retried)".to_string(),
+            rgb(0xebcb8b), // Nord yellow
+        ),
+        OperationState::Failed { reason } => (
+            format!("Failed: {reason}"),
+            rgb(0xbf616a), // Nord red
+        ),
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .max_w(px(460.0))
+                .px(px(11.0))
+                .py(px(8.0))
+                .bg(theme::water_mid())
+                .border_1()
+                .border_color(badge_color)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme::splash())
+                        .child(op.body.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .text_size(px(10.5))
+                        .text_color(badge_color)
+                        .child(badge_label),
+                ),
+        )
+        .into_any_element()
+}
+
+fn flat_primary_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(9.0))
+        .py(px(4.0))
+        .bg(theme::sky())
+        .text_size(px(11.5))
+        .text_color(theme::ink())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::sky_hover()))
+        .child(label.to_string())
+}
+
+fn flat_quiet_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(8.0))
+        .py(px(4.0))
+        .border_1()
+        .border_color(theme::border())
+        .text_size(px(11.5))
+        .text_color(theme::splash_ring())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::surface()).text_color(theme::splash()))
+        .child(label.to_string())
+}
+
+/// Produce a clean 1–2 character avatar label that renders reliably in IBM Plex Sans
+/// (never picking up emojis, punctuation, or phone-number formatting characters).
+fn initials_for(name: &str) -> String {
+    let alpha_words: Vec<char> = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().find(|c| c.is_ascii_alphabetic()))
+        .collect();
+
+    if alpha_words.len() >= 2 {
+        let mut s = String::with_capacity(2);
+        s.push(alpha_words[0].to_ascii_uppercase());
+        s.push(alpha_words[1].to_ascii_uppercase());
+        return s;
+    }
+
+    if alpha_words.len() == 1 {
+        let s: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .take(2)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+
+    // For unsaved phone numbers (e.g. "+1 (555) 123-4567"), use the last 2 digits
+    // so distinct numbers don't all collapse to "+1" or "+(".
+    let digits: Vec<char> = name.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 2 {
+        return digits[digits.len() - 2..].iter().collect();
+    }
+    if digits.len() == 1 {
+        return digits[0].to_string();
+    }
+
+    "#".into()
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let single = s.replace(['\n', '\r'], " ");
+    let mut chars = single.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn format_timestamp_ms(ts_ms: u64, now_ms: u64) -> String {
+    if ts_ms == 0 {
+        return String::new();
+    }
+    if now_ms > ts_ms {
+        let diff_secs = (now_ms - ts_ms) / 1000;
+        if diff_secs < 60 {
+            return "now".into();
+        }
+        if diff_secs < 3600 {
+            return format!("{}m", diff_secs / 60);
+        }
+        if diff_secs < 86_400 {
+            return format!("{}h", diff_secs / 3600);
+        }
+        if diff_secs < 86_400 * 7 {
+            return format!("{}d", diff_secs / 86_400);
+        }
+    }
+    let total_mins = (ts_ms / 1000) / 60;
+    let hours = (total_mins / 60) % 24;
+    let mins = total_mins % 60;
+    format!("{hours:02}:{mins:02}")
+}

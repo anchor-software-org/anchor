@@ -49,16 +49,46 @@ enum Cmd {
     },
 }
 
+/// Typed remote input events emitted by `InputHandle` for the platform
+/// virtual-input worker (`WaylandInput`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteInputEvent {
+    PointerAbsolute {
+        x_norm: f64,
+        y_norm: f64,
+        target_output_name: Option<String>,
+    },
+    PointerRelative {
+        dx: f64,
+        dy: f64,
+    },
+    PointerButton {
+        button: i32,
+        pressed: bool,
+    },
+    Scroll {
+        horizontal: f64,
+        vertical: f64,
+    },
+    Text(String),
+    KeyHid {
+        hid_usage: u32,
+        pressed: bool,
+    },
+}
+
 #[derive(Clone)]
 pub struct InputHandle {
     cmd_tx: mpsc::Sender<Cmd>,
     state_rx: watch::Receiver<InputState>,
+    events_tx: broadcast::Sender<RemoteInputEvent>,
 }
 
 impl InputHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (state_tx, state_rx) = watch::channel(InputState::default());
+        let (events_tx, _) = broadcast::channel(512);
 
         let mut peer_events = peers.subscribe();
         let ev_tx = cmd_tx.clone();
@@ -89,8 +119,16 @@ impl InputHandle {
             }
         });
 
-        tokio::spawn(run_input_actor(peers, cmd_rx, state_tx));
-        Self { cmd_tx, state_rx }
+        tokio::spawn(run_input_actor(peers, cmd_rx, state_tx, events_tx.clone()));
+        Self {
+            cmd_tx,
+            state_rx,
+            events_tx,
+        }
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RemoteInputEvent> {
+        self.events_tx.subscribe()
     }
 
     pub fn state(&self) -> InputState {
@@ -142,6 +180,7 @@ async fn run_input_actor(
     peers: PeersHandle,
     mut cmd_rx: mpsc::Receiver<Cmd>,
     state_tx: watch::Sender<InputState>,
+    events_tx: broadcast::Sender<RemoteInputEvent>,
 ) {
     let mut held: HashMap<PeerId, PeerHeld> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
@@ -316,6 +355,10 @@ async fn run_input_actor(
                     type_url, payload, ..
                 } if type_url == input::KEY_TYPE_URL => {
                     if let Ok(k) = input::decode_key(&payload) {
+                        let _ = events_tx.send(RemoteInputEvent::KeyHid {
+                            hid_usage: k.hid_usage,
+                            pressed: k.pressed,
+                        });
                         received_keys.push((peer, k.hid_usage, k.pressed));
                         publish(
                             &held,
@@ -328,8 +371,45 @@ async fn run_input_actor(
                 }
                 SessionEvent::CapabilityRecord {
                     type_url, payload, ..
+                } if type_url == input::TEXT_TYPE_URL => {
+                    if let Ok(t) = input::decode_text(&payload) {
+                        let _ = events_tx.send(RemoteInputEvent::Text(t.text_utf8));
+                    }
+                }
+                SessionEvent::CapabilityRecord {
+                    type_url, payload, ..
+                } if type_url == input::POINTER_ABSOLUTE_TYPE_URL => {
+                    if let Ok(p) = input::decode_pointer_absolute(&payload) {
+                        let target = if p.target_output_name.is_empty() {
+                            None
+                        } else {
+                            Some(p.target_output_name)
+                        };
+                        let _ = events_tx.send(RemoteInputEvent::PointerAbsolute {
+                            x_norm: (p.x.min(65_535) as f64) / 65_535.0,
+                            y_norm: (p.y.min(65_535) as f64) / 65_535.0,
+                            target_output_name: target,
+                        });
+                    }
+                }
+                SessionEvent::CapabilityRecord {
+                    type_url, payload, ..
+                } if type_url == input::POINTER_RELATIVE_TYPE_URL => {
+                    if let Ok(p) = input::decode_pointer_relative(&payload) {
+                        let _ = events_tx.send(RemoteInputEvent::PointerRelative {
+                            dx: p.dx_1000ths as f64 / 1000.0,
+                            dy: p.dy_1000ths as f64 / 1000.0,
+                        });
+                    }
+                }
+                SessionEvent::CapabilityRecord {
+                    type_url, payload, ..
                 } if type_url == input::POINTER_BUTTON_TYPE_URL => {
                     if let Ok(b) = input::decode_pointer_button(&payload) {
+                        let _ = events_tx.send(RemoteInputEvent::PointerButton {
+                            button: b.button,
+                            pressed: b.pressed,
+                        });
                         received_buttons.push((peer, b.button, b.pressed));
                         publish(
                             &held,
@@ -338,6 +418,16 @@ async fn run_input_actor(
                             total_auto_releases,
                             &state_tx,
                         );
+                    }
+                }
+                SessionEvent::CapabilityRecord {
+                    type_url, payload, ..
+                } if type_url == input::SCROLL_TYPE_URL => {
+                    if let Ok(s) = input::decode_scroll(&payload) {
+                        let _ = events_tx.send(RemoteInputEvent::Scroll {
+                            horizontal: s.horizontal_120ths as f64 / 120.0,
+                            vertical: s.vertical_120ths as f64 / 120.0,
+                        });
                     }
                 }
                 _ => {}

@@ -19,4 +19,20 @@ message DeviceState {
   // determine its display size.
   uint32 display_width = 5;
   uint32 display_height = 6;
+
+  // Logical screen density in DPI (e.g. 420 on a modern phone). 0 = unknown.
+  uint32 display_dpi = 7;
+}
+
+// A single validated Anchor theme JSON payload synced over org.anchor.device@1.
+message ThemeEntry {
+  string id = 1;
+  string name = 2;
+  string json = 3; // validated theme JSON (<= 8 KiB)
+}
+
+// Catalog of themes advertised by a peer along with its currently active theme.
+message ThemeCatalog {
+  repeated ThemeEntry themes = 1;
+  string active_theme_id = 2;
 }

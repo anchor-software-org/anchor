@@ -1,25 +1,23 @@
 package com.anchor.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anchor.R
 import com.anchor.plugin.CommandEntry
 import com.anchor.plugin.CommandResult
 import com.anchor.plugin.CommandsPlugin
@@ -57,23 +55,52 @@ fun CommandsScreen(
     }
 
     Scaffold(
-        containerColor = CharcoalBlack,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        containerColor = NordDark0,
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                Snackbar(
+                    snackbarData = data,
+                    shape = RectangleShape,
+                    containerColor = NordDark1,
+                    contentColor = NordLight2,
+                )
+            }
+        },
         topBar = {
-            TopAppBar(
-                title = { Text("Commands", color = OffWhite) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = OffWhite)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onMenuClick) {
-                        Icon(Icons.Default.Menu, contentDescription = "Menu", tint = OffWhite)
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalBlack)
-            )
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(
+                            "Commands",
+                            color = NordLight2,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = "Back",
+                                tint = NordLight1,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = onMenuClick) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_menu),
+                                contentDescription = "Menu",
+                                tint = NordLight1,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = NordDark0)
+                )
+                HorizontalDivider(thickness = 1.dp, color = NordDark2)
+            }
         }
     ) { padding ->
         Box(
@@ -87,8 +114,8 @@ fun CommandsScreen(
                 else -> LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 160.dp),
                     contentPadding = PaddingValues(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(commands, key = { it.id }) { cmd ->
@@ -105,8 +132,7 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(0.dp))
-            .background(DarkGray.copy(alpha = 0.5f))
+            .anchorPanel()
             .clickable(onClick = onClick)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -114,24 +140,24 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .clip(RoundedCornerShape(0.dp))
-                    .background(DeepOcean),
+                    .size(30.dp)
+                    .background(NordDark0, RectangleShape)
+                    .border(1.dp, NordDark2, RectangleShape),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    Icons.Default.PlayArrow,
+                    painter = painterResource(R.drawable.ic_play),
                     contentDescription = null,
-                    tint = PureWhite,
-                    modifier = Modifier.size(20.dp)
+                    tint = AnchorSky,
+                    modifier = Modifier.size(16.dp)
                 )
             }
             Spacer(Modifier.width(10.dp))
             Text(
                 cmd.name,
-                color = OffWhite,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+                color = NordLight2,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Normal,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -140,14 +166,21 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
         if (cmd.description.isNotEmpty()) {
             Text(
                 cmd.description,
-                color = AnchorGray,
+                color = NordLight0,
                 fontSize = 12.sp,
+                fontWeight = FontWeight.Normal,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
         }
         if (cmd.detach) {
-            Text("detached", color = AnchorBlue40, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "detached",
+                color = AnchorSky,
+                fontSize = 11.sp,
+                fontFamily = AnchorMono,
+                fontWeight = FontWeight.Normal,
+            )
         }
     }
 }
@@ -155,6 +188,6 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
 @Composable
 private fun CenteredHint(text: String) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(text, color = AnchorGray, fontSize = 14.sp)
+        Text(text, color = NordMuted, fontSize = 13.sp)
     }
 }

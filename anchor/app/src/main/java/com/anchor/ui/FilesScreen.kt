@@ -5,8 +5,10 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Size
 import android.widget.Toast
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -14,30 +16,23 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anchor.R
 import com.anchor.plugin.FileTransferPlugin
 import com.anchor.plugin.TransferDirection
 import com.anchor.plugin.TransferRecord
@@ -70,24 +65,44 @@ private fun FilesScreenContent(
     val sent = history.filter { it.direction == TransferDirection.SENT }
 
     Scaffold(
-        containerColor = CharcoalBlack,
+        containerColor = NordDark0,
         topBar = {
-            TopAppBar(
-                title = { Text("Files", color = OffWhite) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = OffWhite)
-                    }
-                },
-                actions = {
-                    if (history.isNotEmpty()) {
-                        IconButton(onClick = onClear) {
-                            Icon(Icons.Default.Delete, "Clear list", tint = AnchorGray)
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(
+                            "Files",
+                            color = NordLight2,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = "Back",
+                                tint = NordLight1,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalBlack)
-            )
+                    },
+                    actions = {
+                        if (history.isNotEmpty()) {
+                            IconButton(onClick = onClear) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_trash),
+                                    contentDescription = "Clear list",
+                                    tint = NordLight0,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = NordDark0)
+                )
+                HorizontalDivider(thickness = 1.dp, color = NordDark2)
+            }
         }
     ) { padding ->
         if (history.isEmpty()) {
@@ -100,7 +115,7 @@ private fun FilesScreenContent(
             ) {
                 Text(
                     "Files you send or receive appear here.\nShare a file to \"Anchor\" to send it to your computer.",
-                    color = AnchorGray.copy(alpha = 0.6f),
+                    color = NordMuted,
                     fontSize = 13.sp,
                     textAlign = TextAlign.Center
                 )
@@ -109,18 +124,18 @@ private fun FilesScreenContent(
             val gridState = rememberLazyGridState()
             LazyVerticalGrid(
                 state = gridState,
-                columns = GridCells.Adaptive(minSize = 78.dp),
+                columns = GridCells.Adaptive(minSize = 84.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
-                contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                section("Received", received.size, SeaGreen40)
+                section("Received", received.size, AnchorGreen)
                 items(received, key = { "r_${it.timestamp}_${it.name}" }) { FileTile(it) }
 
-                section("Sent", sent.size, AnchorBlue40)
+                section("Sent", sent.size, AnchorSky)
                 items(sent, key = { "s_${it.timestamp}_${it.name}" }) { FileTile(it) }
             }
         }
@@ -145,11 +160,11 @@ private fun androidx.compose.foundation.lazy.grid.LazyGridScope.section(
                 text = label.uppercase(),
                 color = accent,
                 fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Normal,
                 letterSpacing = 1.sp
             )
             Spacer(Modifier.width(6.dp))
-            Text(count.toString(), color = AnchorGray.copy(alpha = 0.6f), fontSize = 11.sp)
+            Text(count.toString(), color = NordMuted, fontSize = 11.sp, fontFamily = AnchorMono)
         }
     }
 }
@@ -161,15 +176,15 @@ private fun FileTile(rec: TransferRecord) {
 
     Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(0.dp))
-            .background(DarkGray)
+            .background(NordDark1, RectangleShape)
+            .border(1.dp, NordDark2, RectangleShape)
             .clickable { openFile(context, rec.uri, rec.mime) }
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .background(CharcoalBlack),
+                .background(NordDark0, RectangleShape),
             contentAlignment = Alignment.Center
         ) {
             if (thumb != null) {
@@ -181,21 +196,21 @@ private fun FileTile(rec: TransferRecord) {
                 )
             } else {
                 Icon(
-                    imageVector = typeIcon(rec.mime),
+                    painter = painterResource(typeIconRes(rec.mime)),
                     contentDescription = null,
-                    tint = OffWhite.copy(alpha = 0.4f),
-                    modifier = Modifier.size(26.dp)
+                    tint = NordMuted,
+                    modifier = Modifier.size(24.dp)
                 )
             }
         }
 
         Text(
             text = rec.name,
-            color = OffWhite.copy(alpha = 0.85f),
-            fontSize = 9.sp,
+            color = NordLight1,
+            fontSize = 10.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 5.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp)
         )
     }
 }
@@ -221,11 +236,12 @@ private fun rememberThumbnail(uri: Uri?, mime: String?): ImageBitmap? {
 }
 
 /** Icon shown for files without a thumbnail, by broad MIME kind. */
-private fun typeIcon(mime: String?): ImageVector = when {
-    mime?.startsWith("image/") == true -> Icons.Default.Image
-    mime?.startsWith("video/") == true -> Icons.Default.Movie
-    mime?.startsWith("audio/") == true -> Icons.Default.MusicNote
-    else -> Icons.Default.Description
+@DrawableRes
+private fun typeIconRes(mime: String?): Int = when {
+    mime?.startsWith("image/") == true -> R.drawable.ic_file_image
+    mime?.startsWith("video/") == true -> R.drawable.ic_file_video
+    mime?.startsWith("audio/") == true -> R.drawable.ic_music
+    else -> R.drawable.ic_file_text
 }
 
 private fun openFile(context: Context, uri: Uri?, mime: String?) {
@@ -244,7 +260,7 @@ private fun openFile(context: Context, uri: Uri?, mime: String?) {
     }
 }
 
-@Preview(showBackground = true, backgroundColor = 0xFF101417, widthDp = 412, heightDp = 915)
+@Preview(showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
 @Composable
 private fun FilesScreenPreview() {
     AnchorTheme(darkTheme = true) {
@@ -262,7 +278,7 @@ private fun FilesScreenPreview() {
     }
 }
 
-@Preview(name = "Files Empty", showBackground = true, backgroundColor = 0xFF101417, widthDp = 412, heightDp = 915)
+@Preview(name = "Files Empty", showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
 @Composable
 private fun FilesScreenEmptyPreview() {
     AnchorTheme(darkTheme = true) {

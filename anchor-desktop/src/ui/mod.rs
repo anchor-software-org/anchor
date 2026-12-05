@@ -1,4 +1,6 @@
+pub mod messages;
 pub mod theme;
+pub mod themes_view;
 
 use std::collections::HashSet;
 
@@ -10,8 +12,8 @@ use anchor_sdk::{
     TrustState, camera, commands, files, media, screen, sms,
 };
 use gpui::{
-    Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AppContext, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder, px,
 };
 use tokio::runtime::Handle as TokioHandle;
@@ -91,6 +93,7 @@ enum GlobalView {
     DisplayTopology,
     Clipboard,
     Transfers,
+    Themes,
     Settings,
     System,
 }
@@ -101,6 +104,7 @@ impl GlobalView {
         GlobalView::DisplayTopology,
         GlobalView::Clipboard,
         GlobalView::Transfers,
+        GlobalView::Themes,
         GlobalView::Settings,
         GlobalView::System,
     ];
@@ -111,6 +115,7 @@ impl GlobalView {
             GlobalView::DisplayTopology => "Displays",
             GlobalView::Clipboard => "Clipboard",
             GlobalView::Transfers => "Transfers",
+            GlobalView::Themes => "Themes",
             GlobalView::Settings => "Settings",
             GlobalView::System => "Logs",
         }
@@ -131,10 +136,32 @@ enum PaletteAction {
     ClearClipboard,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveInput {
+    None,
+    LogSearch,
+    CmdName,
+    CmdShell,
+    VirtualWidth,
+    VirtualHeight,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualSizeMode {
+    Device,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VirtualOrientation {
+    Portrait,
+    Landscape,
+}
+
 /// Anchor v2 GPUI root view:
 /// - Taskias UI grammar: flat lists with 1px row dividers, no outlines on sub-boxes,
-///   no unnecessary bolding, quiet borderless secondary actions, 3px radii, 36px topbar.
-/// - Anchor's original color palette (`#0f1117`, `#4a90e8`, `#0f2240`, `#2a2f36`, `#f0f6ff`).
+///   no unnecessary bolding, quiet borderless secondary actions, 0px sharp corners, 36px topbar.
+/// - Taskias Nord slate palette (`#2e3440`, `#3b4252`, `#434c5e`) + Anchor sky (`#5b9bea`) + green (`#a3be8c`).
 /// - Zed-style `Ctrl+K` command palette.
 pub struct AnchorApp {
     core: AnchorCore,
@@ -146,6 +173,21 @@ pub struct AnchorApp {
     palette_index: usize,
     palette_query: String,
     clipboard_targets: HashSet<PeerId>,
+    virtual_size_mode: VirtualSizeMode,
+    virtual_device_id: Option<PeerId>,
+    virtual_orientation: VirtualOrientation,
+    virtual_scale: f32,
+    virtual_width_draft: String,
+    virtual_height_draft: String,
+    match_phone_dpi: bool,
+    log_search: String,
+    active_input: ActiveInput,
+    cmd_name_draft: String,
+    cmd_shell_draft: String,
+    debug_viewer_open: bool,
+    debug_channel_filter: Option<&'static str>,
+    messages_panel: gpui::Entity<messages::MessagesPanel>,
+    themes_panel: gpui::Entity<themes_view::ThemesPanel>,
 }
 
 impl AnchorApp {
@@ -161,6 +203,7 @@ impl AnchorApp {
         let mut sms_watch = core.sms.watch();
         let mut media_watch = core.media.watch();
         let mut commands_watch = core.commands.watch();
+        let mut themes_watch = core.themes.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
@@ -184,6 +227,7 @@ impl AnchorApp {
                     res = sms_watch.changed() => { if res.is_err() { break; } None },
                     res = media_watch.changed() => { if res.is_err() { break; } None },
                     res = commands_watch.changed() => { if res.is_err() { break; } None },
+                    res = themes_watch.changed() => { if res.is_err() { break; } None },
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
@@ -208,6 +252,8 @@ impl AnchorApp {
         })
         .detach();
 
+        let messages_panel = cx.new(|cx| messages::MessagesPanel::new(core.clone(), rt.clone(), cx));
+        let themes_panel = cx.new(|cx| themes_view::ThemesPanel::new(core.clone(), rt.clone(), cx));
         Self {
             core,
             rt,
@@ -218,6 +264,21 @@ impl AnchorApp {
             palette_index: 0,
             palette_query: String::new(),
             clipboard_targets: HashSet::new(),
+            virtual_size_mode: VirtualSizeMode::Device,
+            virtual_device_id: None,
+            virtual_orientation: VirtualOrientation::Portrait,
+            virtual_scale: 1.0,
+            virtual_width_draft: "1920".into(),
+            virtual_height_draft: "1080".into(),
+            match_phone_dpi: true,
+            log_search: String::new(),
+            active_input: ActiveInput::None,
+            cmd_name_draft: String::new(),
+            cmd_shell_draft: String::new(),
+            debug_viewer_open: false,
+            debug_channel_filter: None,
+            messages_panel,
+            themes_panel,
         }
     }
 
@@ -236,6 +297,9 @@ impl AnchorApp {
             id: peer.id,
             tab: desired_tab,
         };
+        let pid = peer.id;
+        self.messages_panel
+            .update(cx, |panel, cx| panel.set_peer(pid, cx));
         cx.notify();
     }
 
@@ -297,6 +361,494 @@ impl AnchorApp {
         cx.notify();
     }
 
+    /// Shared Virtual Display builder matching the original Anchor v1 options:
+    /// Match device vs Custom size, Device selector, Portrait/Landscape orientation,
+    /// 0.25x/0.5x/Native/2x resolution scale, Match phone DPI compositor scale,
+    /// custom Width × Height inputs, and live capture-load summary.
+    fn render_virtual_display_builder(
+        &self,
+        fixed_peer: Option<PeerId>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dstate = self.core.display.state();
+        let peers = self.core.peers.peers();
+        let display_devices: Vec<(PeerId, String, anchor_core::PeerDisplayInfo)> = peers
+            .iter()
+            .filter_map(|p| {
+                let info = dstate.peer_displays.get(&p.id)?;
+                if info.width >= 64 && info.height >= 64 {
+                    Some((p.id, p.display_name.clone(), info.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let selected_device = fixed_peer
+            .and_then(|pid| display_devices.iter().find(|(id, _, _)| *id == pid))
+            .or_else(|| {
+                self.virtual_device_id
+                    .and_then(|pid| display_devices.iter().find(|(id, _, _)| *id == pid))
+            })
+            .or_else(|| display_devices.first())
+            .cloned();
+
+        let effective_mode = if self.virtual_size_mode == VirtualSizeMode::Device
+            && selected_device.is_none()
+        {
+            VirtualSizeMode::Custom
+        } else {
+            self.virtual_size_mode
+        };
+
+        let (final_w, final_h, dpi_scale) = match effective_mode {
+            VirtualSizeMode::Device => {
+                if let Some((_, _, info)) = &selected_device {
+                    let short_edge = info.width.min(info.height);
+                    let long_edge = info.width.max(info.height);
+                    let (raw_w, raw_h) = match self.virtual_orientation {
+                        VirtualOrientation::Portrait => (short_edge, long_edge),
+                        VirtualOrientation::Landscape => (long_edge, short_edge),
+                    };
+                    let w = (((raw_w as f32 * self.virtual_scale) / 2.0).round() as u32 * 2)
+                        .clamp(64, 7680);
+                    let h = (((raw_h as f32 * self.virtual_scale) / 2.0).round() as u32 * 2)
+                        .clamp(64, 4320);
+                    let comp_scale = if self.match_phone_dpi {
+                        Some(info.recommended_scale())
+                    } else {
+                        None
+                    };
+                    (w, h, comp_scale)
+                } else {
+                    (1920, 1080, None)
+                }
+            }
+            VirtualSizeMode::Custom => {
+                let w = self
+                    .virtual_width_draft
+                    .parse::<u32>()
+                    .unwrap_or(1920)
+                    .clamp(64, 7680)
+                    & !1;
+                let h = self
+                    .virtual_height_draft
+                    .parse::<u32>()
+                    .unwrap_or(1080)
+                    .clamp(64, 4320)
+                    & !1;
+                let comp_scale = if self.match_phone_dpi {
+                    selected_device.as_ref().map(|(_, _, i)| i.recommended_scale())
+                } else {
+                    None
+                };
+                (w, h, comp_scale)
+            }
+        };
+
+        let pixels = final_w as u64 * final_h as u64;
+        let load_label = if pixels <= 1_100_000 {
+            "Light capture load"
+        } else if pixels <= 3_000_000 {
+            "Standard capture load"
+        } else {
+            "High-detail capture load"
+        };
+
+        let match_label = selected_device
+            .as_ref()
+            .map(|(_, name, _)| format!("Match {name}"))
+            .unwrap_or_else(|| "Match device".into());
+
+        let w_focused = self.active_input == ActiveInput::VirtualWidth;
+        let h_focused = self.active_input == ActiveInput::VirtualHeight;
+        let match_dpi = self.match_phone_dpi;
+
+        div()
+            .p(px(14.0))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            // Row 1: Size mode (Match device vs Custom size) + Match phone DPI toggle
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                seg_btn(
+                                    "vd-mode-dev",
+                                    &match_label,
+                                    effective_mode == VirtualSizeMode::Device,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.virtual_size_mode = VirtualSizeMode::Device;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                seg_btn(
+                                    "vd-mode-custom",
+                                    "Custom size",
+                                    effective_mode == VirtualSizeMode::Custom,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.virtual_size_mode = VirtualSizeMode::Custom;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        seg_btn(
+                            "vd-match-dpi",
+                            if match_dpi {
+                                "Match phone DPI: On"
+                            } else {
+                                "Match phone DPI: Off"
+                            },
+                            match_dpi,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.match_phone_dpi = !this.match_phone_dpi;
+                            cx.notify();
+                        })),
+                    ),
+            )
+            // Row 2: Device mode controls (Device picker, Orientation, Scale) OR Custom W × H
+            .child(if effective_mode == VirtualSizeMode::Device {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when(fixed_peer.is_none() && display_devices.len() > 1, |el| {
+                        let sel_id = selected_device.as_ref().map(|(id, _, _)| *id);
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme::rock_highlight())
+                                        .child("Device"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .children(display_devices.iter().map(|(id, name, info)| {
+                                            let pid = *id;
+                                            seg_btn(
+                                                SharedString::from(format!("vd-dev-{:02x}", pid.0[0])),
+                                                &format!("{name} ({}×{})", info.width, info.height),
+                                                sel_id == Some(pid),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.virtual_device_id = Some(pid);
+                                                cx.notify();
+                                            }))
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::rock_highlight())
+                                    .child("Orientation"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        seg_btn(
+                                            "vd-ori-portrait",
+                                            "Portrait",
+                                            self.virtual_orientation == VirtualOrientation::Portrait,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.virtual_orientation = VirtualOrientation::Portrait;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        seg_btn(
+                                            "vd-ori-landscape",
+                                            "Landscape",
+                                            self.virtual_orientation == VirtualOrientation::Landscape,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.virtual_orientation = VirtualOrientation::Landscape;
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::rock_highlight())
+                                    .child("Scale"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children([0.25f32, 0.5, 1.0, 2.0].into_iter().map(|sc| {
+                                        let label = if (sc - 1.0).abs() < 0.01 {
+                                            "Native".to_string()
+                                        } else {
+                                            format!("{sc}×")
+                                        };
+                                        seg_btn(
+                                            SharedString::from(format!("vd-sc-{}", (sc * 100.0) as u32)),
+                                            &label,
+                                            (self.virtual_scale - sc).abs() < 0.01,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.virtual_scale = sc;
+                                            cx.notify();
+                                        }))
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("vd-width-in")
+                                    .w(px(88.0))
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .bg(theme::ink())
+                                    .border_1()
+                                    .border_color(if w_focused {
+                                        theme::sky()
+                                    } else {
+                                        theme::border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("IBM Plex Mono")
+                                    .text_size(px(12.0))
+                                    .text_color(theme::splash())
+                                    .child(self.virtual_width_draft.clone())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_input = ActiveInput::VirtualWidth;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::rock())
+                                    .child("×"),
+                            )
+                            .child(
+                                div()
+                                    .id("vd-height-in")
+                                    .w(px(88.0))
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .bg(theme::ink())
+                                    .border_1()
+                                    .border_color(if h_focused {
+                                        theme::sky()
+                                    } else {
+                                        theme::border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("IBM Plex Mono")
+                                    .text_size(px(12.0))
+                                    .text_color(theme::splash())
+                                    .child(self.virtual_height_draft.clone())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_input = ActiveInput::VirtualHeight;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(
+                                [(1280u32, 720u32), (1920, 1080), (2560, 1440)]
+                                    .into_iter()
+                                    .map(|(pw, ph)| {
+                                        quiet_btn(
+                                            SharedString::from(format!("vd-pre-{pw}x{ph}")),
+                                            &format!("{pw}×{ph}"),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.virtual_width_draft = pw.to_string();
+                                            this.virtual_height_draft = ph.to_string();
+                                            cx.notify();
+                                        }))
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            // Row 3: Live resolution summary + capture load + Create / Extend button
+            .child(
+                div()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .font_family("IBM Plex Mono")
+                                    .text_size(px(13.0))
+                                    .text_color(theme::splash())
+                                    .child(format!("{final_w} × {final_h}")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::rock_highlight())
+                                    .child(match dpi_scale {
+                                        Some(s) => format!("{load_label} · DPI scale {s:.2}×"),
+                                        None => load_label.to_string(),
+                                    }),
+                            ),
+                    )
+                    .child(match fixed_peer {
+                        Some(pid) => primary_btn(
+                            "vd-extend-btn",
+                            &format!("Extend {final_w}×{final_h}"),
+                        )
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            let d = this.core.display.clone();
+                            let sys = this.core.system.clone();
+                            this.rt.spawn(async move {
+                                match d
+                                    .start_session_with_scale(
+                                        pid,
+                                        DisplayMode::Extend {
+                                            width: final_w,
+                                            height: final_h,
+                                            refresh_mhz: Some(60_000),
+                                        },
+                                        dpi_scale,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => sys.push_log(format!(
+                                        "extended display {final_w}×{final_h} (scale={dpi_scale:?})"
+                                    )),
+                                    Err(err) => sys.push_log(format!("extend display failed: {err}")),
+                                }
+                            });
+                        })),
+                        None => primary_btn("vd-create-btn", "Create display").on_click(
+                            cx.listener(move |this, _, _, _| {
+                                let d = this.core.display.clone();
+                                let sys = this.core.system.clone();
+                                this.rt.spawn(async move {
+                                    match d
+                                        .create_virtual_output(
+                                            final_w,
+                                            final_h,
+                                            Some(60_000),
+                                            dpi_scale,
+                                        )
+                                        .await
+                                    {
+                                        Ok(out) => sys.push_log(format!(
+                                            "created virtual display {} ({}×{}, scale={dpi_scale:?})",
+                                            out.name, out.width, out.height
+                                        )),
+                                        Err(err) => sys.push_log(format!(
+                                            "virtual display failed: {err}"
+                                        )),
+                                    }
+                                });
+                            }),
+                        ),
+                    }),
+            )
+    }
+
+    fn submit_new_command(&mut self, cx: &mut Context<Self>) {
+        let name = self.cmd_name_draft.trim().to_string();
+        let shell = self.cmd_shell_draft.trim().to_string();
+        if name.is_empty() || shell.is_empty() {
+            return;
+        }
+        let id = format!(
+            "cmd-{}",
+            name.to_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+        );
+        let cmd = anchor_core::SavedCommand {
+            id,
+            name: name.clone(),
+            command: shell,
+            description: String::new(),
+            detach: false,
+        };
+        self.cmd_name_draft.clear();
+        self.cmd_shell_draft.clear();
+        self.active_input = ActiveInput::None;
+        let commands = self.core.commands.clone();
+        let system = self.core.system.clone();
+        self.rt.spawn(async move {
+            commands.upsert(cmd).await;
+            system.push_log(format!("saved command '{name}'"));
+        });
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
@@ -309,6 +861,101 @@ impl AnchorApp {
             return;
         }
         if !self.palette_open {
+            // Route keyboard input to focused inline text boxes (Logs search, Command creation).
+            let target = if self.active_input != ActiveInput::None {
+                self.active_input
+            } else if self.route == Route::Global(GlobalView::System) {
+                ActiveInput::LogSearch
+            } else {
+                ActiveInput::None
+            };
+            if target != ActiveInput::None {
+                match key {
+                    "escape" => {
+                        match target {
+                            ActiveInput::LogSearch => self.log_search.clear(),
+                            ActiveInput::CmdName
+                            | ActiveInput::CmdShell
+                            | ActiveInput::VirtualWidth
+                            | ActiveInput::VirtualHeight => {
+                                self.active_input = ActiveInput::None;
+                            }
+                            ActiveInput::None => {}
+                        }
+                        cx.notify();
+                    }
+                    "tab" => {
+                        match target {
+                            ActiveInput::CmdName => self.active_input = ActiveInput::CmdShell,
+                            ActiveInput::CmdShell => self.active_input = ActiveInput::CmdName,
+                            ActiveInput::VirtualWidth => {
+                                self.active_input = ActiveInput::VirtualHeight
+                            }
+                            ActiveInput::VirtualHeight => {
+                                self.active_input = ActiveInput::VirtualWidth
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
+                    }
+                    "enter" => {
+                        if matches!(target, ActiveInput::CmdName | ActiveInput::CmdShell) {
+                            self.submit_new_command(cx);
+                        }
+                    }
+                    "backspace" => {
+                        match target {
+                            ActiveInput::LogSearch => {
+                                self.log_search.pop();
+                            }
+                            ActiveInput::CmdName => {
+                                self.cmd_name_draft.pop();
+                            }
+                            ActiveInput::CmdShell => {
+                                self.cmd_shell_draft.pop();
+                            }
+                            ActiveInput::VirtualWidth => {
+                                self.virtual_width_draft.pop();
+                            }
+                            ActiveInput::VirtualHeight => {
+                                self.virtual_height_draft.pop();
+                            }
+                            ActiveInput::None => {}
+                        }
+                        cx.notify();
+                    }
+                    _ => {
+                        if !event.keystroke.modifiers.control
+                            && !event.keystroke.modifiers.alt
+                            && !event.keystroke.modifiers.platform
+                            && let Some(ch) = &event.keystroke.key_char
+                            && !ch.is_empty()
+                        {
+                            match target {
+                                ActiveInput::LogSearch => self.log_search.push_str(ch),
+                                ActiveInput::CmdName => self.cmd_name_draft.push_str(ch),
+                                ActiveInput::CmdShell => self.cmd_shell_draft.push_str(ch),
+                                ActiveInput::VirtualWidth => {
+                                    if ch.chars().all(|c| c.is_ascii_digit())
+                                        && self.virtual_width_draft.len() < 5
+                                    {
+                                        self.virtual_width_draft.push_str(ch);
+                                    }
+                                }
+                                ActiveInput::VirtualHeight => {
+                                    if ch.chars().all(|c| c.is_ascii_digit())
+                                        && self.virtual_height_draft.len() < 5
+                                    {
+                                        self.virtual_height_draft.push_str(ch);
+                                    }
+                                }
+                                ActiveInput::None => {}
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
+            }
             return;
         }
         let peers = self.core.peers.peers();
@@ -447,6 +1094,15 @@ impl AnchorApp {
     fn render_sidebar(&self, peers: &[PeerSnapshot], cx: &mut Context<Self>) -> impl IntoElement {
         let listen_addr = self.core.peers.local_addr().to_string();
 
+        let paired_peers: Vec<PeerSnapshot> = peers
+            .iter()
+            .filter(|p| {
+                p.trust == TrustState::Trusted
+                    || matches!(p.connection, PeerConnectionState::Connected { .. })
+            })
+            .cloned()
+            .collect();
+
         div()
             .w(px(200.0))
             .h_full()
@@ -464,19 +1120,19 @@ impl AnchorApp {
                     .text_color(theme::rock())
                     .child("Peers"),
             )
-            .child(if peers.is_empty() {
+            .child(if paired_peers.is_empty() {
                 div()
                     .px(px(14.0))
                     .py(px(6.0))
                     .text_size(px(12.0))
                     .text_color(theme::rock())
-                    .child("None connected")
+                    .child("None paired")
                     .into_any_element()
             } else {
                 div()
                     .flex()
                     .flex_col()
-                    .children(peers.iter().cloned().map(|peer| {
+                    .children(paired_peers.into_iter().map(|peer| {
                         let selected = matches!(self.route, Route::Peer { id, .. } if id == peer.id);
                         let online =
                             matches!(peer.connection, PeerConnectionState::Connected { .. });
@@ -905,58 +1561,82 @@ impl AnchorApp {
                     .into_any_element()
             }
             PeerTab::Display => {
-                let sessions: Vec<_> = self
-                    .core
-                    .display
-                    .state()
+                let dstate = self.core.display.state();
+                let sessions: Vec<_> = dstate
                     .sessions
                     .into_iter()
                     .filter(|s| s.peer == peer_id)
                     .collect();
+                let live_metrics = dstate.peer_metrics.get(&peer_id).cloned();
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .child(
+                    .gap(px(14.0))
+                    .when_some(live_metrics, |el, m| {
+                        let kb = m.frame_size_bytes as f32 / 1024.0;
+                        el.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .bg(theme::surface())
+                                .border_1()
+                                .border_color(theme::green())
+                                .flex()
+                                .items_center()
+                                .gap(px(20.0))
+                                .font_family("IBM Plex Mono")
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .text_color(theme::green())
+                                        .child(format!("{} fps", m.fps)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme::splash())
+                                        .child(format!("{} ms/frame", m.avg_frame_ms)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme::rock_highlight())
+                                        .child(format!("{kb:.1} KB/frame")),
+                                ),
+                        )
+                    })
+                    .child(self.render_virtual_display_builder(Some(peer_id), cx))
+                    .when(!dstate.outputs.is_empty(), |el| {
+                        el.child(section_subhead("Mirror existing output")).child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(dstate.outputs.iter().take(6).map(|out| {
+                                    let out_id = out.id.clone();
+                                    let label = format!("Mirror {} ({}×{})", out.name, out.width, out.height);
+                                    quiet_btn(
+                                        SharedString::from(format!("mir-{}", out.name)),
+                                        &label,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let d = this.core.display.clone();
+                                        let output = out_id.clone();
+                                        this.rt.spawn(async move {
+                                            let _ = d
+                                                .start_session(peer_id, DisplayMode::Mirror { output })
+                                                .await;
+                                        });
+                                    }))
+                                })),
+                        )
+                    })
+                    .child(section_subhead("Active sessions"))
+                    .child(if sessions.is_empty() {
                         div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(primary_btn("ext-1080", "Extend 1920×1080").on_click(
-                                cx.listener(move |this, _, _, _| {
-                                    let d = this.core.display.clone();
-                                    this.rt.spawn(async move {
-                                        let _ = d
-                                            .start_session(
-                                                peer_id,
-                                                DisplayMode::Extend {
-                                                    width: 1920,
-                                                    height: 1080,
-                                                    refresh_mhz: Some(60_000),
-                                                },
-                                            )
-                                            .await;
-                                    });
-                                }),
-                            ))
-                            .child(quiet_btn("ext-ipad", "Extend 2360×1640").on_click(
-                                cx.listener(move |this, _, _, _| {
-                                    let d = this.core.display.clone();
-                                    this.rt.spawn(async move {
-                                        let _ = d
-                                            .start_session(
-                                                peer_id,
-                                                DisplayMode::Extend {
-                                                    width: 2360,
-                                                    height: 1640,
-                                                    refresh_mhz: Some(60_000),
-                                                },
-                                            )
-                                            .await;
-                                    });
-                                }),
-                            )),
-                    )
-                    .child(
+                            .text_size(px(12.5))
+                            .text_color(theme::rock())
+                            .child("No active display sessions on this peer.")
+                            .into_any_element()
+                    } else {
                         div()
                             .border_t_1()
                             .border_color(theme::border())
@@ -985,8 +1665,9 @@ impl AnchorApp {
                                         .into_any_element(),
                                     ),
                                 )
-                            })),
-                    )
+                            }))
+                            .into_any_element()
+                    })
                     .into_any_element()
             }
             PeerTab::Files => {
@@ -1034,39 +1715,410 @@ impl AnchorApp {
                     )
                     .into_any_element()
             }
-            PeerTab::Messages => {
-                let pending = self
-                    .core
-                    .sms
-                    .state()
-                    .pending
-                    .into_iter()
-                    .filter(|m| m.peer == peer_id)
-                    .count();
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme::rock_highlight())
-                    .child(format!("{pending} tracked SMS operations."))
-                    .into_any_element()
-            }
+            PeerTab::Messages => self.messages_panel.clone().into_any_element(),
             PeerTab::Camera => {
                 let cam = self.core.camera.state();
+                let is_source = cam.source_peer == Some(peer_id);
+                let dev_label = cam
+                    .loopback_device
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "no v4l2loopback device detected".into());
                 div()
-                    .text_size(px(13.0))
-                    .text_color(theme::rock_highlight())
-                    .child(format!("{} fps · {} kbps", cam.fps, cam.bitrate_kbps))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if is_source {
+                                theme::green()
+                            } else {
+                                theme::border()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme::splash())
+                                            .child(format!(
+                                                "{} fps · {} kbps · torch {}",
+                                                cam.fps,
+                                                cam.bitrate_kbps,
+                                                if cam.torch { "on" } else { "off" }
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("IBM Plex Mono")
+                                            .text_size(px(11.5))
+                                            .text_color(theme::rock_highlight())
+                                            .child(dev_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        seg_btn(
+                                            "cam-torch-btn",
+                                            if cam.torch { "Torch: On" } else { "Torch: Off" },
+                                            cam.torch,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.core.camera.set_torch(!cam.torch);
+                                        })),
+                                    )
+                                    .child(
+                                        primary_btn(
+                                            "cam-src-btn",
+                                            if is_source {
+                                                "Stop webcam"
+                                            } else {
+                                                "Use as webcam"
+                                            },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            this.core.camera.set_source_peer(if is_source {
+                                                None
+                                            } else {
+                                                Some(peer_id)
+                                            });
+                                        })),
+                                    ),
+                            ),
+                    )
                     .into_any_element()
             }
-            PeerTab::Media => div()
-                .text_size(px(13.0))
-                .text_color(theme::rock_highlight())
-                .child("No active media session on this peer.")
-                .into_any_element(),
-            PeerTab::Commands => div()
-                .text_size(px(13.0))
-                .text_color(theme::rock_highlight())
-                .child("No saved commands yet.")
-                .into_any_element(),
+            PeerTab::Media => {
+                let mstate = self.core.media.state();
+                let track = mstate.remote_by_peer.get(&peer_id).cloned();
+                let playing = track.as_ref().is_some_and(|t| t.playing);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .p(px(14.0))
+                            .bg(theme::surface())
+                            .border_1()
+                            .border_color(if playing {
+                                theme::green()
+                            } else {
+                                theme::border()
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(match track {
+                                Some(t) => div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .text_color(theme::splash())
+                                            .child(if t.title.is_empty() {
+                                                "Unknown title".to_string()
+                                            } else {
+                                                t.title
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme::rock_highlight())
+                                            .child(format!(
+                                                "{}{}{}",
+                                                t.artist,
+                                                if !t.album.is_empty() { " · " } else { "" },
+                                                t.album
+                                            )),
+                                    )
+                                    .into_any_element(),
+                                None => div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme::rock_highlight())
+                                    .child("No active media reported from this peer.")
+                                    .into_any_element(),
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(quiet_btn("med-prev", "Prev").on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = m
+                                                    .send_command(
+                                                        peer_id,
+                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Previous,
+                                                    )
+                                                    .await;
+                                            });
+                                        },
+                                    )))
+                                    .child(
+                                        primary_btn(
+                                            "med-toggle",
+                                            if playing { "Pause" } else { "Play" },
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            let kind = if playing {
+                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Pause
+                                            } else {
+                                                anchor_sdk::v2::capabilities::media::MediaCommandKind::Play
+                                            };
+                                            this.rt.spawn(async move {
+                                                let _ = m.send_command(peer_id, kind).await;
+                                            });
+                                        })),
+                                    )
+                                    .child(quiet_btn("med-next", "Next").on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let m = this.core.media.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = m
+                                                    .send_command(
+                                                        peer_id,
+                                                        anchor_sdk::v2::capabilities::media::MediaCommandKind::Next,
+                                                    )
+                                                    .await;
+                                            });
+                                        },
+                                    ))),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            PeerTab::Commands => {
+                let cstate = self.core.commands.state();
+                let name_focused = self.active_input == ActiveInput::CmdName;
+                let shell_focused = self.active_input == ActiveInput::CmdShell;
+                let peer_runs: Vec<_> = cstate
+                    .runs
+                    .into_iter()
+                    .filter(|r| r.peer == peer_id)
+                    .collect();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    // Create command form
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("cmd-name-input")
+                                    .w(px(180.0))
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .bg(theme::surface())
+                                    .border_1()
+                                    .border_color(if name_focused {
+                                        theme::sky()
+                                    } else {
+                                        theme::border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .text_size(px(12.5))
+                                    .text_color(if self.cmd_name_draft.is_empty() {
+                                        theme::rock()
+                                    } else {
+                                        theme::splash()
+                                    })
+                                    .child(if self.cmd_name_draft.is_empty() {
+                                        "Command name…".to_string()
+                                    } else {
+                                        self.cmd_name_draft.clone()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_input = ActiveInput::CmdName;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("cmd-shell-input")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .px(px(8.0))
+                                    .bg(theme::surface())
+                                    .border_1()
+                                    .border_color(if shell_focused {
+                                        theme::sky()
+                                    } else {
+                                        theme::border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("IBM Plex Mono")
+                                    .text_size(px(12.0))
+                                    .text_color(if self.cmd_shell_draft.is_empty() {
+                                        theme::rock()
+                                    } else {
+                                        theme::splash()
+                                    })
+                                    .child(if self.cmd_shell_draft.is_empty() {
+                                        "Shell command (e.g. systemctl suspend)…".to_string()
+                                    } else {
+                                        self.cmd_shell_draft.clone()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_input = ActiveInput::CmdShell;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(primary_btn("cmd-add-btn", "Add command").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.submit_new_command(cx);
+                                }),
+                            )),
+                    )
+                    // Saved commands list
+                    .child(if cstate.saved.is_empty() {
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::rock())
+                            .child("No saved commands yet. Add one above to run it locally or on this peer.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .flex_col()
+                            .children(cstate.saved.into_iter().map(|cmd| {
+                                let cmd_id_run = cmd.id.clone();
+                                let cmd_id_del = cmd.id.clone();
+                                let shell_local = cmd.command.clone();
+                                let name_local = cmd.name.clone();
+                                list_row(
+                                    cmd.name,
+                                    cmd.command,
+                                    Some(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                primary_btn(
+                                                    SharedString::from(format!("cmd-run-{}", cmd.id)),
+                                                    "Run on peer",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let c = this.core.commands.clone();
+                                                    let sys = this.core.system.clone();
+                                                    let id = cmd_id_run.clone();
+                                                    this.rt.spawn(async move {
+                                                        match c.run_remote(peer_id, &id).await {
+                                                            Ok(op) => sys.push_log(format!(
+                                                                "dispatched remote command '{id}' (op={})",
+                                                                op.0
+                                                            )),
+                                                            Err(err) => sys.push_log(format!(
+                                                                "remote command '{id}' failed: {err}"
+                                                            )),
+                                                        }
+                                                    });
+                                                })),
+                                            )
+                                            .child(
+                                                quiet_btn(
+                                                    SharedString::from(format!("cmd-loc-{}", cmd.id)),
+                                                    "Run local",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let sys = this.core.system.clone();
+                                                    let sh = shell_local.clone();
+                                                    let nm = name_local.clone();
+                                                    this.rt.spawn(async move {
+                                                        let out = tokio::task::spawn_blocking(move || {
+                                                            std::process::Command::new("sh")
+                                                                .args(["-c", &sh])
+                                                                .output()
+                                                        })
+                                                        .await;
+                                                        match out {
+                                                            Ok(Ok(o)) => {
+                                                                let stdout = String::from_utf8_lossy(&o.stdout)
+                                                                    .trim()
+                                                                    .to_string();
+                                                                sys.push_log(format!(
+                                                                    "local cmd '{nm}' exited {}: {}",
+                                                                    o.status.code().unwrap_or(-1),
+                                                                    if stdout.is_empty() { "(no output)" } else { &stdout }
+                                                                ));
+                                                            }
+                                                            _ => sys.push_log(format!(
+                                                                "local cmd '{nm}' failed to launch"
+                                                            )),
+                                                        }
+                                                    });
+                                                })),
+                                            )
+                                            .child(
+                                                quiet_btn(
+                                                    SharedString::from(format!("cmd-del-{}", cmd.id)),
+                                                    "Delete",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let c = this.core.commands.clone();
+                                                    let id = cmd_id_del.clone();
+                                                    this.rt.spawn(async move {
+                                                        c.delete(id).await;
+                                                    });
+                                                })),
+                                            )
+                                            .into_any_element(),
+                                    ),
+                                )
+                            }))
+                            .into_any_element()
+                    })
+                    // Recent runs on this peer
+                    .when(!peer_runs.is_empty(), |el| {
+                        el.child(section_subhead("Recent runs")).child(
+                            div()
+                                .border_t_1()
+                                .border_color(theme::border())
+                                .flex()
+                                .flex_col()
+                                .children(peer_runs.into_iter().rev().take(10).map(|run| {
+                                    list_row(
+                                        run.command_id,
+                                        format!("{:?}", run.state),
+                                        None,
+                                    )
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
 
@@ -1077,8 +2129,17 @@ impl AnchorApp {
     ) -> impl IntoElement {
         let body: gpui::AnyElement = match view {
             GlobalView::Devices => {
-                let peers = self.core.peers.peers();
-                if peers.is_empty() {
+                let all_peers = self.core.peers.peers();
+                let paired: Vec<_> = all_peers
+                    .iter()
+                    .filter(|p| p.trust == TrustState::Trusted)
+                    .cloned()
+                    .collect();
+                let nearby: Vec<_> = all_peers
+                    .into_iter()
+                    .filter(|p| p.trust == TrustState::Untrusted)
+                    .collect();
+                if paired.is_empty() && nearby.is_empty() {
                     div()
                         .text_size(px(13.0))
                         .text_color(theme::rock())
@@ -1088,171 +2149,291 @@ impl AnchorApp {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .children(peers.into_iter().map(|peer| {
-                            let id = peer.id;
-                            let connected =
-                                matches!(peer.connection, PeerConnectionState::Connected { .. });
-                            let caps_count: usize = peer
-                                .endpoints
-                                .iter()
-                                .map(|e| e.capabilities.len())
-                                .sum();
-                            let meta = if peer.active_links.is_empty() {
-                                format!("{:?} · {:?} · {caps_count} caps", peer.trust, peer.connection)
-                            } else {
-                                let links = peer
-                                    .active_links
-                                    .iter()
-                                    .map(link_label)
-                                    .collect::<Vec<_>>()
-                                    .join(" + ");
-                                format!("{links} · {caps_count} caps")
-                            };
-                            let peer_for_open = peer.clone();
-                            div()
-                                .px(px(14.0))
-                                .py(px(12.0))
-                                .when(connected, |el| el.border_2().border_color(theme::green()))
-                                .when(!connected, |el| el.border_1().border_color(theme::border()))
-                                .bg(theme::surface())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.5))
-                                                .text_color(theme::splash())
-                                                .child(peer.display_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(theme::rock_highlight())
-                                                .child(meta),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            quiet_btn(
-                                                SharedString::from(format!("dev-open-{:02x}", id.0[0])),
-                                                "Open",
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    this.select_peer(&peer_for_open, cx);
-                                                },
-                                            )),
-                                        )
-                                        .when(
-                                            peer.trust == TrustState::Trusted && !connected,
-                                            |el| {
-                                                el.child(
-                                                    primary_btn(
-                                                        SharedString::from(format!(
-                                                            "dev-conn-{:02x}",
-                                                            id.0[0]
-                                                        )),
-                                                        "Connect",
+                        .gap(px(16.0))
+                        .when(!paired.is_empty(), |el| {
+                            el.child(section_subhead("Paired devices")).child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .children(paired.into_iter().map(|peer| {
+                                        let id = peer.id;
+                                        let connected = matches!(
+                                            peer.connection,
+                                            PeerConnectionState::Connected { .. }
+                                        );
+                                        let caps_count: usize = peer
+                                            .endpoints
+                                            .iter()
+                                            .map(|e| e.capabilities.len())
+                                            .sum();
+                                        let meta = if peer.active_links.is_empty() {
+                                            format!("{:?} · {caps_count} caps", peer.connection)
+                                        } else {
+                                            let links = peer
+                                                .active_links
+                                                .iter()
+                                                .map(link_label)
+                                                .collect::<Vec<_>>()
+                                                .join(" + ");
+                                            format!("{links} · {caps_count} caps")
+                                        };
+                                        let name = if peer.display_name.is_empty() {
+                                            format!("Device {:02x}{:02x}", id.0[0], id.0[1])
+                                        } else {
+                                            peer.display_name.clone()
+                                        };
+                                        let peer_for_open = peer.clone();
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(12.0))
+                                            .when(connected, |el| {
+                                                el.border_2().border_color(theme::green())
+                                            })
+                                            .when(!connected, |el| {
+                                                el.border_1().border_color(theme::border())
+                                            })
+                                            .bg(theme::surface())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .text_color(theme::splash())
+                                                            .child(name),
                                                     )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, _| {
-                                                            let p = this.core.peers.clone();
-                                                            this.rt.spawn(async move {
-                                                                let _ = p.connect(id).await;
-                                                            });
-                                                        },
-                                                    )),
-                                                )
-                                            },
-                                        )
-                                        .when(connected, |el| {
-                                            el.child(
-                                                quiet_btn(
-                                                    SharedString::from(format!(
-                                                        "dev-disc-{:02x}",
-                                                        id.0[0]
-                                                    )),
-                                                    "Disconnect",
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _, _, _| {
-                                                        let p = this.core.peers.clone();
-                                                        this.rt.spawn(async move {
-                                                            let _ = p.disconnect(id).await;
-                                                        });
-                                                    },
-                                                )),
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme::rock_highlight())
+                                                            .child(meta),
+                                                    ),
                                             )
-                                        })
-                                        .child(
-                                            quiet_btn(
-                                                SharedString::from(format!(
-                                                    "dev-unpair-{:02x}",
-                                                    id.0[0]
-                                                )),
-                                                "Unpair",
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        quiet_btn(
+                                                            SharedString::from(format!(
+                                                                "dev-open-{:02x}{:02x}",
+                                                                id.0[0], id.0[1]
+                                                            )),
+                                                            "Open",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.select_peer(&peer_for_open, cx);
+                                                            },
+                                                        )),
+                                                    )
+                                                    .when(!connected, |el| {
+                                                        el.child(
+                                                            primary_btn(
+                                                                SharedString::from(format!(
+                                                                    "dev-conn-{:02x}{:02x}",
+                                                                    id.0[0], id.0[1]
+                                                                )),
+                                                                "Connect",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, _| {
+                                                                    let p = this.core.peers.clone();
+                                                                    this.rt.spawn(async move {
+                                                                        let _ = p.connect(id).await;
+                                                                    });
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .when(connected, |el| {
+                                                        el.child(
+                                                            quiet_btn(
+                                                                SharedString::from(format!(
+                                                                    "dev-disc-{:02x}{:02x}",
+                                                                    id.0[0], id.0[1]
+                                                                )),
+                                                                "Disconnect",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, _| {
+                                                                    let p = this.core.peers.clone();
+                                                                    this.rt.spawn(async move {
+                                                                        let _ =
+                                                                            p.disconnect(id).await;
+                                                                    });
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        quiet_btn(
+                                                            SharedString::from(format!(
+                                                                "dev-unpair-{:02x}{:02x}",
+                                                                id.0[0], id.0[1]
+                                                            )),
+                                                            "Unpair",
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, _| {
+                                                                let p = this.core.peers.clone();
+                                                                this.rt.spawn(async move {
+                                                                    let _ = p.unpair(id).await;
+                                                                });
+                                                            },
+                                                        )),
+                                                    ),
                                             )
-                                            .on_click(cx.listener(
-                                                move |this, _, _, _| {
-                                                    let p = this.core.peers.clone();
-                                                    this.rt.spawn(async move {
-                                                        let _ = p.unpair(id).await;
-                                                    });
-                                                },
-                                            )),
-                                        ),
-                                )
-                        }))
+                                    })),
+                            )
+                        })
+                        .when(!nearby.is_empty(), |el| {
+                            el.child(section_subhead("Nearby (unpaired)")).child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .children(nearby.into_iter().map(|peer| {
+                                        let id = peer.id;
+                                        let name = if peer.display_name.is_empty() {
+                                            format!("Device {:02x}{:02x}", id.0[0], id.0[1])
+                                        } else {
+                                            peer.display_name.clone()
+                                        };
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(10.0))
+                                            .border_1()
+                                            .border_color(theme::border())
+                                            .bg(theme::ink())
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .text_color(theme::rock_highlight())
+                                                            .child(name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family("IBM Plex Mono")
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme::rock())
+                                                            .child(format!(
+                                                                "Unpaired · {:02x}{:02x}{:02x}{:02x}…",
+                                                                id.0[0], id.0[1], id.0[2], id.0[3]
+                                                            )),
+                                                    ),
+                                            )
+                                    })),
+                            )
+                        })
                         .into_any_element()
                 }
             }
             GlobalView::DisplayTopology => {
-                let sessions = self.core.display.state().sessions;
-                if sessions.is_empty() {
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme::rock())
-                        .child("No active display sessions. Select a peer on the left to extend or mirror.")
-                        .into_any_element()
-                } else {
-                    div()
-                        .border_t_1()
-                        .border_color(theme::border())
-                        .flex()
-                        .flex_col()
-                        .children(sessions.into_iter().map(|s| {
-                            let id = s.id;
-                            list_row(
-                                s.output.0,
-                                format!("{:?}", s.state),
-                                Some(
-                                    quiet_btn(
-                                        SharedString::from(format!("g-stop-{}", id.0)),
-                                        "Stop",
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        let d = this.core.display.clone();
-                                        this.rt.spawn(async move {
-                                            let _ = d.stop_session(id).await;
-                                        });
-                                    }))
-                                    .into_any_element(),
-                                ),
-                            )
-                        }))
-                        .into_any_element()
-                }
+                let dstate = self.core.display.state();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    // Full original Virtual Display builder (Match device / Custom, Portrait / Landscape, 0.25x / 0.5x / Native / 2x, DPI scale)
+                    .child(section_subhead("Create virtual display"))
+                    .child(self.render_virtual_display_builder(None, cx))
+                    // Detected & Virtual Outputs
+                    .child(section_subhead("Outputs"))
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .flex_col()
+                            .children(dstate.outputs.into_iter().map(|o| {
+                                let id = o.id.clone();
+                                let meta = format!(
+                                    "{}×{} @ {} Hz{}",
+                                    o.width,
+                                    o.height,
+                                    o.refresh_mhz / 1000,
+                                    if o.is_virtual { " · Created by Anchor" } else { "" }
+                                );
+                                list_row(
+                                    o.name,
+                                    meta,
+                                    if o.is_virtual {
+                                        Some(
+                                            quiet_btn(
+                                                SharedString::from(format!("g-unplug-{}", id.0)),
+                                                "Destroy",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let d = this.core.display.clone();
+                                                let oid = id.clone();
+                                                this.rt.spawn(async move {
+                                                    let _ = d.remove_virtual_output(oid).await;
+                                                });
+                                            }))
+                                            .into_any_element(),
+                                        )
+                                    } else {
+                                        None
+                                    },
+                                )
+                            })),
+                    )
+                    // Active streaming sessions
+                    .child(section_subhead("Active Sessions"))
+                    .child(if dstate.sessions.is_empty() {
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::rock())
+                            .child("No active display sessions. Select a peer on the left to extend or mirror.")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .flex_col()
+                            .children(dstate.sessions.into_iter().map(|s| {
+                                let id = s.id;
+                                list_row(
+                                    s.output.0,
+                                    format!("{:?}", s.state),
+                                    Some(
+                                        quiet_btn(
+                                            SharedString::from(format!("g-stop-{}", id.0)),
+                                            "Stop",
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let d = this.core.display.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = d.stop_session(id).await;
+                                            });
+                                        }))
+                                        .into_any_element(),
+                                    ),
+                                )
+                            }))
+                            .into_any_element()
+                    })
+                    .into_any_element()
             }
             GlobalView::Clipboard => {
                 let history = self.core.clipboard.state().history;
@@ -1302,6 +2483,18 @@ impl AnchorApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child({
+                                        let auto = crate::platform::clipboard::is_auto_send_enabled();
+                                        seg_btn(
+                                            "g-clip-auto",
+                                            if auto { "Auto-send: On" } else { "Auto-send: Off" },
+                                            auto,
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            crate::platform::clipboard::set_auto_send_enabled(!auto);
+                                            cx.notify();
+                                        }))
+                                    })
                                     .child(
                                         primary_btn("g-clip-send-local", "Send desktop clipboard")
                                             .on_click(cx.listener({
@@ -1451,6 +2644,7 @@ impl AnchorApp {
                     })
                     .into_any_element()
             }
+            GlobalView::Themes => self.themes_panel.clone().into_any_element(),
             GlobalView::Settings => {
                 let sys = self.core.system.state();
                 let s = &sys.settings;
@@ -1729,10 +2923,217 @@ impl AnchorApp {
                                     )),
                             ),
                     )
+                    // 4. Protocol Debug Viewer (packets, channels, capabilities; excludes video frame spam)
+                    .child({
+                        let open = self.debug_viewer_open;
+                        let filter = self.debug_channel_filter;
+                        let total = sys.wire_trace.len();
+                        let rows: Vec<_> = sys
+                            .wire_trace
+                            .iter()
+                            .rev()
+                            .filter(|e| filter.is_none_or(|ch| e.channel == ch))
+                            .take(60)
+                            .cloned()
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(section_subhead("Protocol Debug Viewer"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when(open, |el| {
+                                                el.child(
+                                                    seg_btn("dbg-ch-all", "All", filter.is_none())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.debug_channel_filter = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        "dbg-ch-ctrl",
+                                                        "Control",
+                                                        filter == Some("control"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.debug_channel_filter = Some("control");
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        "dbg-ch-dg",
+                                                        "Datagram",
+                                                        filter == Some("datagram"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.debug_channel_filter =
+                                                            Some("datagram");
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    seg_btn(
+                                                        "dbg-ch-sess",
+                                                        "Session",
+                                                        filter == Some("session"),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.debug_channel_filter = Some("session");
+                                                        cx.notify();
+                                                    })),
+                                                )
+                                                .child(
+                                                    quiet_btn("dbg-clear", "Clear").on_click(
+                                                        cx.listener(|this, _, _, _| {
+                                                            this.core.system.clear_wire_trace();
+                                                        }),
+                                                    ),
+                                                )
+                                            })
+                                            .child(
+                                                seg_btn(
+                                                    "dbg-toggle",
+                                                    if open {
+                                                        "Hide"
+                                                    } else {
+                                                        "Show packets"
+                                                    },
+                                                    open,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.debug_viewer_open =
+                                                        !this.debug_viewer_open;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .when(!open, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme::rock())
+                                        .child(format!(
+                                            "{total} control/capability events captured (video frame datagrams excluded)."
+                                        )),
+                                )
+                            })
+                            .when(open, |el| {
+                                el.child(
+                                    div()
+                                        .border_1()
+                                        .border_color(theme::border())
+                                        .bg(theme::ink())
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .bg(theme::surface())
+                                                .border_b_1()
+                                                .border_color(theme::border())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .font_family("IBM Plex Mono")
+                                                .text_size(px(10.5))
+                                                .text_color(theme::rock())
+                                                .child(div().w(px(34.0)).child("DIR"))
+                                                .child(div().w(px(74.0)).child("CHANNEL"))
+                                                .child(div().w(px(165.0)).child("CAPABILITY"))
+                                                .child(div().w(px(150.0)).child("TYPE"))
+                                                .child(div().w(px(56.0)).child("SIZE"))
+                                                .child(div().flex_1().child("DETAIL")),
+                                        )
+                                        .children(rows.into_iter().map(|e| {
+                                            let is_in = e.direction == anchor_core::WireDirection::In;
+                                            let size_str = if e.bytes == 0 {
+                                                "—".to_string()
+                                            } else {
+                                                format!("{} B", e.bytes)
+                                            };
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .border_b_1()
+                                                .border_color(theme::border())
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .font_family("IBM Plex Mono")
+                                                .text_size(px(11.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(34.0))
+                                                        .text_color(if is_in {
+                                                            theme::green()
+                                                        } else {
+                                                            theme::sky()
+                                                        })
+                                                        .child(if is_in { "IN" } else { "OUT" }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(74.0))
+                                                        .text_color(theme::rock_highlight())
+                                                        .child(e.channel),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(165.0))
+                                                        .text_color(theme::sky())
+                                                        .child(e.capability),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(150.0))
+                                                        .text_color(theme::splash())
+                                                        .child(e.packet_type),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(56.0))
+                                                        .text_color(theme::rock())
+                                                        .child(size_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_color(theme::rock_highlight())
+                                                        .child(e.summary),
+                                                )
+                                        })),
+                                )
+                            })
+                    })
                     .into_any_element()
             }
             GlobalView::System => {
                 let sys = self.core.system.state();
+                let query = self.log_search.trim().to_lowercase();
+                let total_logs = sys.logs.len();
+                let filtered: Vec<String> = sys
+                    .logs
+                    .iter()
+                    .rev()
+                    .filter(|line| query.is_empty() || line.to_lowercase().contains(&query))
+                    .take(80)
+                    .cloned()
+                    .collect();
+                let search_focused = self.active_input == ActiveInput::LogSearch;
+
                 div()
                     .flex()
                     .flex_col()
@@ -1742,28 +3143,73 @@ impl AnchorApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .child(
                                 div()
+                                    .id("log-search-box")
+                                    .flex_1()
+                                    .h(px(30.0))
+                                    .px(px(10.0))
+                                    .bg(theme::surface())
+                                    .border_1()
+                                    .border_color(if search_focused {
+                                        theme::sky()
+                                    } else {
+                                        theme::border()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_text()
+                                    .font_family("IBM Plex Mono")
                                     .text_size(px(12.0))
-                                    .text_color(theme::rock_highlight())
-                                    .child(format!(
-                                        "{} · {} (anchor/2) · {} entries",
-                                        sys.env.compositor,
-                                        self.core.peers.local_addr(),
-                                        sys.logs.len()
-                                    )),
+                                    .text_color(if self.log_search.is_empty() {
+                                        theme::rock()
+                                    } else {
+                                        theme::splash()
+                                    })
+                                    .child(if self.log_search.is_empty() {
+                                        "Filter logs… (type to search, Esc to clear)".to_string()
+                                    } else {
+                                        self.log_search.clone()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_input = ActiveInput::LogSearch;
+                                        cx.notify();
+                                    })),
                             )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::rock_highlight())
+                                    .child(if query.is_empty() {
+                                        format!("{total_logs} entries")
+                                    } else {
+                                        format!("{} / {total_logs} matching", filtered.len())
+                                    }),
+                            )
+                            .when(!self.log_search.is_empty(), |el| {
+                                el.child(quiet_btn("clear-log-filter", "Clear filter").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.log_search.clear();
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
                             .child(quiet_btn("clear-logs", "Clear logs").on_click(cx.listener(
                                 |this, _, _, _| {
                                     this.core.system.clear_logs();
                                 },
                             ))),
                     )
-                    .child(if sys.logs.is_empty() {
+                    .child(if filtered.is_empty() {
                         div()
                             .text_size(px(12.5))
                             .text_color(theme::rock())
-                            .child("Waiting for events…")
+                            .child(if query.is_empty() {
+                                "Waiting for events…".to_string()
+                            } else {
+                                format!("No logs matching \"{}\".", self.log_search)
+                            })
                             .into_any_element()
                     } else {
                         div()
@@ -1771,7 +3217,7 @@ impl AnchorApp {
                             .border_color(theme::border())
                             .flex()
                             .flex_col()
-                            .children(sys.logs.iter().rev().take(40).cloned().map(|line| {
+                            .children(filtered.into_iter().map(|line| {
                                 div()
                                     .py(px(5.0))
                                     .px(px(6.0))

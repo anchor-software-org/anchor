@@ -457,7 +457,17 @@ class SmsPlugin(
             if (addresses != null) {
                 for (index in 0 until addresses.length()) {
                     val address = addresses.optJSONObject(index) ?: continue
-                    add(SmsProtocol.Address(address.optString("address", ""), address.optString("name", "")))
+                    val photoB64 = address.optString("photo", "")
+                    val avatarBytes = if (photoB64.isEmpty()) ByteArray(0) else runCatching {
+                        Base64.decode(photoB64, Base64.DEFAULT)
+                    }.getOrDefault(ByteArray(0))
+                    add(
+                        SmsProtocol.Address(
+                            address.optString("address", ""),
+                            address.optString("name", ""),
+                            avatarBytes,
+                        ),
+                    )
                 }
             }
         }

@@ -148,12 +148,23 @@ proptest! {
                     };
                     let trust_before = table.snapshot(id).map(|s| s.trust);
                     table.record_address(id, Some("Discovered".into()), Some(2), endpoint, kind, ts);
-                    let trust_after = table.snapshot(id).unwrap().trust;
-                    // Invariant: discovery NEVER upgrades trust (including Revoked -> Trusted).
-                    if let Some(before) = trust_before {
-                        prop_assert_eq!(trust_after, before);
+                    if let Some(snap_after) = table.snapshot(id) {
+                        // Invariant: discovery NEVER upgrades trust (including Revoked -> Trusted).
+                        if let Some(before) = trust_before {
+                            prop_assert_eq!(snap_after.trust, before);
+                        } else {
+                            prop_assert_eq!(snap_after.trust, TrustState::Untrusted);
+                        }
                     } else {
-                        prop_assert_eq!(trust_after, TrustState::Untrusted);
+                        // The only valid reason `record_address` ignores an unknown ID is when
+                        // that ID collides with an existing trusted peer's certificate fingerprint
+                        // (stale/legacy mDNS guard).
+                        prop_assert!(trust_before.is_none());
+                        prop_assert!(
+                            oracle_trust.iter().any(|(tid, st)| *st == TrustState::Trusted
+                                && oracle_fp.get(tid) == Some(&id.0)),
+                            "unknown peer was dropped without a trusted cert-fingerprint collision"
+                        );
                     }
                 }
                 Op::InstallSession { peer_idx, fp_seed, outbound, kind_idx } => {

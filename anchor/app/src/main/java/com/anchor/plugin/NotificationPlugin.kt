@@ -46,6 +46,22 @@ class NotificationPlugin(
     // Same backing store the Settings UI writes to, so toggles apply live.
     private val prefs = context.getSharedPreferences("anchor_prefs", Context.MODE_PRIVATE)
 
+    /** Desktop notifications received this session, newest first (shown in Notifications tab). */
+    data class DesktopNotification(
+        val id: Int,
+        val appName: String,
+        val title: String,
+        val body: String,
+        val timestampMs: Long = System.currentTimeMillis(),
+    )
+
+    private val _desktopNotifications = kotlinx.coroutines.flow.MutableStateFlow<List<DesktopNotification>>(emptyList())
+    val desktopNotifications: kotlinx.coroutines.flow.StateFlow<List<DesktopNotification>> = _desktopNotifications
+
+    fun clearDesktopNotifications() {
+        _desktopNotifications.value = emptyList()
+    }
+
     /** When true, suppress local notification posting (user is viewing desktop stream). */
     val suppressNotifications = AtomicBoolean(false)
 
@@ -150,24 +166,30 @@ class NotificationPlugin(
                 return
             }
 
-            // Don't show if user is actively streaming (they can see the desktop)
-            if (suppressNotifications.get()) {
-                Log.d(TAG, "Foghorn: suppressed notification (streaming active)")
-                return
-            }
-
             val appName = json["app_name"]?.jsonPrimitive?.content ?: "Desktop"
             val title = json["title"]?.jsonPrimitive?.content ?: ""
             val body = json["body"]?.jsonPrimitive?.content ?: ""
 
+            val nid = notificationId.incrementAndGet()
+            _desktopNotifications.value = (listOf(
+                DesktopNotification(id = nid, appName = appName, title = title, body = body)
+            ) + _desktopNotifications.value).take(50)
+
+            // Don't pop system shade if user is actively streaming (they can see the desktop),
+            // but still keep it in the Notifications tab list above.
+            if (suppressNotifications.get()) {
+                Log.d(TAG, "Foghorn: suppressed shade notification (streaming active)")
+                return
+            }
+
             Log.i(TAG, "Foghorn: desktop notification — $appName: $title")
-            showNotification(appName, title, body)
+            showNotification(nid, appName, title, body)
         } catch (e: Exception) {
             Log.e(TAG, "Foghorn: failed to parse notification: ${e.message}")
         }
     }
 
-    private fun showNotification(appName: String, title: String, body: String) {
+    private fun showNotification(id: Int, appName: String, title: String, body: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -178,7 +200,7 @@ class NotificationPlugin(
             .setAutoCancel(true)
             .build()
 
-        nm.notify(notificationId.incrementAndGet(), notification)
+        nm.notify(id, notification)
     }
 
     private fun createNotificationChannel() {

@@ -185,6 +185,8 @@ class MdnsDiscovery(context: Context) {
         if (ip.contains(":")) return
 
         val attrs = info.attributes
+        val deviceKind = attrs["device_kind"]?.let { String(it, Charsets.UTF_8) }
+        if (deviceKind == "phone") return
         val deviceId = attrs["device_id"]?.let { String(it, Charsets.UTF_8) }
         val deviceName = attrs["device_name"]?.let { String(it, Charsets.UTF_8) }
             ?: info.serviceName

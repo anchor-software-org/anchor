@@ -40,11 +40,22 @@
 // instead of MsQuic's 25 ms default delay.
 #define ANCHOR_MAX_ACK_DELAY_MS 5u
 
+typedef struct anchor_listener_s anchor_listener_t;
+
 typedef struct anchor_connection_s {
     const QUIC_API_TABLE *api;
     HQUIC registration;
     HQUIC configuration;
     HQUIC connection;
+    anchor_listener_t *listener;
+    int is_inbound;
+    int connected;
+    int has_control_stream;
+    uint64_t control_stream_id;
+    int enqueued_for_accept;
+    uint8_t *peer_cert_der;
+    uint32_t peer_cert_der_len;
+    struct anchor_connection_s *in_flight_next;
     atomic_uint pending_events;
     atomic_ullong close_code;
     pthread_mutex_t lock;
@@ -69,6 +80,28 @@ typedef struct anchor_connection_s {
     uint64_t poll_byte_count;
     char error[128];
 } anchor_connection_t;
+
+typedef struct anchor_accepted_node_s {
+    anchor_connection_t *conn;
+    struct anchor_accepted_node_s *next;
+} anchor_accepted_node_t;
+
+struct anchor_listener_s {
+    const QUIC_API_TABLE *api;
+    HQUIC registration;
+    HQUIC configuration;
+    HQUIC listener;
+    uint16_t local_port;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int stop_finished;
+    int closed;
+    int refcount;
+    int in_flight;
+    anchor_connection_t *in_flight_head;
+    anchor_accepted_node_t *accepted_head;
+    anchor_accepted_node_t *accepted_tail;
+};
 
 typedef struct anchor_stream_s {
     anchor_connection_t *owner;
@@ -103,8 +136,80 @@ static void anchor_push_payload(anchor_connection_t *anchor, anchor_event_kind_t
     QUIC_RECEIVE_FLAGS flags);
 static void anchor_set_error(anchor_connection_t *anchor, const char *message, QUIC_STATUS status);
 static void anchor_wait_for_shutdown(anchor_connection_t *anchor);
+static void anchor_listener_release(anchor_listener_t *listener);
+static void anchor_connection_close_and_free(anchor_connection_t *anchor);
 static QUIC_STATUS QUIC_API anchor_stream_callback(HQUIC stream, void *context,
     QUIC_STREAM_EVENT *event);
+
+static void anchor_unlink_in_flight_locked(anchor_listener_t *listener, anchor_connection_t *conn) {
+    anchor_connection_t **cursor = &listener->in_flight_head;
+    while (*cursor != NULL && *cursor != conn) cursor = &(*cursor)->in_flight_next;
+    if (*cursor == conn) {
+        *cursor = conn->in_flight_next;
+        conn->in_flight_next = NULL;
+    }
+}
+
+static void anchor_listener_release(anchor_listener_t *listener) {
+    if (listener == NULL) return;
+    int should_free = 0;
+    pthread_mutex_lock(&listener->lock);
+    listener->refcount--;
+    if (listener->refcount == 0) {
+        should_free = 1;
+    }
+    pthread_mutex_unlock(&listener->lock);
+    if (!should_free) return;
+    if (listener->configuration != NULL) listener->api->ConfigurationClose(listener->configuration);
+    if (listener->registration != NULL) listener->api->RegistrationClose(listener->registration);
+    if (listener->api != NULL) MsQuicClose(listener->api);
+    pthread_cond_destroy(&listener->cond);
+    pthread_mutex_destroy(&listener->lock);
+    free(listener);
+}
+
+static void anchor_maybe_enqueue_inbound(anchor_connection_t *anchor) {
+    if (!anchor->is_inbound || anchor->listener == NULL) return;
+    anchor_listener_t *listener = anchor->listener;
+    pthread_mutex_lock(&anchor->lock);
+    if (!anchor->connected || !anchor->has_control_stream || anchor->enqueued_for_accept) {
+        pthread_mutex_unlock(&anchor->lock);
+        return;
+    }
+    anchor->enqueued_for_accept = 1;
+    pthread_mutex_unlock(&anchor->lock);
+
+    anchor_accepted_node_t *node = calloc(1, sizeof(*node));
+    if (node == NULL) {
+        pthread_mutex_lock(&anchor->lock);
+        anchor->enqueued_for_accept = 0;
+        pthread_mutex_unlock(&anchor->lock);
+        anchor->api->ConnectionShutdown(anchor->connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        return;
+    }
+    node->conn = anchor;
+
+    pthread_mutex_lock(&listener->lock);
+    if (listener->closed) {
+        pthread_mutex_unlock(&listener->lock);
+        free(node);
+        pthread_mutex_lock(&anchor->lock);
+        anchor->enqueued_for_accept = 0;
+        pthread_mutex_unlock(&anchor->lock);
+        anchor->api->ConnectionShutdown(anchor->connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        return;
+    }
+    anchor_unlink_in_flight_locked(listener, anchor);
+    listener->in_flight--;
+    if (listener->accepted_tail == NULL) {
+        listener->accepted_head = node;
+    } else {
+        listener->accepted_tail->next = node;
+    }
+    listener->accepted_tail = node;
+    pthread_cond_broadcast(&listener->cond);
+    pthread_mutex_unlock(&listener->lock);
+}
 
 static void anchor_push_event(anchor_connection_t *anchor, anchor_event_t *event) {
     pthread_mutex_lock(&anchor->lock);
@@ -186,6 +291,27 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
     HQUIC connection, void *context, QUIC_CONNECTION_EVENT *event) {
     anchor_connection_t *anchor = context;
     switch (event->Type) {
+    case QUIC_CONNECTION_EVENT_PEER_CERTIFICATE_RECEIVED: {
+        const QUIC_BUFFER *cert_buf =
+            (const QUIC_BUFFER *)event->PEER_CERTIFICATE_RECEIVED.Certificate;
+        if (cert_buf == NULL || cert_buf->Buffer == NULL ||
+            cert_buf->Length == 0 || cert_buf->Length > 16384) {
+            __android_log_print(ANDROID_LOG_ERROR, ANCHOR_LOG_TAG,
+                "rejecting peer without a valid leaf certificate");
+            return QUIC_STATUS_BAD_CERTIFICATE;
+        }
+        uint8_t *copy = malloc(cert_buf->Length);
+        if (copy == NULL) {
+            return QUIC_STATUS_OUT_OF_MEMORY;
+        }
+        memcpy(copy, cert_buf->Buffer, cert_buf->Length);
+        pthread_mutex_lock(&anchor->lock);
+        free(anchor->peer_cert_der);
+        anchor->peer_cert_der = copy;
+        anchor->peer_cert_der_len = cert_buf->Length;
+        pthread_mutex_unlock(&anchor->lock);
+        break;
+    }
     case QUIC_CONNECTION_EVENT_CONNECTED:
         __android_log_print(ANDROID_LOG_INFO, ANCHOR_LOG_TAG, "connected; negotiated ALPN length=%u", event->CONNECTED.NegotiatedAlpnLength);
         if (event->CONNECTED.NegotiatedAlpnLength != strlen(ANCHOR_ALPN) ||
@@ -194,6 +320,12 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
             anchor->api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
         } else {
             atomic_fetch_or(&anchor->pending_events, ANCHOR_EVENT_CONNECTED);
+            if (anchor->is_inbound) {
+                pthread_mutex_lock(&anchor->lock);
+                anchor->connected = 1;
+                pthread_mutex_unlock(&anchor->lock);
+                anchor_maybe_enqueue_inbound(anchor);
+            }
         }
         break;
     case QUIC_CONNECTION_EVENT_PEER_STREAM_STARTED: {
@@ -214,10 +346,19 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
             break;
         }
         anchor->api->SetCallbackHandler(stream->handle, (void *)anchor_stream_callback, stream);
+        int should_check_enqueue = 0;
         pthread_mutex_lock(&anchor->lock);
         stream->next = anchor->streams;
         anchor->streams = stream;
+        if (anchor->is_inbound && !anchor->has_control_stream) {
+            anchor->has_control_stream = 1;
+            anchor->control_stream_id = stream->id;
+            should_check_enqueue = 1;
+        }
         pthread_mutex_unlock(&anchor->lock);
+        if (should_check_enqueue) {
+            anchor_maybe_enqueue_inbound(anchor);
+        }
         break;
     }
     case QUIC_CONNECTION_EVENT_DATAGRAM_RECEIVED:
@@ -229,12 +370,48 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
             free(event->DATAGRAM_SEND_STATE_CHANGED.ClientContext);
         }
         break;
-    case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE:
+    case QUIC_CONNECTION_EVENT_SHUTDOWN_COMPLETE: {
         pthread_mutex_lock(&anchor->lock);
         anchor->shutdown_finished = 1;
+        int self_cleanup = (anchor->is_inbound && !anchor->enqueued_for_accept);
         pthread_cond_broadcast(&anchor->shutdown_complete);
         pthread_mutex_unlock(&anchor->lock);
+        if (self_cleanup) {
+            anchor_listener_t *listener = anchor->listener;
+            if (listener != NULL) {
+                pthread_mutex_lock(&listener->lock);
+                anchor_unlink_in_flight_locked(listener, anchor);
+                pthread_mutex_unlock(&listener->lock);
+            }
+            anchor->api->ConnectionClose(connection);
+            anchor_event_t *ev = anchor->event_head;
+            while (ev != NULL) {
+                anchor_event_t *next = ev->next;
+                free(ev->bytes);
+                free(ev);
+                ev = next;
+            }
+            anchor_stream_t *st = anchor->streams;
+            while (st != NULL) {
+                anchor_stream_t *next = st->next;
+                if (st->handle != NULL) anchor->api->StreamClose(st->handle);
+                free(st);
+                st = next;
+            }
+            free(anchor->peer_cert_der);
+            pthread_cond_destroy(&anchor->shutdown_complete);
+            pthread_mutex_destroy(&anchor->lock);
+            free(anchor);
+            if (listener != NULL) {
+                pthread_mutex_lock(&listener->lock);
+                listener->in_flight--;
+                listener->refcount--;
+                pthread_cond_broadcast(&listener->cond);
+                pthread_mutex_unlock(&listener->lock);
+            }
+        }
         break;
+    }
     case QUIC_CONNECTION_EVENT_SHUTDOWN_INITIATED_BY_TRANSPORT:
         __android_log_print(ANDROID_LOG_ERROR, ANCHOR_LOG_TAG, "transport shutdown status=0x%08x error_code=%llu",
             (unsigned int)event->SHUTDOWN_INITIATED_BY_TRANSPORT.Status,
@@ -714,10 +891,7 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSendDatagram(
     }
 }
 
-JNIEXPORT void JNICALL
-Java_org_anchor_sdk_MsQuicTransport_nativeClose(JNIEnv *env, jobject instance, jlong handle) {
-    (void)env; (void)instance;
-    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+static void anchor_connection_close_and_free(anchor_connection_t *anchor) {
     if (anchor == NULL) return;
     if (anchor->connection != NULL) {
         anchor->api->ConnectionShutdown(anchor->connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
@@ -743,10 +917,361 @@ Java_org_anchor_sdk_MsQuicTransport_nativeClose(JNIEnv *env, jobject instance, j
         free(stream);
         stream = next;
     }
-    if (anchor->configuration != NULL) anchor->api->ConfigurationClose(anchor->configuration);
-    if (anchor->registration != NULL) anchor->api->RegistrationClose(anchor->registration);
-    if (anchor->api != NULL) MsQuicClose(anchor->api);
+    free(anchor->peer_cert_der);
+    anchor_listener_t *listener = anchor->listener;
+    if (listener == NULL) {
+        if (anchor->configuration != NULL) anchor->api->ConfigurationClose(anchor->configuration);
+        if (anchor->registration != NULL) anchor->api->RegistrationClose(anchor->registration);
+        if (anchor->api != NULL) MsQuicClose(anchor->api);
+    }
     pthread_cond_destroy(&anchor->shutdown_complete);
     pthread_mutex_destroy(&anchor->lock);
     free(anchor);
+    if (listener != NULL) {
+        anchor_listener_release(listener);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativeClose(JNIEnv *env, jobject instance, jlong handle) {
+    (void)env; (void)instance;
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    anchor_connection_close_and_free(anchor);
+}
+
+static QUIC_STATUS QUIC_API anchor_listener_callback(
+    HQUIC listener_handle, void *context, QUIC_LISTENER_EVENT *event) {
+    (void)listener_handle;
+    anchor_listener_t *listener = context;
+    switch (event->Type) {
+    case QUIC_LISTENER_EVENT_NEW_CONNECTION: {
+        pthread_mutex_lock(&listener->lock);
+        if (listener->closed) {
+            pthread_mutex_unlock(&listener->lock);
+            return QUIC_STATUS_CONNECTION_REFUSED;
+        }
+        pthread_mutex_unlock(&listener->lock);
+
+        anchor_connection_t *conn = calloc(1, sizeof(*conn));
+        if (conn == NULL) return QUIC_STATUS_OUT_OF_MEMORY;
+        if (pthread_mutex_init(&conn->lock, NULL) != 0) {
+            free(conn);
+            return QUIC_STATUS_OUT_OF_MEMORY;
+        }
+        if (pthread_cond_init(&conn->shutdown_complete, NULL) != 0) {
+            pthread_mutex_destroy(&conn->lock);
+            free(conn);
+            return QUIC_STATUS_OUT_OF_MEMORY;
+        }
+        conn->api = listener->api;
+        conn->connection = event->NEW_CONNECTION.Connection;
+        conn->listener = listener;
+        conn->is_inbound = 1;
+        conn->control_stream_id = UINT64_MAX;
+
+        pthread_mutex_lock(&listener->lock);
+        if (listener->closed) {
+            pthread_mutex_unlock(&listener->lock);
+            pthread_cond_destroy(&conn->shutdown_complete);
+            pthread_mutex_destroy(&conn->lock);
+            free(conn);
+            return QUIC_STATUS_CONNECTION_REFUSED;
+        }
+        listener->refcount++;
+        listener->in_flight++;
+        conn->in_flight_next = listener->in_flight_head;
+        listener->in_flight_head = conn;
+        pthread_mutex_unlock(&listener->lock);
+
+        listener->api->SetCallbackHandler(conn->connection, (void *)anchor_connection_callback, conn);
+        QUIC_STATUS status = listener->api->ConnectionSetConfiguration(conn->connection, listener->configuration);
+        if (QUIC_FAILED(status)) {
+            __android_log_print(ANDROID_LOG_ERROR, ANCHOR_LOG_TAG,
+                "listener ConnectionSetConfiguration failed: status=0x%08x", (unsigned int)status);
+            pthread_mutex_lock(&listener->lock);
+            anchor_unlink_in_flight_locked(listener, conn);
+            listener->in_flight--;
+            listener->refcount--;
+            pthread_cond_broadcast(&listener->cond);
+            pthread_mutex_unlock(&listener->lock);
+            pthread_cond_destroy(&conn->shutdown_complete);
+            pthread_mutex_destroy(&conn->lock);
+            free(conn);
+            return status;
+        }
+        return QUIC_STATUS_SUCCESS;
+    }
+    case QUIC_LISTENER_EVENT_STOP_COMPLETE:
+        pthread_mutex_lock(&listener->lock);
+        listener->stop_finished = 1;
+        pthread_cond_broadcast(&listener->cond);
+        pthread_mutex_unlock(&listener->lock);
+        return QUIC_STATUS_SUCCESS;
+    default:
+        return QUIC_STATUS_SUCCESS;
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_anchor_sdk_MsQuicListener_nativeCreate(
+    JNIEnv *env, jobject instance, jstring bind_host, jint port,
+    jstring certificate_path, jstring private_key_path) {
+    (void)instance;
+    anchor_listener_t *listener = NULL;
+    QUIC_STATUS status = QUIC_STATUS_SUCCESS;
+    const char *failed_step = "argument conversion";
+    char *native_bind_host = anchor_copy_java_string(env, bind_host);
+    char *native_certificate_path = anchor_copy_java_string(env, certificate_path);
+    char *native_private_key_path = anchor_copy_java_string(env, private_key_path);
+    if (native_bind_host == NULL || native_certificate_path == NULL ||
+        native_private_key_path == NULL) goto error;
+
+    listener = calloc(1, sizeof(*listener));
+    if (listener == NULL) goto error;
+    if (pthread_mutex_init(&listener->lock, NULL) != 0) {
+        free(listener);
+        listener = NULL;
+        goto error;
+    }
+    if (pthread_cond_init(&listener->cond, NULL) != 0) {
+        pthread_mutex_destroy(&listener->lock);
+        free(listener);
+        listener = NULL;
+        goto error;
+    }
+    listener->refcount = 1;
+
+    failed_step = "MsQuicOpen2";
+    status = MsQuicOpen2(&listener->api);
+    if (QUIC_FAILED(status)) goto error;
+
+    QUIC_REGISTRATION_CONFIG registration_config = {
+        "anchor-sdk-listener", QUIC_EXECUTION_PROFILE_LOW_LATENCY
+    };
+    failed_step = "RegistrationOpen";
+    if (QUIC_FAILED(status = listener->api->RegistrationOpen(
+            &registration_config, &listener->registration))) goto error;
+
+    uint8_t alpn_bytes[] = ANCHOR_ALPN;
+    QUIC_BUFFER alpn = {sizeof(ANCHOR_ALPN) - 1, alpn_bytes};
+    QUIC_SETTINGS settings = {0};
+    settings.IdleTimeoutMs = 120000;
+    settings.IsSet.IdleTimeoutMs = TRUE;
+    settings.KeepAliveIntervalMs = 10000;
+    settings.IsSet.KeepAliveIntervalMs = TRUE;
+    settings.DatagramReceiveEnabled = TRUE;
+    settings.IsSet.DatagramReceiveEnabled = TRUE;
+    settings.PeerBidiStreamCount = 16;
+    settings.IsSet.PeerBidiStreamCount = TRUE;
+    settings.StreamRecvWindowBidiLocalDefault = ANCHOR_STREAM_RECEIVE_WINDOW;
+    settings.IsSet.StreamRecvWindowBidiLocalDefault = TRUE;
+    settings.StreamRecvWindowBidiRemoteDefault = ANCHOR_STREAM_RECEIVE_WINDOW;
+    settings.IsSet.StreamRecvWindowBidiRemoteDefault = TRUE;
+    settings.MaxAckDelayMs = ANCHOR_MAX_ACK_DELAY_MS;
+    settings.IsSet.MaxAckDelayMs = TRUE;
+    settings.ServerResumptionLevel = QUIC_SERVER_NO_RESUME;
+    settings.IsSet.ServerResumptionLevel = TRUE;
+
+    failed_step = "ConfigurationOpen";
+    if (QUIC_FAILED(status = listener->api->ConfigurationOpen(
+            listener->registration, &alpn, 1, &settings, sizeof(settings),
+            NULL, &listener->configuration))) goto error;
+
+    QUIC_CERTIFICATE_FILE certificate = {native_private_key_path, native_certificate_path};
+    QUIC_CREDENTIAL_CONFIG credentials = {0};
+    credentials.Type = QUIC_CREDENTIAL_TYPE_CERTIFICATE_FILE;
+    credentials.Flags = QUIC_CREDENTIAL_FLAG_REQUIRE_CLIENT_AUTHENTICATION |
+        QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
+        QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
+        QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
+    credentials.CertificateFile = &certificate;
+
+    failed_step = "ConfigurationLoadCredential";
+    if (QUIC_FAILED(status = listener->api->ConfigurationLoadCredential(
+            listener->configuration, &credentials))) goto error;
+
+    failed_step = "ListenerOpen";
+    if (QUIC_FAILED(status = listener->api->ListenerOpen(
+            listener->registration, anchor_listener_callback, listener, &listener->listener))) goto error;
+
+    QUIC_ADDR local_addr = {0};
+    if (strcmp(native_bind_host, "0.0.0.0") == 0) {
+        QuicAddrSetFamily(&local_addr, QUIC_ADDRESS_FAMILY_INET);
+        QuicAddrSetPort(&local_addr, (uint16_t)port);
+    } else if (strcmp(native_bind_host, "::") == 0 || native_bind_host[0] == '\0') {
+        QuicAddrSetFamily(&local_addr, QUIC_ADDRESS_FAMILY_UNSPEC);
+        QuicAddrSetPort(&local_addr, (uint16_t)port);
+    } else {
+        char port_string[6];
+        snprintf(port_string, sizeof(port_string), "%d", (int)port);
+        struct addrinfo hints = {0};
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_flags = AI_PASSIVE;
+        struct addrinfo *resolved = NULL;
+        failed_step = "getaddrinfo";
+        int address_status = getaddrinfo(native_bind_host, port_string, &hints, &resolved);
+        if (address_status != 0 || resolved == NULL || resolved->ai_addrlen > sizeof(QUIC_ADDR)) {
+            if (resolved != NULL) freeaddrinfo(resolved);
+            goto error;
+        }
+        memcpy(&local_addr, resolved->ai_addr, resolved->ai_addrlen);
+        freeaddrinfo(resolved);
+    }
+
+    failed_step = "ListenerStart";
+    if (QUIC_FAILED(status = listener->api->ListenerStart(
+            listener->listener, &alpn, 1, &local_addr))) goto error;
+
+    QUIC_ADDR bound_addr = {0};
+    uint32_t bound_len = sizeof(bound_addr);
+    if (QUIC_SUCCEEDED(listener->api->GetParam(
+            listener->listener, QUIC_PARAM_LISTENER_LOCAL_ADDRESS, &bound_len, &bound_addr))) {
+        listener->local_port = QuicAddrGetPort(&bound_addr);
+    } else {
+        listener->local_port = (uint16_t)port;
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, ANCHOR_LOG_TAG,
+        "MsQuicListener started on %s:%u", native_bind_host, (unsigned int)listener->local_port);
+
+    free(native_bind_host);
+    free(native_certificate_path);
+    free(native_private_key_path);
+    return (jlong)(uintptr_t)listener;
+
+error:
+    __android_log_print(ANDROID_LOG_ERROR, ANCHOR_LOG_TAG,
+        "MsQuicListener nativeCreate failed at %s: status=0x%08x bind=%s port=%d",
+        failed_step, (unsigned int)status,
+        native_bind_host != NULL ? native_bind_host : "<null>", (int)port);
+    free(native_bind_host);
+    free(native_certificate_path);
+    free(native_private_key_path);
+    if (listener != NULL) {
+        if (listener->listener != NULL) listener->api->ListenerClose(listener->listener);
+        if (listener->configuration != NULL) listener->api->ConfigurationClose(listener->configuration);
+        if (listener->registration != NULL) listener->api->RegistrationClose(listener->registration);
+        if (listener->api != NULL) MsQuicClose(listener->api);
+        pthread_cond_destroy(&listener->cond);
+        pthread_mutex_destroy(&listener->lock);
+        free(listener);
+    }
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_anchor_sdk_MsQuicListener_nativeLocalPort(JNIEnv *env, jobject instance, jlong handle) {
+    (void)env; (void)instance;
+    anchor_listener_t *listener = (anchor_listener_t *)(uintptr_t)handle;
+    if (listener == NULL) return 0;
+    return (jint)listener->local_port;
+}
+
+JNIEXPORT jobject JNICALL
+Java_org_anchor_sdk_MsQuicListener_nativePollAccepted(JNIEnv *env, jobject instance, jlong handle) {
+    (void)instance;
+    anchor_listener_t *listener = (anchor_listener_t *)(uintptr_t)handle;
+    if (listener == NULL) return NULL;
+
+    pthread_mutex_lock(&listener->lock);
+    anchor_accepted_node_t *node = listener->accepted_head;
+    if (node != NULL) {
+        listener->accepted_head = node->next;
+        if (listener->accepted_head == NULL) listener->accepted_tail = NULL;
+    }
+    pthread_mutex_unlock(&listener->lock);
+    if (node == NULL) return NULL;
+
+    anchor_connection_t *conn = node->conn;
+    free(node);
+
+    pthread_mutex_lock(&conn->lock);
+    uint32_t cert_len = conn->peer_cert_der_len;
+    uint8_t *cert_copy = NULL;
+    if (cert_len > 0 && conn->peer_cert_der != NULL) {
+        cert_copy = malloc(cert_len);
+        if (cert_copy != NULL) {
+            memcpy(cert_copy, conn->peer_cert_der, cert_len);
+        } else {
+            cert_len = 0;
+        }
+    }
+    uint64_t control_stream_id = conn->control_stream_id;
+    pthread_mutex_unlock(&conn->lock);
+
+    jclass accepted_class = (*env)->FindClass(env, "org/anchor/sdk/MsQuicListener$NativeAccepted");
+    if (accepted_class == NULL) {
+        free(cert_copy);
+        anchor_connection_close_and_free(conn);
+        return NULL;
+    }
+    jmethodID ctor = (*env)->GetMethodID(env, accepted_class, "<init>", "(J[BJ)V");
+    if (ctor == NULL) {
+        free(cert_copy);
+        anchor_connection_close_and_free(conn);
+        return NULL;
+    }
+    jbyteArray cert_array = (*env)->NewByteArray(env, (jsize)cert_len);
+    if (cert_array == NULL) {
+        free(cert_copy);
+        anchor_connection_close_and_free(conn);
+        return NULL;
+    }
+    if (cert_len > 0 && cert_copy != NULL) {
+        (*env)->SetByteArrayRegion(env, cert_array, 0, (jsize)cert_len, (const jbyte *)cert_copy);
+    }
+    free(cert_copy);
+
+    return (*env)->NewObject(env, accepted_class, ctor,
+        (jlong)(uintptr_t)conn, cert_array, (jlong)control_stream_id);
+}
+
+JNIEXPORT void JNICALL
+Java_org_anchor_sdk_MsQuicListener_nativeClose(JNIEnv *env, jobject instance, jlong handle) {
+    (void)env; (void)instance;
+    anchor_listener_t *listener = (anchor_listener_t *)(uintptr_t)handle;
+    if (listener == NULL) return;
+
+    pthread_mutex_lock(&listener->lock);
+    listener->closed = 1;
+    pthread_mutex_unlock(&listener->lock);
+
+    if (listener->listener != NULL) {
+        listener->api->ListenerStop(listener->listener);
+        pthread_mutex_lock(&listener->lock);
+        while (!listener->stop_finished) {
+            (void)pthread_cond_wait(&listener->cond, &listener->lock);
+        }
+        pthread_mutex_unlock(&listener->lock);
+        listener->api->ListenerClose(listener->listener);
+        listener->listener = NULL;
+    }
+
+    pthread_mutex_lock(&listener->lock);
+    anchor_accepted_node_t *accepted = listener->accepted_head;
+    listener->accepted_head = NULL;
+    listener->accepted_tail = NULL;
+    // Shut down any in-flight handshakes so they complete quickly.
+    for (anchor_connection_t *c = listener->in_flight_head; c != NULL; c = c->in_flight_next) {
+        if (c->connection != NULL) {
+            listener->api->ConnectionShutdown(c->connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        }
+    }
+    pthread_mutex_unlock(&listener->lock);
+
+    while (accepted != NULL) {
+        anchor_accepted_node_t *next = accepted->next;
+        anchor_connection_close_and_free(accepted->conn);
+        free(accepted);
+        accepted = next;
+    }
+
+    pthread_mutex_lock(&listener->lock);
+    while (listener->in_flight > 0) {
+        (void)pthread_cond_wait(&listener->cond, &listener->lock);
+    }
+    pthread_mutex_unlock(&listener->lock);
+
+    anchor_listener_release(listener);
 }

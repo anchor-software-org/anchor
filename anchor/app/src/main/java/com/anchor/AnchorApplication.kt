@@ -27,6 +27,7 @@ import com.anchor.plugin.NetworkPlugin
 import com.anchor.plugin.NotificationPlugin
 import com.anchor.plugin.SmsPlugin
 import com.anchor.plugin.VideoPlugin
+import com.anchor.ui.theme.ThemeStore
 import org.anchor.sdk.AnchorCapability
 import org.anchor.sdk.AnchorSession
 import kotlinx.coroutines.CoroutineScope
@@ -58,6 +59,7 @@ class AnchorApplication : Application() {
 
     val broker = MessageBroker()
     val trustedStore by lazy { TrustedStore(this) }
+    val themeStore by lazy { ThemeStore(this) }
     val myDeviceId by lazy { getOrCreateDeviceId() }
     val myDeviceName: String = android.os.Build.MODEL
 
@@ -106,6 +108,16 @@ class AnchorApplication : Application() {
             },
             onSdkStreamAccepted = { accepted ->
                 fileTransferPlugin.onSdkStreamAccepted(accepted)
+            },
+            onSdkThemeCatalog = { catalog ->
+                themeStore.onRemoteCatalogReceived(catalog.themes, catalog.activeThemeId)
+                if (catalog.activeThemeId.isNotBlank()) {
+                    val remote = themeStore.desktopThemes.value.firstOrNull { it.id == catalog.activeThemeId }
+                    if (remote != null) {
+                        themeStore.upsertTheme(remote)
+                    }
+                    themeStore.applyTheme(catalog.activeThemeId)
+                }
             },
         )
     }
@@ -279,8 +291,10 @@ class AnchorApplication : Application() {
                         )
                         AnchorConnectionService.start(this, host)
                         acquireWifiLock()
-                        // Send battery immediately on connect
+                        // Send battery and theme catalog immediately on connect
                         triggerBatteryBroadcast()
+                        val (themeItems, _) = themeStore.buildOutboundCatalog()
+                        networkPlugin.sendThemeCatalog(themeItems, "")
                     }
                     "connecting" -> {
                         // Starting a (possibly new) connection — drop any
@@ -316,6 +330,7 @@ class AnchorApplication : Application() {
     private fun clearPerDeviceCache() {
         _desktopBattery.value = null
         mediaPlugin.clearRemoteState()
+        themeStore.clearRemoteCatalog()
     }
 
     private fun getOrCreateDeviceId(): String {

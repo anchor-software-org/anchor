@@ -5,3 +5,4 @@
 -keep class org.bouncycastle.jcajce.provider.asymmetric.ec.** { *; }
 -keep class org.bouncycastle.jcajce.provider.asymmetric.X509$Mappings { *; }
 -keep class org.bouncycastle.jcajce.provider.asymmetric.x509.** { *; }
+-keep class org.anchor.sdk.MsQuicListener$NativeAccepted { *; }

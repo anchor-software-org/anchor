@@ -103,12 +103,22 @@ pub fn start(cfg: DiscoveryConfig, peers: PeersHandle, rt: TokioHandle) {
                             continue;
                         }
                         let port = info.get_port();
+                        let dev_name = info
+                            .get_property_val_str("device_name")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         for ip in info.get_addresses_v4() {
                             let addr = SocketAddr::new(std::net::IpAddr::V4(*ip), port);
                             let p = peers.clone();
+                            let name = dev_name.clone();
                             rt.spawn(async move {
                                 let _ = p
-                                    .record_address(peer_id, PeerEndpoint::Udp(addr), LinkKind::LanWifi)
+                                    .record_discovered(
+                                        peer_id,
+                                        name,
+                                        PeerEndpoint::Udp(addr),
+                                        LinkKind::LanWifi,
+                                    )
                                     .await;
                             });
                         }

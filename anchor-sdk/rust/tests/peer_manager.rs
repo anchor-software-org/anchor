@@ -366,3 +366,65 @@ async fn direct_ipv4_pairing_rejection_keeps_both_peers_untrusted() {
     laptop.handle.shutdown().await;
     phone.handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_mdns_cert_fingerprint_never_creates_duplicate_peer() {
+    let desktop = TestNode::start(
+        0x71,
+        "Desktop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone_node_id = PeerId([0x88; NODE_ID_BYTES]);
+    let phone_cert_fp = [0x99; 32];
+
+    desktop
+        .handle
+        .add_trusted_peer(TrustedPeer {
+            id: phone_node_id,
+            display_name: "SM-S931W".into(),
+            device_kind: v2::DeviceKind::Phone as i32,
+            certificate_fingerprint: phone_cert_fp,
+            server_name: "anchor.local".into(),
+        })
+        .await
+        .unwrap();
+
+    // Simulate a stale/legacy mDNS packet advertising the phone's cert fingerprint
+    // as its `node_id`: must be ignored and never create a duplicate untrusted peer.
+    let stale_addr: std::net::SocketAddr = "10.0.0.55:5027".parse().unwrap();
+    desktop
+        .handle
+        .record_discovered(
+            PeerId(phone_cert_fp),
+            Some("SM-S931W".into()),
+            PeerEndpoint::Udp(stale_addr),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+
+    let peers = desktop.handle.trusted_peers().await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(desktop.handle.peers().len(), 1);
+    assert!(desktop.handle.peer(PeerId(phone_cert_fp)).is_none());
+
+    // A genuinely new unpaired LAN device discovered with a name shows up with that name.
+    let new_peer = PeerId([0xAA; NODE_ID_BYTES]);
+    desktop
+        .handle
+        .record_discovered(
+            new_peer,
+            Some("Nearby Tablet".into()),
+            PeerEndpoint::Udp("10.0.0.99:5027".parse().unwrap()),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+    let _ = desktop.handle.trusted_peers().await.unwrap();
+    let snap = desktop.handle.peer(new_peer).expect("nearby peer recorded");
+    assert_eq!(snap.display_name, "Nearby Tablet");
+    assert_eq!(snap.trust, TrustState::Untrusted);
+
+    desktop.handle.shutdown().await;
+}

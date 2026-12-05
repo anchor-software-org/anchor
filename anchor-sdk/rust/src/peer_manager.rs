@@ -381,6 +381,18 @@ impl PeerTable {
         kind: LinkKind,
         now_ms: u64,
     ) {
+        // Guard against stale/legacy mDNS announcements that advertised a peer's
+        // TLS certificate fingerprint as its `node_id`: never create a duplicate
+        // untrusted ghost entry when that exact fingerprint already belongs to a
+        // trusted peer.
+        if !self.peers.contains_key(&id)
+            && self
+                .peers
+                .values()
+                .any(|p| p.trust == TrustState::Trusted && p.fingerprint == Some(id.0))
+        {
+            return;
+        }
         let entry = self.peers.entry(id).or_insert_with(|| PeerEntry {
             id,
             display_name: display_name.clone().unwrap_or_default(),
@@ -766,6 +778,25 @@ impl PeersHandle {
             .send(ActorCmd::RecordAddress {
                 id,
                 display_name: None,
+                device_kind: None,
+                endpoint,
+                kind,
+            })
+            .await
+            .map_err(|_| PeerError::Closed)
+    }
+
+    pub async fn record_discovered(
+        &self,
+        id: PeerId,
+        display_name: Option<String>,
+        endpoint: PeerEndpoint,
+        kind: LinkKind,
+    ) -> Result<(), PeerError> {
+        self.cmd_tx
+            .send(ActorCmd::RecordAddress {
+                id,
+                display_name,
                 device_kind: None,
                 endpoint,
                 kind,

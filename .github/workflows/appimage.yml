@@ -59,12 +59,13 @@ jobs:
             libswscale-dev
             libswresample-dev
             libavdevice-dev
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            libxcb1-dev
             libclang-dev
             libdbus-1-dev
             libssl-dev
-            libayatana-appindicator3-dev
-            libwebkit2gtk-4.1-dev
-            libxdo-dev
             llvm-dev
             libfuse2
             file
@@ -73,7 +74,7 @@ jobs:
             adb
           # Bump this when the package set changes; otherwise the action can
           # restore an older architecture-specific cache without new libraries.
-          version: 1.4
+          version: 2.0
 
       # The apt cache action can restore an older cache that predates a newly
       # added package. Install protoc explicitly so every architecture has the
@@ -85,19 +86,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: anchor-desktop/frontend/pnpm-lock.yaml
-
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
+            anchor-sdk/rust
+            anchor-core
             anchor-desktop
           cache-on-failure: true
           shared-key: appimage-ubuntu-22.04-${{ matrix.arch }}

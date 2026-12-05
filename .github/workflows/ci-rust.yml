@@ -36,7 +36,7 @@ jobs:
         run: bash scripts/ci/sdk-conformance.sh
 
   ci:
-    name: fmt + clippy + test
+    name: Rust SDK + Core + GPUI Desktop
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,31 +48,24 @@ jobs:
             protobuf-compiler \
             pkg-config \
             cmake \
-            nasm \
-            libx264-dev \
-            libva-dev \
-            libgtk-3-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
             libwayland-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
             libdrm-dev \
             libgbm-dev \
-            libxkbcommon-dev \
+            libva-dev \
             libclang-dev \
             libdbus-1-dev \
             libssl-dev \
-            libayatana-appindicator3-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
+            libavcodec-dev \
+            libavfilter-dev \
+            libavformat-dev \
+            libswscale-dev \
+            libavutil-dev \
             llvm-dev
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: anchor-desktop/frontend/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -81,11 +74,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
+            anchor-sdk/rust
+            anchor-core
             anchor-desktop
 
-      # The job's step list lives in the script so local runs match exactly;
-      # it also fetches the pinned prebuilt FFmpeg (PR CI doesn't ship the
-      # binary, so vendoring FFmpeg from source would dominate runtime).
-      - name: fmt + clippy + test
+      - name: test + check
         working-directory: .
         run: bash scripts/ci/check.sh

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Bell silhouette -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M6.5,14 L6.5,9.5 C6.5,6.5 9,4 12,4 C15,4 17.5,6.5 17.5,9.5 L17.5,14 L19.5,17 L4.5,17 Z" />
+    <!-- Clapper -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="round"
+        android:pathData="M10,19.5 C10.5,20.5 11.2,21 12,21 C12.8,21 13.5,20.5 14,19.5" />
+</vector>

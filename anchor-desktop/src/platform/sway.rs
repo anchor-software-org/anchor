@@ -110,6 +110,16 @@ impl OutputBackend for SwayOutputBackend {
         height: u32,
         refresh_mhz: Option<u32>,
     ) -> Result<OutputInfo, String> {
+        self.create_virtual_output_scaled(width, height, refresh_mhz, None)
+    }
+
+    fn create_virtual_output_scaled(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_mhz: Option<u32>,
+        scale: Option<f32>,
+    ) -> Result<OutputInfo, String> {
         if width < 64 || height < 64 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err("virtual display dimensions must be even and >= 64x64".into());
         }
@@ -139,6 +149,10 @@ impl OutputBackend for SwayOutputBackend {
             &pos_x,
             "0",
         ])?;
+        if let Some(s) = scale.filter(|s| s.is_finite() && *s >= 0.5 && *s <= 4.0) {
+            let scale_str = format!("{s:.2}");
+            let _ = Self::run_sway(["output", &created.name, "scale", &scale_str]);
+        }
 
         Ok(OutputInfo {
             id: OutputId(created.name.clone()),

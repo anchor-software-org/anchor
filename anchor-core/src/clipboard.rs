@@ -163,6 +163,32 @@ impl ClipboardHandle {
         rx.await.map_err(|_| ClipboardError::Closed)
     }
 
+    /// Handle a local OS clipboard change: suppresses echoes of text recently
+    /// applied from a remote peer or already sent, and sends fresh local copies
+    /// to `targets`. Returns `Ok(true)` if sent, `Ok(false)` if suppressed.
+    pub async fn on_local_copy(
+        &self,
+        text: impl Into<String>,
+        targets: &[PeerId],
+    ) -> Result<bool, ClipboardError> {
+        let text = text.into();
+        if text.is_empty() || text.len() > 256 * 1024 || targets.is_empty() {
+            return Ok(false);
+        }
+        let state = self.state_rx.borrow().clone();
+        if state.last_applied_text.as_deref() == Some(text.as_str()) {
+            return Ok(false);
+        }
+        if state
+            .history
+            .first()
+            .is_some_and(|item| item.source.is_none() && item.text == text)
+        {
+            return Ok(false);
+        }
+        self.send_text(text, targets).await.map(|_| true)
+    }
+
     pub async fn clear_history(&self) {
         let _ = self.cmd_tx.send(Cmd::ClearHistory).await;
     }

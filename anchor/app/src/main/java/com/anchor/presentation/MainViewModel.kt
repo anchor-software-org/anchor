@@ -51,6 +51,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val cameraPlugin = app.cameraPlugin
     val mediaPlugin = app.mediaPlugin
     val commandsPlugin = app.commandsPlugin
+    val themeStore = app.themeStore
+
+    fun syncThemesToDesktop(applyOnDesktop: Boolean = false): Boolean {
+        val (items, activeId) = themeStore.buildOutboundCatalog()
+        return networkPlugin.sendThemeCatalog(items, if (applyOnDesktop) activeId else "")
+    }
 
     // Persisted connection IP
     private val prefs = application.getSharedPreferences("anchor_prefs", android.content.Context.MODE_PRIVATE)

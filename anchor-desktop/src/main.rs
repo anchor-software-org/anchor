@@ -24,13 +24,36 @@ use sha2::{Digest, Sha256};
 
 use anchor::{
     platform::{
-        AppCommand, clipboard as wl_clipboard, discovery,
+        AppCommand, camera as v4l_camera, clipboard as wl_clipboard, discovery, display_stream,
+        input as wl_input, media as mpris_media, notifications as desktop_notifications,
         single_instance::{self, SingleInstanceOutcome},
         sway::SwayOutputBackend,
         tray,
     },
     ui::AnchorApp,
 };
+
+struct SystemLogBridge(anchor_core::SystemHandle);
+
+impl log::Log for SystemLogBridge {
+    fn enabled(&self, meta: &log::Metadata) -> bool {
+        meta.level() <= log::Level::Info
+            && (meta.target().starts_with("anchor")
+                || meta.target().starts_with("mdns")
+                || meta.level() <= log::Level::Warn)
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            let lvl = record.level();
+            let target = record.target().rsplit("::").next().unwrap_or(record.target());
+            self.0
+                .push_log(format!("[{lvl} {target}] {}", record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
 
 const APP_ID: &str = "io.anchor.desktop";
 
@@ -90,6 +113,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("anchor")
         .join("v2");
+    anchor::ui::theme::init_from_config_dir(&config_dir);
     let shared_folder = dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Anchor");
@@ -179,8 +203,120 @@ fn main() {
         });
     }
 
-    // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy).
-    wl_clipboard::spawn_incoming_bridge(core.clipboard.clone(), rt_handle.clone());
+    // Load persisted saved commands (~/.config/anchor/v2/commands.json) and auto-save changes.
+    // Also publish desktop themes catalog to connected peers and merge incoming mobile themes.
+    {
+        let (initial_themes, _) = anchor::ui::theme::synced_catalog_snapshot();
+        core.themes
+            .set_local_catalog(initial_themes, String::new());
+        let themes_handle = core.themes.clone();
+        let sys_handle = core.system.clone();
+        rt.spawn(async move {
+            let mut rx = themes_handle.watch();
+            let mut last_rev = rx.borrow().received_revision;
+            while rx.changed().await.is_ok() {
+                let state = rx.borrow().clone();
+                if state.received_revision != last_rev {
+                    last_rev = state.received_revision;
+                    let mut merged_total = 0usize;
+                    let mut requested_active: Option<String> = None;
+                    for catalog in state.remote_by_peer.values() {
+                        merged_total += anchor::ui::theme::merge_remote_catalog(&catalog.themes);
+                        if !catalog.active_theme_id.is_empty() {
+                            requested_active = Some(catalog.active_theme_id.clone());
+                        }
+                    }
+                    let mut applied_remote = false;
+                    if let Some(ref target_id) = requested_active
+                        && target_id != &anchor::ui::theme::active_theme_id()
+                        && anchor::ui::theme::apply_theme(target_id).is_ok()
+                    {
+                        applied_remote = true;
+                        sys_handle.push_log(format!(
+                            "applied synced theme '{target_id}' from connected device"
+                        ));
+                    }
+                    if merged_total > 0 || applied_remote {
+                        if merged_total > 0 {
+                            sys_handle.push_log(format!(
+                                "synced {merged_total} theme(s) from connected device"
+                            ));
+                        }
+                        let (entries, _) = anchor::ui::theme::synced_catalog_snapshot();
+                        themes_handle.set_local_catalog(entries, String::new());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let cmd_path = config_dir.join("commands.json");
+        let cmd_handle = core.commands.clone();
+        rt.spawn(async move {
+            if let Ok(raw) = fs::read_to_string(&cmd_path)
+                && let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+            {
+                for item in list {
+                    if let (Some(id), Some(name), Some(command)) = (
+                        item.get("id").and_then(|v| v.as_str()),
+                        item.get("name").and_then(|v| v.as_str()),
+                        item.get("command").and_then(|v| v.as_str()),
+                    ) {
+                        cmd_handle
+                            .upsert(anchor_core::SavedCommand {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                command: command.to_string(),
+                                description: item
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                detach: item
+                                    .get("detach")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                            })
+                            .await;
+                    }
+                }
+            }
+            let mut rx = cmd_handle.watch();
+            while rx.changed().await.is_ok() {
+                let saved: Vec<serde_json::Value> = rx
+                    .borrow()
+                    .saved
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "id": c.id,
+                            "name": c.name,
+                            "command": c.command,
+                            "description": c.description,
+                            "detach": c.detach,
+                        })
+                    })
+                    .collect();
+                if let Ok(json) = serde_json::to_string_pretty(&saved) {
+                    let _ = fs::write(&cmd_path, json);
+                }
+            }
+        });
+    }
+
+    // Route Rust `log` output from anchor/anchorwayland/anchor-sdk into the live Logs tab.
+    let _ = log::set_boxed_logger(Box::new(SystemLogBridge(core.system.clone())));
+    log::set_max_level(log::LevelFilter::Info);
+
+    // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy)
+    // AND watch local Wayland clipboard -> auto-send to connected peers (loop-free).
+    wl_clipboard::spawn_bridge(core.clone(), rt_handle.clone());
+
+    // Start live Wayland screencopy + H.264 VAAPI/x264 display streaming + virtual input.
+    display_stream::spawn(core.clone(), rt_handle.clone());
+    wl_input::spawn(core.clone(), rt_handle.clone());
+    v4l_camera::spawn(core.clone(), rt_handle.clone());
+    mpris_media::spawn(core.clone(), rt_handle.clone());
 
     // Start LAN mDNS (_anchor._udp) + USB tether UDP 5028 discovery.
     core.system.push_log(format!(
@@ -205,55 +341,16 @@ fn main() {
         });
     }
 
-    // Pop real Linux desktop notifications (with app icon PNG) when phone notifications arrive.
-    {
-        let mut notif_rx = core.notifications.watch();
-        let icon_dir = std::env::temp_dir().join("anchor-notif-icons");
-        let _ = fs::create_dir_all(&icon_dir);
-        rt.spawn(async move {
-            let mut last_seen_id = 0u64;
-            while notif_rx.changed().await.is_ok() {
-                let latest = notif_rx.borrow().first().cloned();
-                if let Some(item) = latest
-                    && item.id > last_seen_id
-                {
-                    last_seen_id = item.id;
-                    let mut n = notify_rust::Notification::new();
-                    n.appname(&item.app_name)
-                        .summary(&item.title)
-                        .body(&item.body);
-                    if !item.app_icon_png.is_empty() {
-                        let safe_id: String = item
-                            .app_id
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect();
-                        let icon_path = icon_dir.join(format!("{safe_id}.png"));
-                        if fs::write(&icon_path, &item.app_icon_png).is_ok() {
-                            n.icon(&icon_path.to_string_lossy());
-                        }
-                    }
-                    let _ = n.show();
-                }
-            }
-        });
-    }
+    // Bidirectional Linux desktop notifications (Phone -> notify-rust, Desktop dbus-monitor -> Phone).
+    desktop_notifications::spawn(core.clone(), rt_handle.clone());
 
     // Spawn native Linux Wayland StatusNotifierItem system tray icon.
-    let tray_slot: Arc<tokio::sync::Mutex<Option<tray::TrayHandle>>> =
-        Arc::new(tokio::sync::Mutex::new(None));
+    let (tray_ready_tx, mut tray_ready_rx) = tokio::sync::oneshot::channel();
     {
-        let tray_slot = tray_slot.clone();
         let tray_tx = cmd_tx.clone();
         rt.spawn(async move {
             let handle = tray::spawn_tray(tray_tx).await;
-            *tray_slot.lock().await = Some(handle);
+            let _ = tray_ready_tx.send(handle);
         });
     }
 
@@ -333,7 +430,7 @@ fn main() {
 
     // Cleanly tear down the system tray and single-instance socket before exiting.
     rt.block_on(async move {
-        if let Some(handle) = tray_slot.lock().await.take() {
+        if let Ok(handle) = tray_ready_rx.try_recv() {
             handle.shutdown().await;
         }
     });

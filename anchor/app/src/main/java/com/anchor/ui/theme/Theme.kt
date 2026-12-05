@@ -2,6 +2,7 @@ package com.anchor.ui.theme
 
 import android.app.Activity
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
@@ -12,7 +13,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 
-private val AnchorV2ColorScheme = darkColorScheme(
+private fun buildActiveColorScheme(): ColorScheme = darkColorScheme(
     primary = AnchorSky,
     onPrimary = NordDark0,
     primaryContainer = NordDark2,
@@ -65,14 +66,16 @@ fun AnchorTheme(
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val colorScheme = buildActiveColorScheme()
+    val statusBarBg = NordDark0
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as Activity).window
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
             @Suppress("DEPRECATION")
-            window.statusBarColor = NordDark0.toArgb()
+            window.statusBarColor = statusBarBg.toArgb()
             @Suppress("DEPRECATION")
-            window.navigationBarColor = NordDark0.toArgb()
+            window.navigationBarColor = statusBarBg.toArgb()
             val insetsController = WindowCompat.getInsetsController(window, view)
             insetsController.isAppearanceLightStatusBars = false
             insetsController.isAppearanceLightNavigationBars = false
@@ -80,7 +83,7 @@ fun AnchorTheme(
     }
 
     MaterialTheme(
-        colorScheme = AnchorV2ColorScheme,
+        colorScheme = colorScheme,
         shapes = AnchorV2Shapes,
         typography = Typography,
         content = content,

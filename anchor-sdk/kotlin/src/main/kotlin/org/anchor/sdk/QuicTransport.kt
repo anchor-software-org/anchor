@@ -122,6 +122,14 @@ class MsQuicTransport : QuicTransport {
      * platform adapter the same ordering guarantees for a stream's writes. */
     private val nativeLock = Any()
 
+    internal constructor(acceptedHandle: Long) {
+        require(acceptedHandle != 0L) { "acceptedHandle must not be zero" }
+        loaded = true
+        handle = acceptedHandle
+    }
+
+    constructor()
+
     override fun connect(request: QuicConnectRequest) {
         synchronized(nativeLock) {
             ensureLoaded()
@@ -238,6 +246,85 @@ class MsQuicTransport : QuicTransport {
 
     private companion object {
         const val METRICS_FIELD_COUNT = 11
+        @Volatile private var loaded = false
+    }
+}
+
+/**
+ * Android's native MsQuic server listener for symmetric peer-to-peer
+ * connections (e.g. desktop dialing phone on UDP 5027).
+ */
+class MsQuicListener : QuicListener {
+    private var handle = 0L
+    private val nativeLock = Any()
+
+    override fun listen(request: QuicListenRequest) {
+        synchronized(nativeLock) {
+            ensureLoaded()
+            check(handle == 0L) { "listener is already started" }
+            handle = nativeCreate(
+                request.bindHost,
+                request.port,
+                request.localIdentity.certificatePemPath,
+                request.localIdentity.privateKeyPemPath,
+            )
+            check(handle != 0L) { "MsQuic could not start a listener on ${request.bindHost}:${request.port}" }
+        }
+    }
+
+    override fun localPort(): Int = synchronized(nativeLock) {
+        nativeLocalPort(requireHandle())
+    }
+
+    override fun accept(): AcceptedQuicConnection? = synchronized(nativeLock) {
+        val current = handle
+        if (current == 0L) return null
+        val accepted = nativePollAccepted(current) ?: return null
+        AcceptedQuicConnection(
+            transport = MsQuicTransport(accepted.handle),
+            peerCertificateDer = accepted.peerCertificateDer,
+            controlStreamId = accepted.controlStreamId,
+        )
+    }
+
+    override fun close() {
+        synchronized(nativeLock) {
+            if (handle != 0L) nativeClose(handle)
+            handle = 0L
+        }
+    }
+
+    private fun requireHandle(): Long = checkNotNull(handle.takeIf { it != 0L }) { "listener is not started" }
+
+    private fun ensureLoaded() {
+        if (!loaded) {
+            synchronized(MsQuicListener::class.java) {
+                if (!loaded) {
+                    MsQuicRuntime.libraryVersion()
+                    loaded = true
+                }
+            }
+        }
+    }
+
+    /** Constructed from JNI in `MsQuicListener_nativePollAccepted`. */
+    class NativeAccepted(
+        val handle: Long,
+        val peerCertificateDer: ByteArray,
+        val controlStreamId: Long,
+    )
+
+    private external fun nativeCreate(
+        bindHost: String,
+        port: Int,
+        certificatePemPath: String,
+        privateKeyPemPath: String,
+    ): Long
+    private external fun nativeLocalPort(handle: Long): Int
+    private external fun nativePollAccepted(handle: Long): NativeAccepted?
+    private external fun nativeClose(handle: Long)
+
+    private companion object {
         @Volatile private var loaded = false
     }
 }
