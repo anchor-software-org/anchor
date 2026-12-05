@@ -445,7 +445,7 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
             // Exit button — always visible in fullscreen
             FilledIconButton(
                 onClick = { isFullscreen = false },
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(0.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(
                     containerColor = CharcoalBlack.copy(alpha = 0.72f),
                     contentColor = PureWhite
@@ -631,7 +631,7 @@ private fun DrawerContentLayout(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(12.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(DarkGray.copy(alpha = 0.5f))
                     .clickable { onNavigate(Screen.Main) }
                     .padding(14.dp),
@@ -640,7 +640,7 @@ private fun DrawerContentLayout(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(0.dp))
                         .background(DeepOcean),
                     contentAlignment = Alignment.Center
                 ) {
@@ -662,7 +662,7 @@ private fun DrawerContentLayout(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(12.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(DarkGray.copy(alpha = 0.5f))
                     .clickable { onNavigate(Screen.Main) }
                     .padding(14.dp),
@@ -671,7 +671,7 @@ private fun DrawerContentLayout(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(0.dp))
                         .background(CoralRed40.copy(alpha = 0.3f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -760,7 +760,7 @@ private fun DrawerItemContent(
         Box(
             modifier = Modifier
                 .size(30.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(RoundedCornerShape(0.dp))
                 .background(DarkGray.copy(alpha = 0.5f)),
             contentAlignment = Alignment.Center
         ) {
@@ -916,7 +916,7 @@ private fun StreamControls(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray.copy(alpha = 0.4f))
             .padding(horizontal = 18.dp, vertical = 16.dp)
     ) {
@@ -924,7 +924,7 @@ private fun StreamControls(
             Box(
                 modifier = Modifier
                     .size(36.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(AnchorBlue40.copy(alpha = 0.15f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -998,7 +998,7 @@ private fun StreamControls(
                         onClick = { onSelectDisplay(idx) },
                         colors = ButtonDefaults.textButtonColors(contentColor = AnchorGray),
                         modifier = Modifier
-                            .background(DarkGray, RoundedCornerShape(6.dp))
+                            .background(DarkGray, RoundedCornerShape(0.dp))
                             .padding(horizontal = 2.dp)
                     ) {
                         Text("${d.name} (${d.width}x${d.height})", fontSize = 10.sp, color = if (sel) OffWhite else AnchorGray)
@@ -1073,7 +1073,7 @@ private fun DisconnectedMainPanel(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(0.dp))
                         .background(DarkGray.copy(alpha = 0.4f))
                         .padding(14.dp)
                 ) {
@@ -1121,7 +1121,7 @@ private fun DisconnectedMainPanel(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(DarkGray.copy(alpha = 0.4f))
                     .padding(14.dp)
             ) {
@@ -1189,7 +1189,7 @@ private fun DisconnectedMainPanel(
                     Button(
                         onClick = onConnect,
                         enabled = !connecting && !isBlank && isValid,
-                        shape = RoundedCornerShape(6.dp),
+                        shape = RoundedCornerShape(0.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
@@ -1257,7 +1257,7 @@ private fun DeviceSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray.copy(alpha = 0.4f))
             .padding(vertical = 4.dp)
     ) {
@@ -1308,7 +1308,7 @@ private fun DeviceRow(
             Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(AnchorBlue40.copy(alpha = 0.2f))
                     .padding(horizontal = 6.dp, vertical = 1.dp)
             ) {
@@ -1333,7 +1333,7 @@ private fun DeviceRow(
 private fun StatCard(value: String, label: String, color: Color, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray.copy(alpha = 0.4f))
             .padding(vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -1373,8 +1373,8 @@ private fun SideboatScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(12.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .border(1.dp, DarkGray, RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
+                    .border(1.dp, DarkGray, RoundedCornerShape(0.dp))
                     .background(CharcoalBlack)
             ) {
                 VideoSurface(
@@ -1389,7 +1389,7 @@ private fun SideboatScreen(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 12.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(0.dp))
                             .background(AnchorBlue40.copy(alpha = 0.15f))
                             .padding(horizontal = 16.dp, vertical = 6.dp)
                     ) {
@@ -1478,7 +1478,7 @@ fun AnchorTopBar(connectionState: com.anchor.data.ConnectionState, onMenuClick: 
                     containerColor = DarkGray,
                     contentColor = OffWhite
                 ),
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(0.dp),
                 modifier = Modifier.height(32.dp),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 12.dp, vertical = 0.dp)
             ) {
@@ -1572,7 +1572,7 @@ private fun MediaPermissionCallout(onGrant: () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = DeepOcean.copy(alpha = 0.4f)),
-        shape = RoundedCornerShape(12.dp)
+        shape = RoundedCornerShape(0.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Text(
@@ -1609,7 +1609,7 @@ private fun PlaybackCard(
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = DarkGray.copy(alpha = 0.35f)),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(0.dp)
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 32.dp),
@@ -1633,7 +1633,7 @@ private fun PlaybackCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = DarkGray.copy(alpha = 0.5f)),
-        shape = RoundedCornerShape(16.dp)
+        shape = RoundedCornerShape(0.dp)
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
             // App chip (top-right)
@@ -1641,7 +1641,7 @@ private fun PlaybackCard(
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Spacer(Modifier.weight(1f))
                     Surface(
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(0.dp),
                         color = DeepOcean.copy(alpha = 0.6f)
                     ) {
                         Text(
@@ -1701,7 +1701,7 @@ private fun PlaybackCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(4.dp)
-                        .clip(RoundedCornerShape(2.dp)),
+                        .clip(RoundedCornerShape(0.dp)),
                     color = accent,
                     trackColor = DarkGray
                 )
@@ -2109,7 +2109,7 @@ fun SettingsScreen(
                                         containerColor = DarkGray,
                                         contentColor = OffWhite
                                     ),
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RoundedCornerShape(0.dp),
                                     contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 6.dp)
                                 ) { Text("Unpair", fontSize = 13.sp) }
                             }
@@ -2840,7 +2840,7 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
                     .align(Alignment.TopEnd)
                     .padding(top = 68.dp, end = 16.dp, start = 16.dp)
                     .widthIn(max = 320.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(Color.Black.copy(alpha = 0.92f))
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -2861,7 +2861,7 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
                         val selected = streamFps == f
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(0.dp))
                                 .background(if (selected) AnchorBlue40 else Color.White.copy(alpha = 0.08f))
                                 .clickable {
                                     viewModel.cameraPlugin.setStreamParamsFromUi(
@@ -3287,8 +3287,8 @@ private fun SideboatPreview() {
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(12.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .border(1.dp, DarkGray, RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
+                    .border(1.dp, DarkGray, RoundedCornerShape(0.dp))
                     .background(CharcoalBlack)
             ) {
                 Box(
@@ -3304,7 +3304,7 @@ private fun SideboatPreview() {
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(12.dp)
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(RoundedCornerShape(0.dp))
                         .background(Color.Black.copy(alpha = 0.5f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 )
@@ -3313,7 +3313,7 @@ private fun SideboatPreview() {
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 12.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(0.dp))
                         .background(AnchorBlue40.copy(alpha = 0.15f))
                         .padding(horizontal = 16.dp, vertical = 6.dp)
                 ) {
@@ -3384,7 +3384,7 @@ private fun SideboatFullscreenPreview() {
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(16.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(Color.Black.copy(alpha = 0.5f))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             )
@@ -3394,7 +3394,7 @@ private fun SideboatFullscreenPreview() {
                     .align(Alignment.TopStart)
                     .padding(16.dp)
                     .size(38.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(CharcoalBlack.copy(alpha = 0.72f)),
                 contentAlignment = Alignment.Center
             ) {

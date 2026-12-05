@@ -105,7 +105,7 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray.copy(alpha = 0.5f))
             .clickable(onClick = onClick)
             .padding(14.dp),
@@ -115,7 +115,7 @@ private fun CommandCard(cmd: CommandEntry, onClick: () -> Unit) {
             Box(
                 modifier = Modifier
                     .size(32.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(DeepOcean),
                 contentAlignment = Alignment.Center
             ) {

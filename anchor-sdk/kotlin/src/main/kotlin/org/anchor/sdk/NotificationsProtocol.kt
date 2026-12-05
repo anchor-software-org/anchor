@@ -53,6 +53,7 @@ object NotificationsProtocol {
         title: String,
         body: String,
         postedAtUnixMs: Long,
+        appIconPng: ByteArray = ByteArray(0),
     ): ByteArray = NotificationPosted.newBuilder()
         .setNotificationId(notificationId)
         .setApplicationId(applicationId)
@@ -60,6 +61,11 @@ object NotificationsProtocol {
         .setTitle(title)
         .setBody(body)
         .setPostedAtUnixMs(postedAtUnixMs)
+        .apply {
+            if (appIconPng.isNotEmpty() && appIconPng.size <= 65_536) {
+                setAppIconPng(com.google.protobuf.ByteString.copyFrom(appIconPng))
+            }
+        }
         .build()
         .toByteArray()
     fun decodePosted(bytes: ByteArray): Posted = NotificationPosted.parseFrom(bytes).let {

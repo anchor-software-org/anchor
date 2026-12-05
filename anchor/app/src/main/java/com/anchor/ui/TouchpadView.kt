@@ -337,7 +337,7 @@ fun TouchpadSurface(
 fun ModKey(label: String, active: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(if (active) AnchorBlue40.copy(alpha = 0.35f) else DarkGray)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp)
@@ -357,7 +357,7 @@ fun ModKey(label: String, active: Boolean, onClick: () -> Unit) {
 fun QuickKey(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp)

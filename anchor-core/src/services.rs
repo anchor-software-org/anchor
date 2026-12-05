@@ -697,10 +697,12 @@ impl Default for CameraHandle {
 pub struct NotificationItem {
     pub id: u64,
     pub source_peer: PeerId,
+    pub app_id: String,
     pub app_name: String,
     pub title: String,
     pub body: String,
     pub timestamp_ms: u64,
+    pub app_icon_png: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -768,10 +770,16 @@ impl NotificationsHandle {
                             let item = NotificationItem {
                                 id: ids.next(),
                                 source_peer: peer,
+                                app_id: posted.application_id,
                                 app_name: posted.application_name,
                                 title: posted.title,
                                 body: posted.body,
                                 timestamp_ms: posted.posted_at_unix_ms,
+                                app_icon_png: if posted.app_icon_png.len() <= 65_536 {
+                                    posted.app_icon_png
+                                } else {
+                                    Vec::new()
+                                },
                             };
                             ev_tx.send_modify(|list| {
                                 list.insert(0, item);
@@ -850,6 +858,7 @@ impl NotificationsHandle {
                 body: body.into(),
                 posted_at_unix_ms: 0,
                 actions: vec![],
+                app_icon_png: vec![],
             },
         );
         session

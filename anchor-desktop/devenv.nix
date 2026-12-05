@@ -24,6 +24,7 @@
     freetype
     ibm-plex
     wayland
+    wl-clipboard
     xorg.libxcb
     libxkbcommon
     libdrm

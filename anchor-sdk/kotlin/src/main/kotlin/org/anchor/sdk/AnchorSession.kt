@@ -157,6 +157,14 @@ class AnchorSession private constructor(
                     )
                     return AnchorCapability(this, sessionId, advertisement.recordTypeUrlsList, advertisement.supportsDatagrams)
                 } else deferred.addLast(event)
+                is AnchorSessionEvent.SessionClosed -> {
+                    restoreEvents(deferred)
+                    throw AnchorSessionException("session closed while opening $capabilityName (reason=${event.reasonValue})")
+                }
+                is AnchorSessionEvent.ProtocolError -> if (event.responseTo == requestId) {
+                    restoreEvents(deferred)
+                    throw AnchorSessionException("peer rejected $capabilityName: ${event.message}")
+                } else deferred.addLast(event)
                 else -> deferred.addLast(event)
             }
         }
@@ -648,6 +656,16 @@ class AnchorCapability internal constructor(
                 is AnchorSessionEvent.DatagramFlowOpened -> if (event.responseTo == requestId && event.flowId == flowId) {
                     session.restoreEvents(deferred)
                     return AnchorDatagramFlow(session, flowId)
+                } else deferred.addLast(event)
+                is AnchorSessionEvent.SessionClosed -> {
+                    session.unregisterDatagramFlow(flowId)
+                    session.restoreEvents(deferred)
+                    throw AnchorSessionException("session closed while opening datagram flow (reason=${event.reasonValue})")
+                }
+                is AnchorSessionEvent.ProtocolError -> if (event.responseTo == requestId) {
+                    session.unregisterDatagramFlow(flowId)
+                    session.restoreEvents(deferred)
+                    throw AnchorSessionException("peer rejected datagram flow: ${event.message}")
                 } else deferred.addLast(event)
                 else -> deferred.addLast(event)
             }

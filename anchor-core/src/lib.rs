@@ -84,9 +84,11 @@ impl AnchorCore {
         let system = SystemHandle::new(environment);
 
         // Stream peer lifecycle events straight into `system.logs` so the Logs
-        // page always reflects live AnchorCore activity.
+        // page always reflects live AnchorCore activity, and approve
+        // `org.anchor.device@1` / `org.anchor.camera@1` capability opens.
         let mut log_events = peers.subscribe();
         let log_system = system.clone();
+        let cap_peers = peers.clone();
         tokio::spawn(async move {
             loop {
                 match log_events.recv().await {
@@ -111,6 +113,88 @@ impl AnchorCore {
                     }
                     Ok(PeerEvent::PairingRequested(req)) => {
                         log_system.push_log(format!("pairing request from {}", req.display_name));
+                    }
+                    Ok(PeerEvent::SessionEvent {
+                        peer,
+                        generation,
+                        event:
+                            anchor_sdk::SessionEvent::CapabilityOpenRequested {
+                                request_id,
+                                capability_session_id,
+                                endpoint_id,
+                                capability_name,
+                                capability_major,
+                            },
+                    }) => {
+                        log_system.push_log(format!(
+                            "peer {:02x}{:02x}… opened {capability_name}@{capability_major} (session={capability_session_id})",
+                            peer.0[0], peer.0[1]
+                        ));
+                        let is_dev_or_cam = (capability_name == anchor_sdk::device::CAPABILITY_NAME
+                            && capability_major == anchor_sdk::device::CAPABILITY_MAJOR)
+                            || (capability_name == anchor_sdk::camera::CAPABILITY_NAME
+                                && capability_major == anchor_sdk::camera::CAPABILITY_MAJOR);
+                        if is_dev_or_cam
+                            && let Ok(Some((cur_gen, session))) = cap_peers
+                                .session_for(peer, anchor_sdk::LinkPreference::Fastest)
+                                .await
+                            && cur_gen == generation
+                        {
+                            let _ = session
+                                .accept_capability_open(
+                                    request_id,
+                                    capability_session_id,
+                                    &endpoint_id,
+                                    &capability_name,
+                                    capability_major,
+                                )
+                                .await;
+                        }
+                    }
+                    Ok(PeerEvent::SessionEvent {
+                        peer,
+                        event:
+                            anchor_sdk::SessionEvent::CapabilityRecord { type_url, payload, .. },
+                        ..
+                    }) => {
+                        let short_type = type_url.rsplit('.').next().unwrap_or(&type_url);
+                        log_system.push_log(format!(
+                            "peer {:02x}{:02x}… record {short_type} ({} B)",
+                            peer.0[0],
+                            peer.0[1],
+                            payload.len()
+                        ));
+                    }
+                    Ok(PeerEvent::SessionEvent {
+                        peer,
+                        generation,
+                        event:
+                            anchor_sdk::SessionEvent::DatagramFlowOpenRequested {
+                                request_id,
+                                flow_id,
+                                ..
+                            },
+                    }) => {
+                        if let Ok(Some((cur_gen, session))) = cap_peers
+                            .session_for(peer, anchor_sdk::LinkPreference::Fastest)
+                            .await
+                            && cur_gen == generation
+                        {
+                            let _ = session.accept_datagram_flow_open(request_id, flow_id).await;
+                        }
+                    }
+                    Ok(PeerEvent::SessionEvent {
+                        peer,
+                        generation,
+                        event: anchor_sdk::SessionEvent::Ping { request_id, nonce },
+                    }) => {
+                        if let Ok(Some((cur_gen, session))) = cap_peers
+                            .session_for(peer, anchor_sdk::LinkPreference::Fastest)
+                            .await
+                            && cur_gen == generation
+                        {
+                            let _ = session.pong(request_id, nonce).await;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}

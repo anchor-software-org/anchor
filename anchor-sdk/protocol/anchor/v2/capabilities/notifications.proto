@@ -16,6 +16,8 @@ message NotificationPosted {
   string body = 5;
   uint64 posted_at_unix_ms = 6;
   repeated NotificationAction actions = 7;
+  // Optional bounded PNG app icon (<= 64 KiB) supplied by the source device.
+  bytes app_icon_png = 8;
 }
 
 message NotificationAction {

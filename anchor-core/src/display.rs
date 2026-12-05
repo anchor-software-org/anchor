@@ -286,9 +286,11 @@ async fn run_display_actor(
                     continue;
                 };
                 let peer_snap = peers.peer(peer);
-                let supports_screen = peer_snap.is_some_and(|p| {
-                    p.has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
-                });
+                let has_inbound_screen = open_outbound.contains_key(&(peer, session_gen));
+                let supports_screen = has_inbound_screen
+                    || peer_snap.is_some_and(|p| {
+                        p.has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
+                    });
                 if !supports_screen {
                     let _ = reply.send(Err(DisplayError::CapabilityUnavailable));
                     continue;
@@ -420,8 +422,7 @@ async fn run_display_actor(
                     if let Ok(Some((cur_gen, session))) =
                         peers.session_for(peer, LinkPreference::QuicOnly).await
                         && cur_gen == generation
-                    {
-                        let _ = session
+                        && session
                             .accept_capability_open(
                                 request_id,
                                 capability_session_id,
@@ -429,7 +430,12 @@ async fn run_display_actor(
                                 &capability_name,
                                 capability_major,
                             )
-                            .await;
+                            .await
+                            .is_ok()
+                    {
+                        open_outbound
+                            .entry((peer, generation))
+                            .or_insert(capability_session_id);
                     }
                 }
                 SessionEvent::CapabilityRecord {

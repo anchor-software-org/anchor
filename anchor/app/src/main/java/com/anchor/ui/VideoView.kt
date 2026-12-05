@@ -75,7 +75,7 @@ fun VideoSurface(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(if (isFullscreen) 16.dp else 12.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .clip(RoundedCornerShape(0.dp))
                     .background(Color.Black.copy(alpha = 0.5f))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             )

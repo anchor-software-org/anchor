@@ -104,7 +104,7 @@ private fun ClipboardScreenContent(
                             .widthIn(min = 180.dp, max = 260.dp)
                             .height(46.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AnchorBlue40),
-                        shape = RoundedCornerShape(6.dp)
+                        shape = RoundedCornerShape(0.dp)
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.Send,
@@ -257,7 +257,7 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 200.dp)
-                    .clip(RoundedCornerShape(4.dp)),
+                    .clip(RoundedCornerShape(0.dp)),
                 contentScale = ContentScale.FillWidth
             )
         } else if (entry.text != null) {

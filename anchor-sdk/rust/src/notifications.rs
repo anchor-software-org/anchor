@@ -65,6 +65,7 @@ mod tests {
             body: "World".into(),
             posted_at_unix_ms: 42,
             actions: vec![],
+            app_icon_png: vec![],
         };
         let decoded = decode_posted(&encode_posted(message.clone())).unwrap();
         assert_eq!(decoded, message);

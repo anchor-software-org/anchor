@@ -37,6 +37,11 @@ pub fn sky_hover() -> Rgba {
     rgb(0x73aef0)
 }
 
+/// Connected status green (matches Taskias Nord `--green`).
+pub fn green() -> Rgba {
+    rgb(0xa3be8c)
+}
+
 /// Primary text (matches Taskias `--light2`).
 pub fn splash() -> Rgba {
     rgb(0xeceff4)

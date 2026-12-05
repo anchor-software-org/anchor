@@ -6,15 +6,15 @@ use anchor_core::{
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, PeerEndpoint, PeerId, PeersHandle,
-    SessionIdentity, TrustedPeer, camera, clipboard, commands, files, media, notifications,
-    screen, sms, v2,
+    SessionIdentity, TrustedPeer, camera, clipboard, commands, device, files, input, media,
+    notifications, screen, sms, v2,
 };
 use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, px, size};
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
 
 use anchor::{
-    platform::{discovery, sway::SwayOutputBackend},
+    platform::{clipboard as wl_clipboard, discovery, sway::SwayOutputBackend},
     ui::AnchorApp,
 };
 
@@ -85,7 +85,10 @@ fn main() {
                     endpoints: vec![v2::EndpointAdvertisement {
                         endpoint_id: "io.anchor.desktop".into(),
                         capabilities: vec![
+                            device::advertisement(),
                             screen::advertisement(),
+                            input::advertisement(),
+                            camera::advertisement(),
                             clipboard::advertisement(),
                             files::advertisement(),
                             notifications::advertisement(),
@@ -138,7 +141,14 @@ fn main() {
         });
     }
 
+    // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy).
+    wl_clipboard::spawn_incoming_bridge(core.clipboard.clone(), rt_handle.clone());
+
     // Start LAN mDNS (_anchor._udp) + USB tether UDP 5028 discovery.
+    core.system.push_log(format!(
+        "listening on {} (anchor/2, mDNS _anchor._udp, USB probe :5028)",
+        core.peers.local_addr()
+    ));
     discovery::start(
         discovery::DiscoveryConfig {
             node_id,
@@ -157,6 +167,40 @@ fn main() {
         });
     }
 
+    // Pop real Linux desktop notifications (with app icon PNG) when phone notifications arrive.
+    {
+        let mut notif_rx = core.notifications.watch();
+        let icon_dir = std::env::temp_dir().join("anchor-notif-icons");
+        let _ = fs::create_dir_all(&icon_dir);
+        rt.spawn(async move {
+            let mut last_seen_id = 0u64;
+            while notif_rx.changed().await.is_ok() {
+                let latest = notif_rx.borrow().first().cloned();
+                if let Some(item) = latest
+                    && item.id > last_seen_id
+                {
+                    last_seen_id = item.id;
+                    let mut n = notify_rust::Notification::new();
+                    n.appname(&item.app_name)
+                        .summary(&item.title)
+                        .body(&item.body);
+                    if !item.app_icon_png.is_empty() {
+                        let safe_id: String = item
+                            .app_id
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' { c } else { '_' })
+                            .collect();
+                        let icon_path = icon_dir.join(format!("{safe_id}.png"));
+                        if fs::write(&icon_path, &item.app_icon_png).is_ok() {
+                            n.icon(&icon_path.to_string_lossy());
+                        }
+                    }
+                    let _ = n.show();
+                }
+            }
+        });
+    }
+
     Application::new().run(move |cx| {
         load_bundled_fonts(cx);
         let bounds = Bounds::centered(None, size(px(980.0), px(660.0)), cx);
@@ -165,9 +209,18 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(gpui::WindowDecorations::Server),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Anchor".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("anchor".into()),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx)),
+            move |window, cx| {
+                window.set_window_title("Anchor");
+                cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx))
+            },
         )
         .expect("open Anchor GPUI window");
     });
@@ -292,10 +345,12 @@ async fn spawn_demo_peers(core: AnchorCore, host_id: PeerId, host_fp: [u8; 32]) 
     core.notifications.push(NotificationItem {
         id: 1,
         source_peer: PeerId([0xA1; 32]),
+        app_id: "org.thoughtcrime.securesms".into(),
         app_name: "Signal".into(),
         title: "Alex".into(),
         body: "Are we still on for 7?".into(),
         timestamp_ms: 0,
+        app_icon_png: vec![],
     });
     let _ = core
         .clipboard

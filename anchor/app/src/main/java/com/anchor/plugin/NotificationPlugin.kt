@@ -69,6 +69,12 @@ class NotificationPlugin(
             val sdk = sdkCapability
             if (sdk != null) {
                 val postedAt = System.currentTimeMillis()
+                val iconBytes = if (!iconBase64.isNullOrBlank()) {
+                    runCatching { android.util.Base64.decode(iconBase64, android.util.Base64.DEFAULT) }
+                        .getOrDefault(ByteArray(0))
+                } else {
+                    ByteArray(0)
+                }
                 val posted = NotificationsProtocol.encodePosted(
                     notificationId = "android:${pkg}:${postedAt}",
                     applicationId = pkg,
@@ -76,6 +82,7 @@ class NotificationPlugin(
                     title = title,
                     body = body,
                     postedAtUnixMs = postedAt,
+                    appIconPng = iconBytes,
                 )
                 sdkScope?.launch(Dispatchers.IO) {
                     runCatching {

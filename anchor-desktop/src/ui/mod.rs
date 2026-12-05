@@ -47,6 +47,21 @@ impl PeerTab {
     }
 
     fn available_for(peer: &PeerSnapshot) -> Vec<PeerTab> {
+        // If a peer advertises explicit endpoints (v2 symmetric peer), filter
+        // tabs strictly by its advertised capabilities. If it sends an empty
+        // endpoint list (Android client that opens capabilities on desktop),
+        // expose the standard interactive tabs once connected.
+        if peer.endpoints.is_empty() {
+            return vec![
+                PeerTab::Overview,
+                PeerTab::Display,
+                PeerTab::Files,
+                PeerTab::Messages,
+                PeerTab::Camera,
+                PeerTab::Media,
+                PeerTab::Commands,
+            ];
+        }
         let mut tabs = vec![PeerTab::Overview];
         if peer.has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR) {
             tabs.push(PeerTab::Display);
@@ -142,6 +157,10 @@ impl AnchorApp {
         let mut files_watch = core.files.watch();
         let mut system_watch = core.system.watch();
         let mut camera_watch = core.camera.watch();
+        let mut notif_watch = core.notifications.watch();
+        let mut sms_watch = core.sms.watch();
+        let mut media_watch = core.media.watch();
+        let mut commands_watch = core.commands.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
@@ -161,6 +180,10 @@ impl AnchorApp {
                     res = files_watch.changed() => { if res.is_err() { break; } None },
                     res = system_watch.changed() => { if res.is_err() { break; } None },
                     res = camera_watch.changed() => { if res.is_err() { break; } None },
+                    res = notif_watch.changed() => { if res.is_err() { break; } None },
+                    res = sms_watch.changed() => { if res.is_err() { break; } None },
+                    res = media_watch.changed() => { if res.is_err() { break; } None },
+                    res = commands_watch.changed() => { if res.is_err() { break; } None },
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
@@ -406,7 +429,6 @@ impl AnchorApp {
                             .id("open-palette-top")
                             .px(px(6.0))
                             .py(px(2.0))
-                            .rounded(px(3.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -486,26 +508,13 @@ impl AnchorApp {
                             }))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded(px(99.0))
-                                            .bg(if online { theme::sky() } else { theme::rock() }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(if selected || online {
-                                                theme::splash()
-                                            } else {
-                                                theme::rock_highlight()
-                                            })
-                                            .child(peer.display_name.clone()),
-                                    ),
+                                    .text_size(px(13.0))
+                                    .text_color(if selected || online {
+                                        theme::splash()
+                                    } else {
+                                        theme::rock_highlight()
+                                    })
+                                    .child(peer.display_name.clone()),
                             )
                             .child(
                                 div()
@@ -835,12 +844,62 @@ impl AnchorApp {
                                     ),
                                 )
                             }))
-                            .children(notifs.into_iter().take(8).map(|n| {
-                                list_row(
-                                    format!("{} — {}", n.app_name, n.title),
-                                    n.body,
-                                    None,
-                                )
+                            .children(notifs.into_iter().take(12).map(|n| {
+                                let icon_el = if !n.app_icon_png.is_empty() {
+                                    let img_data = std::sync::Arc::new(gpui::Image::from_bytes(
+                                        gpui::ImageFormat::Png,
+                                        n.app_icon_png,
+                                    ));
+                                    Some(
+                                        gpui::img(img_data)
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .flex_none()
+                                            .into_any_element(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                div()
+                                    .min_h(px(38.0))
+                                    .px(px(6.0))
+                                    .py(px(6.0))
+                                    .border_b_1()
+                                    .border_color(theme::border())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .hover(|s| s.bg(theme::surface()))
+                                    .children(icon_el)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme::splash())
+                                                    .child(format!("{} — {}", n.app_name, n.title)),
+                                            )
+                                            .when(!n.body.is_empty(), |el| {
+                                                let body = if n.body.chars().count() > 140 {
+                                                    let truncated: String =
+                                                        n.body.chars().take(140).collect();
+                                                    format!("{truncated}…")
+                                                } else {
+                                                    n.body
+                                                };
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme::rock_highlight())
+                                                        .child(body),
+                                                )
+                                            }),
+                                    )
                             })),
                     )
                     .into_any_element()
@@ -1027,10 +1086,9 @@ impl AnchorApp {
                         .into_any_element()
                 } else {
                     div()
-                        .border_t_1()
-                        .border_color(theme::border())
                         .flex()
                         .flex_col()
+                        .gap(px(8.0))
                         .children(peers.into_iter().map(|peer| {
                             let id = peer.id;
                             let connected =
@@ -1052,10 +1110,35 @@ impl AnchorApp {
                                 format!("{links} · {caps_count} caps")
                             };
                             let peer_for_open = peer.clone();
-                            list_row(
-                                peer.display_name.clone(),
-                                meta,
-                                Some(
+                            div()
+                                .px(px(14.0))
+                                .py(px(12.0))
+                                .when(connected, |el| el.border_2().border_color(theme::green()))
+                                .when(!connected, |el| el.border_1().border_color(theme::border()))
+                                .bg(theme::surface())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .text_color(theme::splash())
+                                                .child(peer.display_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme::rock_highlight())
+                                                .child(meta),
+                                        ),
+                                )
+                                .child(
                                     div()
                                         .flex()
                                         .items_center()
@@ -1128,10 +1211,8 @@ impl AnchorApp {
                                                     });
                                                 },
                                             )),
-                                        )
-                                        .into_any_element(),
-                                ),
-                            )
+                                        ),
+                                )
                         }))
                         .into_any_element()
                 }
@@ -1221,6 +1302,41 @@ impl AnchorApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
+                                    .child(
+                                        primary_btn("g-clip-send-local", "Send desktop clipboard")
+                                            .on_click(cx.listener({
+                                                let targets = targets.clone();
+                                                move |this, _, _, _| {
+                                                    let tgts = if targets.is_empty() {
+                                                        this.core
+                                                            .peers
+                                                            .peers()
+                                                            .into_iter()
+                                                            .filter(|p| {
+                                                                matches!(
+                                                                    p.connection,
+                                                                    PeerConnectionState::Connected { .. }
+                                                                )
+                                                            })
+                                                            .map(|p| p.id)
+                                                            .collect()
+                                                    } else {
+                                                        targets.clone()
+                                                    };
+                                                    if tgts.is_empty() {
+                                                        return;
+                                                    }
+                                                    let c = this.core.clipboard.clone();
+                                                    this.rt.spawn(async move {
+                                                        if let Some(text) =
+                                                            crate::platform::clipboard::get_local_clipboard()
+                                                        {
+                                                            let _ = c.send_text(text, &tgts).await;
+                                                        }
+                                                    });
+                                                }
+                                            })),
+                                    )
                                     .child(quiet_btn("g-clip-clear", "Clear history").on_click(
                                         cx.listener(|this, _, _, _| {
                                             let c = this.core.clipboard.clone();
@@ -1257,26 +1373,46 @@ impl AnchorApp {
                                 } else {
                                     "Send"
                                 };
+                                let text_to_copy = item.text.clone();
                                 list_row(
                                     item.text,
                                     origin,
                                     Some(
-                                        quiet_btn(
-                                            SharedString::from(format!("csend-{idx}")),
-                                            send_label,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            if send_targets.is_empty() {
-                                                return;
-                                            }
-                                            let c = this.core.clipboard.clone();
-                                            let t = text_to_send.clone();
-                                            let tgts = send_targets.clone();
-                                            this.rt.spawn(async move {
-                                                let _ = c.send_text(t, &tgts).await;
-                                            });
-                                        }))
-                                        .into_any_element(),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                quiet_btn(
+                                                    SharedString::from(format!("ccopy-{idx}")),
+                                                    "Copy",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let t = text_to_copy.clone();
+                                                    this.rt.spawn(async move {
+                                                        let _ =
+                                                            crate::platform::clipboard::set_local_clipboard(&t);
+                                                    });
+                                                })),
+                                            )
+                                            .child(
+                                                quiet_btn(
+                                                    SharedString::from(format!("csend-{idx}")),
+                                                    send_label,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    if send_targets.is_empty() {
+                                                        return;
+                                                    }
+                                                    let c = this.core.clipboard.clone();
+                                                    let t = text_to_send.clone();
+                                                    let tgts = send_targets.clone();
+                                                    this.rt.spawn(async move {
+                                                        let _ = c.send_text(t, &tgts).await;
+                                                    });
+                                                })),
+                                            )
+                                            .into_any_element(),
                                     ),
                                 )
                             }))
@@ -1598,16 +1734,55 @@ impl AnchorApp {
             GlobalView::System => {
                 let sys = self.core.system.state();
                 div()
-                    .text_size(px(12.5))
-                    .text_color(theme::rock_highlight())
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme::rock_highlight())
+                                    .child(format!(
+                                        "{} · {} (anchor/2) · {} entries",
+                                        sys.env.compositor,
+                                        self.core.peers.local_addr(),
+                                        sys.logs.len()
+                                    )),
+                            )
+                            .child(quiet_btn("clear-logs", "Clear logs").on_click(cx.listener(
+                                |this, _, _, _| {
+                                    this.core.system.clear_logs();
+                                },
+                            ))),
+                    )
                     .child(if sys.logs.is_empty() {
-                        format!(
-                            "Compositor: {} · Listening on {} (anchor/2)",
-                            sys.env.compositor,
-                            self.core.peers.local_addr()
-                        )
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::rock())
+                            .child("Waiting for events…")
+                            .into_any_element()
                     } else {
-                        sys.logs.join("\n")
+                        div()
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .flex_col()
+                            .children(sys.logs.iter().rev().take(40).cloned().map(|line| {
+                                div()
+                                    .py(px(5.0))
+                                    .px(px(6.0))
+                                    .border_b_1()
+                                    .border_color(theme::border())
+                                    .font_family("IBM Plex Mono")
+                                    .text_size(px(11.5))
+                                    .text_color(theme::rock_highlight())
+                                    .child(line)
+                            }))
+                            .into_any_element()
                     })
                     .into_any_element()
             }
@@ -1659,7 +1834,6 @@ impl AnchorApp {
                     .id("palette-modal")
                     .w(px(460.0))
                     .max_h(px(360.0))
-                    .rounded(px(4.0))
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::surface())
@@ -1819,7 +1993,6 @@ fn primary_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gp
         .flex_none()
         .px(px(10.0))
         .py(px(5.0))
-        .rounded(px(3.0))
         .bg(theme::sky())
         .text_size(px(12.5))
         .text_color(theme::ink())
@@ -1834,7 +2007,6 @@ fn quiet_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui
         .flex_none()
         .px(px(8.0))
         .py(px(5.0))
-        .rounded(px(3.0))
         .text_size(px(12.5))
         .text_color(theme::splash_ring())
         .cursor_pointer()
@@ -1860,7 +2032,6 @@ fn seg_btn(
         .flex_none()
         .px(px(8.0))
         .py(px(3.0))
-        .rounded(px(3.0))
         .border_1()
         .border_color(if active { theme::sky() } else { theme::border() })
         .bg(if active {

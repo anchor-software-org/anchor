@@ -357,8 +357,7 @@ async fn run_clipboard_actor(
                     if let Ok(Some((cur_gen, session))) =
                         peers.session_for(peer, LinkPreference::Fastest).await
                         && cur_gen == generation
-                    {
-                        let _ = session
+                        && session
                             .accept_capability_open(
                                 request_id,
                                 capability_session_id,
@@ -366,7 +365,14 @@ async fn run_clipboard_actor(
                                 &capability_name,
                                 capability_major,
                             )
-                            .await;
+                            .await
+                            .is_ok()
+                    {
+                        // Capability sessions are bidirectional: reuse this open
+                        // session for Desktop -> Phone sends as well!
+                        open_outbound
+                            .entry((peer, generation))
+                            .or_insert(capability_session_id);
                     }
                 }
                 SessionEvent::CapabilityRecord {

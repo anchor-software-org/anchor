@@ -161,7 +161,7 @@ private fun FileTile(rec: TransferRecord) {
 
     Column(
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(0.dp))
             .background(DarkGray)
             .clickable { openFile(context, rec.uri, rec.mime) }
     ) {
