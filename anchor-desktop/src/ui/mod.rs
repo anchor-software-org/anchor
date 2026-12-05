@@ -1373,7 +1373,14 @@ impl AnchorApp {
                             .child(t.label())
                     })),
             )
-            .child(self.render_peer_tab_body(peer, tab, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_peer_tab_body(peer, tab, cx)),
+            )
     }
 
     fn render_peer_tab_body(

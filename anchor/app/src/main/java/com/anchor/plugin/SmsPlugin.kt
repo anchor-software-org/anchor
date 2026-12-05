@@ -562,13 +562,16 @@ class SmsPlugin(
         }
     }
 
+    private val contactPhotoCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /**
-     * Look up the contact thumbnail photo for a phone number.
+     * Look up the contact thumbnail photo for a phone number (cached in memory).
      * Returns a base64-encoded JPEG string (~64×64 px), or null if no photo is found.
      */
     private fun lookupContactPhoto(address: String): String? {
         if (address.isBlank()) return null
-        return try {
+        contactPhotoCache[address]?.let { cached -> return cached.ifEmpty { null } }
+        val result = try {
             val lookupUri = android.provider.ContactsContract.PhoneLookup.CONTENT_FILTER_URI
                 .buildUpon()
                 .appendPath(address)
@@ -579,7 +582,10 @@ class SmsPlugin(
                 null, null, null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getLong(0) else null
-            } ?: return null
+            } ?: run {
+                contactPhotoCache[address] = ""
+                return null
+            }
 
             val contactUri = android.content.ContentUris.withAppendedId(
                 android.provider.ContactsContract.Contacts.CONTENT_URI,
@@ -587,11 +593,17 @@ class SmsPlugin(
             )
             val photoStream = android.provider.ContactsContract.Contacts
                 .openContactPhotoInputStream(context.contentResolver, contactUri, false)
-                ?: return null
+                ?: run {
+                    contactPhotoCache[address] = ""
+                    return null
+                }
 
             val bitmap = android.graphics.BitmapFactory.decodeStream(photoStream)
             photoStream.close()
-            if (bitmap == null) return null
+            if (bitmap == null) {
+                contactPhotoCache[address] = ""
+                return null
+            }
             val scaled = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
             val baos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos)
@@ -602,6 +614,8 @@ class SmsPlugin(
             Log.w(TAG, "Contact photo lookup failed for $address: ${e.message}")
             null
         }
+        contactPhotoCache[address] = result ?: ""
+        return result
     }
 
 

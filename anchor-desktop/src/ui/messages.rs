@@ -763,13 +763,7 @@ impl MessagesPanel {
                                         theme::splash()
                                     })
                                     .child(if self.ui.search_query.is_empty() {
-                                        if search_focused {
-                                            "|".to_string()
-                                        } else {
-                                            "Filter threads...".to_string()
-                                        }
-                                    } else if search_focused {
-                                        format!("{}|", self.ui.search_query)
+                                        "Filter threads...".to_string()
                                     } else {
                                         self.ui.search_query.clone()
                                     }),
@@ -1036,12 +1030,27 @@ impl MessagesPanel {
             None => Vec::new(),
         };
 
+        let recent_outgoing_bodies: Vec<&str> = thread_msgs
+            .map(|t| {
+                t.messages
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .filter(|m| m.outgoing)
+                    .map(|m| m.body.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let pending_elements: Vec<AnyElement> = self
             .sms_state
             .pending
             .iter()
             .filter(|p| {
-                if p.peer != peer {
+                if p.peer != peer || p.state == OperationState::Completed {
+                    return false;
+                }
+                if recent_outgoing_bodies.contains(&p.body.as_str()) {
                     return false;
                 }
                 if self.ui.composing_new {
@@ -1244,13 +1253,7 @@ impl MessagesPanel {
                                 theme::splash()
                             })
                             .child(if self.ui.draft_body.is_empty() {
-                                if focused {
-                                    "|".to_string()
-                                } else {
-                                    "Write a message... (Enter to send)".to_string()
-                                }
-                            } else if focused {
-                                format!("{}|", self.ui.draft_body)
+                                "Write a message... (Enter to send)".to_string()
                             } else {
                                 self.ui.draft_body.clone()
                             }),
@@ -1315,8 +1318,9 @@ impl Render for MessagesPanel {
         let right = self.render_right_pane(peer, cx);
 
         div()
+            .flex_1()
             .size_full()
-            .min_h(px(460.0))
+            .min_h_0()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .border_1()
@@ -1477,13 +1481,15 @@ fn render_message_bubble(
 
     div()
         .w_full()
+        .py(px(3.0))
         .flex()
         .when(msg.outgoing, |el| el.justify_end())
         .when(!msg.outgoing, |el| el.justify_start())
         .child(
             div()
                 .max_w(px(460.0))
-                .px(px(11.0))
+                .min_w_0()
+                .px(px(12.0))
                 .py(px(8.0))
                 .bg(if msg.outgoing {
                     theme::water_mid()
