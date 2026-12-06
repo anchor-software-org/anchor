@@ -104,20 +104,6 @@ if [ "${APPIMAGE_PACKAGE_ONLY:-0}" = "1" ]; then
 else
 
 # -- Build release application --------------------------------------------
-if ! command -v pnpm >/dev/null 2>&1; then
-    echo "Missing tool: pnpm"
-    exit 1
-fi
-
-echo "==> Building Tauri frontend..."
-cd "$FRONTEND_DIR"
-PNPM_INSTALL_ARGS=(install --frozen-lockfile)
-if [ -n "${PNPM_STORE_DIR:-}" ]; then
-    PNPM_INSTALL_ARGS+=(--store-dir "$PNPM_STORE_DIR")
-fi
-pnpm "${PNPM_INSTALL_ARGS[@]}"
-pnpm run build
-
 echo "==> Building Anchor (release profile)..."
 cd "$DESKTOP_DIR"
 cargo build --release --locked --bin anchor

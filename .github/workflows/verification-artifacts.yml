@@ -40,6 +40,7 @@ jobs:
             libdrm-dev \
             libgbm-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -60,7 +61,7 @@ jobs:
           native_key=$(
             {
               cat /etc/os-release
-              pkg-config --modversion x264 libva libdrm gbm wayland-client gtk+-3.0 webkit2gtk-4.1
+              pkg-config --modversion x264 libva libdrm gbm wayland-client xkbcommon xkbcommon-x11
             } | sha256sum | cut -d ' ' -f 1
           )
           echo "key=$native_key" >> "$GITHUB_OUTPUT"

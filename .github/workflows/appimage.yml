@@ -52,6 +52,7 @@ jobs:
             libdrm-dev
             libgbm-dev
             libxkbcommon-dev
+            libxkbcommon-x11-dev
             libavcodec-dev
             libavformat-dev
             libavutil-dev
@@ -74,7 +75,7 @@ jobs:
             adb
           # Bump this when the package set changes; otherwise the action can
           # restore an older architecture-specific cache without new libraries.
-          version: 2.0
+          version: 2.1
 
       # The apt cache action can restore an older cache that predates a newly
       # added package. Install protoc explicitly so every architecture has the

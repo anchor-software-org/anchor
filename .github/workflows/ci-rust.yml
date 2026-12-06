@@ -54,6 +54,7 @@ jobs:
             libwayland-dev \
             libxcb1-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libdrm-dev \
             libgbm-dev \
             libva-dev \
