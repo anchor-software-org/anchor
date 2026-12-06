@@ -19,16 +19,39 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
-    name: Swift SDK and iPad app tests
+  swift-sdk:
+    name: Swift SDK tests
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Cache SwiftPM build
+        uses: actions/cache@v4
+        with:
+          path: anchor-sdk/swift/.build
+          key: ${{ runner.os }}-spm-sdk-${{ hashFiles('anchor-sdk/swift/Package.resolved', 'anchor-sdk/swift/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-sdk-
 
       - name: Test Swift SDK
         working-directory: anchor-sdk/swift
         run: swift test
+
+  ipad-app:
+    name: iPad app tests
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Xcode SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/spm-packages
+          key: ${{ runner.os }}-xcode-spm-${{ hashFiles('anchor-ios/Anchor.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'anchor-sdk/swift/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode-spm-
 
       - name: Select an available iPad simulator
         run: |
@@ -50,5 +73,6 @@ jobs:
             -scheme Anchor \
             -destination "id=$IOS_SIMULATOR_ID" \
             -derivedDataPath "$RUNNER_TEMP/anchor-ios-derived-data" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/spm-packages" \
             CODE_SIGNING_ALLOWED=NO \
             test

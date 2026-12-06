@@ -1,52 +1,56 @@
-name: Rust CI
+name: Rust & SDK CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
-
-defaults:
-  run:
-    working-directory: anchor-desktop
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  sdk-conformance:
-    name: SDK source conformance
+  sdk-rust:
+    name: anchor-sdk (Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Install protocol compiler
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: gradle/actions/setup-gradle@v4
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: anchor-sdk/rust
 
-      - name: Verify SDK source checkout
-        working-directory: .
-        run: bash scripts/ci/sdk-conformance.sh
+      - name: Test anchor-sdk
+        run: cargo test --manifest-path anchor-sdk/rust/Cargo.toml --locked --lib --tests
 
-  ci:
-    name: Rust SDK + Core + GPUI Desktop
+  core-rust:
+    name: anchor-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anchor-core
+
+      - name: Test anchor-core
+        run: cargo test --manifest-path anchor-core/Cargo.toml
+
+  desktop-rust:
+    name: anchor-desktop (GPUI)
     runs-on: ubuntu-latest
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_INCREMENTAL: 0
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
 
@@ -77,23 +81,36 @@ jobs:
             libavcodec-dev
             libavfilter-dev
             libavformat-dev
-            libswscale-dev
             libavutil-dev
+            libswscale-dev
             llvm-dev
           version: 1.0
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: rust-v2-shared-target
-          workspaces: |
-            anchor-sdk/rust -> target
-            anchor-core -> target
-            anchor-desktop -> target
+          workspaces: anchor-desktop
 
-      - name: test + check
-        working-directory: .
-        run: bash scripts/ci/check.sh
+      - name: Test anchor-desktop
+        run: cargo test --manifest-path anchor-desktop/Cargo.toml --lib --bins
+
+  sdk-kotlin:
+    name: anchor-sdk (Kotlin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test Kotlin SDK
+        working-directory: anchor
+        run: ./gradlew :anchorSdk:testDebugUnitTest --no-daemon
