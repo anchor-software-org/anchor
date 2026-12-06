@@ -490,7 +490,11 @@ impl BluetoothBackend for LinuxBluetoothBackend {
             .output()
             .map_err(|e| format!("failed to run wpctl: {e}"))?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err.contains("Translate ID error") || err.contains("not a valid ID") {
+                return Err("No microphone detected on this PC".into());
+            }
+            return Err(err);
         }
         Ok(())
     }

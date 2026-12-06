@@ -3188,9 +3188,10 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Brush.verticalGradient(listOf(Color.Transparent, NordDark0.copy(alpha = 0.90f))))
-                .padding(horizontal = 32.dp)
-                .padding(top = 32.dp, bottom = 40.dp),
+                .background(NordDark0.copy(alpha = 0.85f))
+                .border(1.dp, NordDark2, RectangleShape)
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {

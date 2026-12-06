@@ -12,12 +12,33 @@ use super::theme::{self, spx as px};
 
 // ── Quiet, flat primitives (Taskias grammar, Anchor colors) ─────────────────
 
+/// Collapse newlines/tabs and truncate to at most `max_chars` Unicode scalar values
+/// with a trailing `…`, preventing arbitrarily long peer/media/clipboard text from
+/// expanding GPUI flex containers past the viewport width.
+pub(super) fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
+    let single: String = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 pub(super) fn list_row(
     title: String,
     meta: String,
     action: Option<gpui::AnyElement>,
 ) -> gpui::Div {
+    let safe_title = truncate_ellipsis(&title, 72);
+    let safe_meta = truncate_ellipsis(&meta, 96);
     div()
+        .w_full()
+        .min_w_0()
         .min_h(px(38.0))
         .px(px(6.0))
         .py(px(6.0))
@@ -27,24 +48,35 @@ pub(super) fn list_row(
         .items_center()
         .justify_between()
         .gap(px(12.0))
+        .overflow_hidden()
         .hover(|s| s.bg(theme::surface()))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_baseline()
                 .gap(px(10.0))
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_size(px(13.0))
                         .text_color(theme::splash())
-                        .child(title),
+                        .child(safe_title),
                 )
-                .when(!meta.is_empty(), |el| {
+                .when(!safe_meta.is_empty(), |el| {
                     el.child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(11.5))
                             .text_color(theme::rock_highlight())
-                            .child(meta),
+                            .child(safe_meta),
                     )
                 }),
         )
@@ -208,6 +240,26 @@ pub(super) fn icon_btn(
         .child(icons::icon(icon_path, 14.0, theme::splash_ring()))
 }
 
+pub(super) fn primary_icon_btn(
+    id: impl Into<gpui::ElementId>,
+    icon_path: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(34.0))
+        .h(px(30.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(theme::sky())
+        .bg(theme::sky())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::sky_hover()).border_color(theme::sky_hover()))
+        .child(icons::icon(icon_path, 14.0, theme::ink()))
+}
+
 fn format_transfer_progress(done: u64, total: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -342,4 +394,21 @@ pub(super) fn render_transfer_row(
     };
 
     list_row(t.file_name.clone(), subtitle, actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_ellipsis;
+
+    #[test]
+    fn truncate_ellipsis_handles_cjk_emoji_and_long_media_metadata() {
+        assert_eq!(truncate_ellipsis("short", 10), "short");
+        assert_eq!(truncate_ellipsis("line1\n  line2\tline3", 64), "line1 line2 line3");
+        let long_jp = "Mai Sakurajima(CV:Asami Seto), Tomoe Koga(CV:Nao Toyama) · 【青春ブタ野郎はバニーガール先輩の夢を見ない】 不可思議のカルテ";
+        let cut = truncate_ellipsis(long_jp, 32);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut.chars().count(), 33);
+        let emoji = "✉️🎵🔥🚀✨🎉";
+        assert_eq!(truncate_ellipsis(emoji, 3), "✉️🎵…");
+    }
 }

@@ -300,15 +300,46 @@ impl AnchorApp {
             )
     }
 
-    pub(super) fn render_call_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_call_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let bt = self.core.bluetooth.state();
-        let call = bt.call_audio.active_call.clone()?;
+        let last_err = bt.last_error.clone();
+        let Some(call) = bt.call_audio.active_call.clone() else {
+            let err = last_err?;
+            return Some(
+                div()
+                    .absolute()
+                    .bottom(px(18.0))
+                    .right(px(20.0))
+                    .max_w(px(360.0))
+                    .p(px(12.0))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::warning())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme::splash())
+                            .child(err),
+                    )
+                    .child(quiet_btn("bt-err-dismiss", "Dismiss").on_click(cx.listener(
+                        |this, _, _, _| {
+                            let bt = this.core.bluetooth.clone();
+                            this.rt.spawn(async move { bt.clear_error().await });
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        };
         let peer_id = call.peer;
         let bt_connected = bt.device_for_peer(peer_id).is_some_and(|d| d.connected);
         let call_id = call.call_id.clone();
         let is_ringing = call.phase == anchor_core::CallPhase::Ringing;
-        let muted = call.muted || bt.call_audio.mic_muted;
-        let audio_on_pc = bt_connected && (call.audio_on_pc || bt.call_audio.hfp_active);
+        let audio_on_pc = bt_connected && (bt.call_audio.hfp_active || call.audio_on_pc);
+        let muted = call.muted;
         let title = if !call.caller_name.is_empty() {
             call.caller_name.clone()
         } else if !call.caller_number.is_empty() {
@@ -374,7 +405,16 @@ impl AnchorApp {
                                 .text_size(px(12.0))
                                 .text_color(theme::rock_highlight())
                                 .child(subtitle),
-                        ),
+                        )
+                        .when_some(last_err, |el, err| {
+                            el.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .text_size(px(11.5))
+                                    .text_color(theme::warning())
+                                    .child(err),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -432,7 +472,9 @@ impl AnchorApp {
                                     let cid = call_id_mute.clone();
                                     let next = !muted;
                                     this.rt.spawn(async move {
-                                        let _ = bt.set_mic_muted(next).await;
+                                        if audio_on_pc {
+                                            let _ = bt.set_mic_muted(next).await;
+                                        }
                                         let _ = bt
                                             .send_call_command(
                                                 peer_id,
@@ -491,7 +533,8 @@ impl AnchorApp {
                                 ))
                             })
                         }),
-                ),
+                )
+                .into_any_element(),
         )
     }
 

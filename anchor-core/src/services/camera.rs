@@ -53,6 +53,10 @@ impl CameraHandle {
     pub fn set_torch(&self, enabled: bool) {
         self.state_tx.send_modify(|s| s.torch = enabled);
     }
+
+    pub fn set_loopback_device(&self, device: Option<PathBuf>) {
+        self.state_tx.send_modify(|s| s.loopback_device = device);
+    }
 }
 
 impl Default for CameraHandle {

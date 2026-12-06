@@ -12,8 +12,9 @@ use gpui::{
 use super::icons;
 use super::theme::{self, spx as px};
 use super::widgets::{
-    connection_label, display_state_label, list_row, op_state_label, primary_btn, quiet_btn,
-    render_link_icons, render_transfer_row, section_subhead, seg_btn,
+    connection_label, display_state_label, icon_btn, list_row, op_state_label, primary_btn,
+    primary_icon_btn, quiet_btn, render_link_icons, render_transfer_row, section_subhead, seg_btn,
+    truncate_ellipsis,
 };
 use super::{ActiveInput, AnchorApp, PeerTab, Route};
 
@@ -30,7 +31,9 @@ impl AnchorApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
+            .overflow_hidden()
             .px(px(28.0))
             .py(px(18.0))
             .bg(theme::ink())
@@ -703,6 +706,41 @@ impl AnchorApp {
                                     .child(dev_label),
                             ),
                     )
+                    .when(!has_loopback, |el| {
+                        el.child(
+                            primary_btn("cam-load-v4l2", "Create virtual webcam").on_click(
+                                cx.listener(|this, _, _, _| {
+                                    let cam = this.core.camera.clone();
+                                    let sys = this.core.system.clone();
+                                    this.rt.spawn(async move {
+                                        let res = tokio::task::spawn_blocking(
+                                            crate::platform::camera::load_v4l2loopback,
+                                        )
+                                        .await;
+                                        match res {
+                                            Ok(Ok(dev)) => {
+                                                sys.push_log(format!(
+                                                    "camera: virtual webcam created at {}",
+                                                    dev.display()
+                                                ));
+                                                cam.set_loopback_device(Some(dev));
+                                            }
+                                            Ok(Err(err)) => {
+                                                sys.push_log(format!(
+                                                    "camera: failed to create virtual webcam: {err}"
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                sys.push_log(format!(
+                                                    "camera: virtual webcam task failed: {err}"
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }),
+                            ),
+                        )
+                    })
                     .when(has_loopback, |el| {
                         el.child(
                             div()
@@ -762,11 +800,17 @@ impl AnchorApp {
                 std::sync::Arc::new(gpui::Image::from_bytes(fmt, t.artwork_jpeg.clone()))
             });
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(680.0))
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(14.0))
                     .bg(theme::surface())
                     .border_1()
@@ -783,6 +827,7 @@ impl AnchorApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(12.0))
@@ -805,34 +850,48 @@ impl AnchorApp {
                                 )
                             })
                             .child(match track {
-                                Some(t) => div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.0))
-                                            .text_color(theme::splash())
-                                            .child(if t.title.is_empty() {
-                                                "Unknown title".to_string()
-                                            } else {
-                                                t.title
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme::rock_highlight())
-                                            .child(format!(
-                                                "{}{}{}",
-                                                t.artist,
-                                                if !t.album.is_empty() { " · " } else { "" },
-                                                t.album
-                                            )),
-                                    )
-                                    .into_any_element(),
+                                Some(t) => {
+                                    let title = if t.title.is_empty() {
+                                        "Unknown title".to_string()
+                                    } else {
+                                        truncate_ellipsis(&t.title, 48)
+                                    };
+                                    let subtitle = truncate_ellipsis(
+                                        &format!(
+                                            "{}{}{}",
+                                            t.artist,
+                                            if !t.album.is_empty() { " · " } else { "" },
+                                            t.album
+                                        ),
+                                        64,
+                                    );
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(14.0))
+                                                .text_color(theme::splash())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(12.0))
+                                                .text_color(theme::rock_highlight())
+                                                .child(subtitle),
+                                        )
+                                        .into_any_element()
+                                }
                                 None => div()
                                     .text_size(px(13.0))
                                     .text_color(theme::rock_highlight())
@@ -846,7 +905,7 @@ impl AnchorApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(quiet_btn("med-prev", "Prev").on_click(
+                            .child(icon_btn("med-prev", icons::IC_SKIP_PREV).on_click(
                                 cx.listener(move |this, _, _, _| {
                                     let m = this.core.media.clone();
                                     this.rt.spawn(async move {
@@ -860,9 +919,13 @@ impl AnchorApp {
                                 }),
                             ))
                             .child(
-                                primary_btn(
+                                primary_icon_btn(
                                     "med-toggle",
-                                    if playing { "Pause" } else { "Play" },
+                                    if playing {
+                                        icons::IC_PAUSE
+                                    } else {
+                                        icons::IC_PLAY
+                                    },
                                 )
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     let m = this.core.media.clone();
@@ -876,7 +939,7 @@ impl AnchorApp {
                                     });
                                 })),
                             )
-                            .child(quiet_btn("med-next", "Next").on_click(
+                            .child(icon_btn("med-next", icons::IC_SKIP_NEXT).on_click(
                                 cx.listener(move |this, _, _, _| {
                                     let m = this.core.media.clone();
                                     this.rt.spawn(async move {

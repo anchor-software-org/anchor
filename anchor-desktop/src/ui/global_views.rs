@@ -726,9 +726,27 @@ impl AnchorApp {
                                         Some(
                                             seg_btn("set-cam-auto", if s.camera_auto_load { "On" } else { "Off" }, s.camera_auto_load)
                                                 .on_click(cx.listener(|this, _, _, _| {
+                                                    let next = !this.core.system.state().settings.camera_auto_load;
                                                     this.core.system.update_settings(|st| {
-                                                        st.camera_auto_load = !st.camera_auto_load;
+                                                        st.camera_auto_load = next;
                                                     });
+                                                    if next && this.core.camera.state().loopback_device.is_none() {
+                                                        let cam = this.core.camera.clone();
+                                                        let sys = this.core.system.clone();
+                                                        this.rt.spawn(async move {
+                                                            if let Ok(Ok(dev)) = tokio::task::spawn_blocking(
+                                                                crate::platform::camera::load_v4l2loopback,
+                                                            )
+                                                            .await
+                                                            {
+                                                                sys.push_log(format!(
+                                                                    "camera: virtual webcam created at {}",
+                                                                    dev.display()
+                                                                ));
+                                                                cam.set_loopback_device(Some(dev));
+                                                            }
+                                                        });
+                                                    }
                                                 }))
                                                 .into_any_element(),
                                         ),
@@ -741,7 +759,7 @@ impl AnchorApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(4.0))
-                                                .children([(30u32, 2000u32), (30, 6000), (60, 6000)].into_iter().map(|(fps, br)| {
+                                                .children([(30u32, 2000u32), (30, 6000), (60, 6000), (60, 12000)].into_iter().map(|(fps, br)| {
                                                     seg_btn(
                                                         SharedString::from(format!("cam-{fps}-{br}")),
                                                         &format!("{fps}p/{}M", br / 1000),
@@ -890,8 +908,10 @@ impl AnchorApp {
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .min_h_0()
+            .overflow_hidden()
             .px(px(28.0))
             .py(px(18.0))
             .bg(theme::ink())

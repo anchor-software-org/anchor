@@ -261,6 +261,7 @@ enum BtCmd {
     },
     CancelPairing(oneshot::Sender<()>),
     SetAutoRouteAudio(bool, oneshot::Sender<()>),
+    ClearError,
 }
 
 /// Cheap-to-clone actor handle for Bluetooth links and HFP/A2DP call audio.
@@ -686,6 +687,18 @@ impl BluetoothHandle {
                                 .map_err(|e| e.to_string())
                         }
                         .await;
+                        if send_res.is_ok()
+                            && let Some(call) = state.call_audio.active_call.as_mut()
+                            && call.peer == peer
+                        {
+                            match action {
+                                calls::CallCommandAction::SetMute => call.muted = muted,
+                                calls::CallCommandAction::SetAudioRoute => {
+                                    call.audio_on_pc = audio_on_pc;
+                                }
+                                _ => {}
+                            }
+                        }
                         state.last_error = send_res.as_ref().err().cloned();
                         let _ = state_tx.send(state.clone());
                         let _ = reply.send(send_res);
@@ -785,6 +798,10 @@ impl BluetoothHandle {
                         }
                         do_refresh(&mut state, &peers, &backend, &state_tx).await;
                         let _ = reply.send(());
+                    }
+                    BtCmd::ClearError => {
+                        state.last_error = None;
+                        let _ = state_tx.send(state.clone());
                     }
                 }
                     }
@@ -943,6 +960,10 @@ impl BluetoothHandle {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(BtCmd::SetAutoRouteAudio(enabled, tx)).await;
         let _ = rx.await;
+    }
+
+    pub async fn clear_error(&self) {
+        let _ = self.cmd_tx.send(BtCmd::ClearError).await;
     }
 }
 

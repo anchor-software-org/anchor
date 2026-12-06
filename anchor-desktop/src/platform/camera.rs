@@ -43,6 +43,40 @@ pub const DEFAULT_VIDEO_NR: u32 = 42;
 /// Default `v4l2loopback` card label created by Anchor.
 pub const ANCHOR_CARD_LABEL: &str = "Anchor Camera";
 
+/// Load the `v4l2loopback` kernel module via `pkexec modprobe` (native Polkit prompt)
+/// and return the created `/dev/video*` path.
+pub fn load_v4l2loopback() -> Result<PathBuf, String> {
+    if let Some(existing) = detect_loopback_device() {
+        return Ok(existing);
+    }
+    let out = std::process::Command::new("pkexec")
+        .args([
+            "modprobe",
+            "v4l2loopback",
+            "devices=1",
+            &format!("video_nr={DEFAULT_VIDEO_NR}"),
+            &format!("card_label={ANCHOR_CARD_LABEL}"),
+            "exclusive_caps=1",
+        ])
+        .output()
+        .map_err(|e| format!("failed to launch pkexec: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "cancelled or modprobe failed".into()
+        } else {
+            stderr
+        });
+    }
+    for _ in 0..10 {
+        if let Some(dev) = detect_loopback_device() {
+            return Ok(dev);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("v4l2loopback loaded, but /dev/video42 was not detected".into())
+}
+
 /// Fixed output geometry for the V4L2 loopback device so readers (OBS, Chrome,
 /// Zoom, ffplay) never see mid-stream format changes on phone rotation.
 const OUTPUT_WIDTH: i32 = 1280;
@@ -194,6 +228,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     let frame_tx = match device {
         Some(ref path) => match spawn_v4l2_decoder(path) {
             Some(tx) => {
+                core.camera.set_loopback_device(Some(path.clone()));
                 core.system.push_log(format!(
                     "camera: v4l2loopback ready at {}",
                     path.display()
@@ -223,10 +258,11 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
 
 struct ActiveFlow {
     flow_id: u64,
+    cap_session_id: u64,
     task: JoinHandle<()>,
 }
 
-async fn run_camera_actor(core: AnchorCore, frame_tx: Option<SyncSender<Vec<u8>>>) {
+async fn run_camera_actor(core: AnchorCore, mut frame_tx: Option<SyncSender<Vec<u8>>>) {
     let mut peer_events = core.peers.subscribe();
     let mut cam_watch = core.camera.watch();
     let mut last_cam_state = cam_watch.borrow().clone();
@@ -304,7 +340,14 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: Option<SyncSender<Vec<u8>>
                                     core.camera.watch(),
                                     frame_tx.clone(),
                                 ));
-                                active_flows.insert(peer, ActiveFlow { flow_id, task });
+                                active_flows.insert(
+                                    peer,
+                                    ActiveFlow {
+                                        flow_id,
+                                        cap_session_id: capability_session_id,
+                                        task,
+                                    },
+                                );
                             }
                             SessionEvent::DatagramFlowClosed { flow_id } => {
                                 if let Some(existing) = active_flows.get(&peer)
@@ -352,6 +395,63 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: Option<SyncSender<Vec<u8>>
                     break;
                 }
                 let next_state = cam_watch.borrow().clone();
+
+                // If v4l2loopback was just created dynamically (e.g. via "Create virtual webcam"),
+                // open the V4L2 decoder thread now and rebind any active datagram receivers to it.
+                if frame_tx.is_none()
+                    && let Some(ref path) = next_state.loopback_device
+                    && let Some(tx) = spawn_v4l2_decoder(path)
+                {
+                    frame_tx = Some(tx);
+                    let peers_to_rebind: Vec<(PeerId, u64, u64)> = active_flows
+                        .iter()
+                        .map(|(&p, f)| (p, f.cap_session_id, f.flow_id))
+                        .collect();
+                    for (peer, cid, flow_id) in peers_to_rebind {
+                        if let Some(prev) = active_flows.remove(&peer) {
+                            prev.task.abort();
+                        }
+                        if let Ok(Some((_, session))) =
+                            core.peers.session_for(peer, LinkPreference::QuicOnly).await
+                        {
+                            let task = tokio::spawn(run_datagram_receiver(
+                                peer,
+                                session,
+                                cid,
+                                flow_id,
+                                core.camera.watch(),
+                                frame_tx.clone(),
+                            ));
+                            active_flows.insert(
+                                peer,
+                                ActiveFlow {
+                                    flow_id,
+                                    cap_session_id: cid,
+                                    task,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                // Send Start / Stop to remote phone when `source_peer` toggles.
+                if last_cam_state.source_peer != next_state.source_peer {
+                    if let Some(old_peer) = last_cam_state.source_peer {
+                        let stop = camera::CameraControl {
+                            kind: CameraControlKind::Stop as i32,
+                            ..Default::default()
+                        };
+                        let _ = send_camera_control(&core.peers, old_peer, stop, &mut open_caps).await;
+                    }
+                    if let Some(new_peer) = next_state.source_peer {
+                        let start = camera::CameraControl {
+                            kind: CameraControlKind::Start as i32,
+                            ..Default::default()
+                        };
+                        let _ = send_camera_control(&core.peers, new_peer, start, &mut open_caps).await;
+                    }
+                }
+
                 let controls = diff_camera_controls(&last_cam_state, &next_state);
                 last_cam_state = next_state.clone();
 
@@ -396,6 +496,8 @@ async fn run_datagram_receiver(
 ) {
     let mut reassembler = video_frame::Reassembler::default();
     let mut frames_received: u64 = 0;
+    let mut last_delivered_seq: Option<u64> = None;
+    let mut awaiting_keyframe = false;
 
     loop {
         let datagram = match session.recv_datagram().await {
@@ -410,6 +512,7 @@ async fn run_datagram_receiver(
             }
         };
 
+        let header = video_frame::FrameHeader::decode(&datagram).ok().map(|(h, _)| h);
         let Some(frame) = reassembler.add_datagram(
             &datagram,
             FRAME_KIND_CAMERA,
@@ -426,17 +529,64 @@ async fn run_datagram_receiver(
             continue;
         }
 
-        frames_received += 1;
-        if let Some(ref tx) = frame_tx
-            && tx.try_send(frame).is_err()
+        let seq = header.map(|h| h.sequence).unwrap_or(0);
+        // Detect IDR keyframe directly from the reassembled H.264 Annex-B NAL units
+        // (immune to parity datagrams whose `header.flags` stores XOR payload length).
+        let is_keyframe = contains_h264_idr(&frame);
+
+        if let Some(prev) = last_delivered_seq
+            && seq != prev.wrapping_add(1)
+            && !is_keyframe
         {
-            log::debug!(
-                "[camera] dropped frame #{frames_received} from {:02x}{:02x}… (decoder busy)",
-                peer.0[0],
-                peer.0[1]
-            );
+            awaiting_keyframe = true;
+        }
+        if awaiting_keyframe {
+            if !is_keyframe {
+                continue;
+            }
+            awaiting_keyframe = false;
+        }
+
+        frames_received += 1;
+        if let Some(ref tx) = frame_tx {
+            if tx.try_send(frame).is_err() {
+                awaiting_keyframe = true;
+                log::debug!(
+                    "[camera] dropped frame #{frames_received} from {:02x}{:02x}… (decoder busy; awaiting keyframe)",
+                    peer.0[0],
+                    peer.0[1]
+                );
+            } else {
+                last_delivered_seq = Some(seq);
+            }
         }
     }
+}
+
+/// Returns `true` if `annex_b` contains an H.264 IDR slice (NAL type 5).
+fn contains_h264_idr(annex_b: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < annex_b.len() {
+        let start_len = if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            3
+        } else if i + 4 < annex_b.len()
+            && annex_b[i] == 0
+            && annex_b[i + 1] == 0
+            && annex_b[i + 2] == 0
+            && annex_b[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_idx = i + start_len;
+        if nal_idx < annex_b.len() && (annex_b[nal_idx] & 0x1F) == 5 {
+            return true;
+        }
+        i = nal_idx + 1;
+    }
+    false
 }
 
 async fn send_camera_control(

@@ -836,7 +836,14 @@ class CameraPlugin(
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, _streamBitrate.value)
                 setInteger(MediaFormat.KEY_FRAME_RATE, _streamFps.value)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                )
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
                 // Ensure input buffers are large enough for NV12 frames
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, encoderWidth * encoderHeight * 3 / 2)
                 if (android.os.Build.VERSION.SDK_INT >= 30) {

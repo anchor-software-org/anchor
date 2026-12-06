@@ -8,11 +8,11 @@ description = "Native Rust implementation of the Anchor v2 protocol SDK"
 [dependencies]
 bytes = "1.12.1"
 prost = "0.14.4"
-quinn = "0.11.9"
+quinn = "0.11.12"
 rustc-hash = "2"
 # Quinn defaults to the ring provider. Select that same provider explicitly so
 # rustls never has two process-wide crypto providers competing at runtime.
-rustls = { version = "0.23.36", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2.2.0"
 sha2 = "0.10"
 socket2 = "0.6"
