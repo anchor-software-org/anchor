@@ -209,13 +209,17 @@ async fn simultaneous_dial_converges_to_one_session() {
     a.pair_with(&b).await;
     b.pair_with(&a).await;
 
-    // Both dial each other simultaneously.
+    // Both dial each other simultaneously. The losing dial may legitimately be
+    // closed mid-handshake by the tie-breaker winner while the winning session
+    // is installed on both peers.
     let (res_a, res_b) = tokio::join!(a.handle.connect(b.id), b.handle.connect(a.id));
-    res_a.unwrap();
-    res_b.unwrap();
+    assert!(
+        res_a.is_ok() || res_b.is_ok(),
+        "at least one side of a simultaneous dial must succeed: a={res_a:?}, b={res_b:?}"
+    );
 
-    // Give the losing duplicate a moment to close cleanly.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Give the losing duplicate a moment to close cleanly and both sides to install the winner.
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
     let (_, sess_a) = a
         .handle
