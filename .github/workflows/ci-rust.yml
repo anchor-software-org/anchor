@@ -31,6 +31,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anchor-sdk/rust
+
       - name: Verify SDK source checkout
         working-directory: .
         run: bash scripts/ci/sdk-conformance.sh
@@ -38,35 +44,43 @@ jobs:
   ci:
     name: Rust SDK + Core + GPUI Desktop
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
 
+      - name: Update apt index
+        run: sudo apt-get update
+
       - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            protobuf-compiler \
-            pkg-config \
-            cmake \
-            libvulkan-dev \
-            libfontconfig1-dev \
-            libfreetype-dev \
-            libwayland-dev \
-            libxcb1-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libdrm-dev \
-            libgbm-dev \
-            libva-dev \
-            libclang-dev \
-            libdbus-1-dev \
-            libssl-dev \
-            libavcodec-dev \
-            libavfilter-dev \
-            libavformat-dev \
-            libswscale-dev \
-            libavutil-dev \
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            protobuf-compiler
+            pkg-config
+            cmake
+            lld
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            libwayland-dev
+            libxcb1-dev
+            libxkbcommon-dev
+            libxkbcommon-x11-dev
+            libdrm-dev
+            libgbm-dev
+            libva-dev
+            libclang-dev
+            libdbus-1-dev
+            libssl-dev
+            libavcodec-dev
+            libavfilter-dev
+            libavformat-dev
+            libswscale-dev
+            libavutil-dev
             llvm-dev
+          version: 1.0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,10 +88,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: rust-v2-shared-target
           workspaces: |
-            anchor-sdk/rust
-            anchor-core
-            anchor-desktop
+            anchor-sdk/rust -> target
+            anchor-core -> target
+            anchor-desktop -> target
 
       - name: test + check
         working-directory: .

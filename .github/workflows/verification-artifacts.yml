@@ -6,9 +6,11 @@ name: Verification Artifacts
 # These are CI outputs only. This workflow does not sign or distribute a
 # release, and it must not receive Play credentials.
 on:
-  pull_request:
   push:
     branches: [main]
+    tags: ["v*", "build-*"]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 env:
@@ -17,6 +19,7 @@ env:
 jobs:
   desktop:
     name: Desktop binary (Linux)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-artifacts')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,6 +92,7 @@ jobs:
 
   android:
     name: Android APK
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-artifacts')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
