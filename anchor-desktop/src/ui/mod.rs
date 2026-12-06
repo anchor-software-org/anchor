@@ -4,6 +4,7 @@ mod global_views;
 pub mod icons;
 pub mod messages;
 mod peer_views;
+pub mod text_input;
 pub mod theme;
 pub mod themes_view;
 mod widgets;
@@ -19,6 +20,7 @@ use gpui::{
     AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
     Render, Styled, Window, div, prelude::FluentBuilder,
 };
+use text_input::{TextFieldKeyOutcome, TextFieldOpts, TextFieldState};
 use tokio::runtime::Handle as TokioHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,14 +198,14 @@ pub struct AnchorApp {
     virtual_device_id: Option<PeerId>,
     virtual_orientation: VirtualOrientation,
     virtual_scale: f32,
-    virtual_width_draft: String,
-    virtual_height_draft: String,
+    virtual_width_draft: TextFieldState,
+    virtual_height_draft: TextFieldState,
     match_phone_dpi: bool,
-    log_search: String,
+    log_search: TextFieldState,
     active_input: ActiveInput,
     cmd_editing_id: Option<String>,
-    cmd_name_draft: String,
-    cmd_shell_draft: String,
+    cmd_name_draft: TextFieldState,
+    cmd_shell_draft: TextFieldState,
     cmd_detach_draft: bool,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
     themes_panel: gpui::Entity<themes_view::ThemesPanel>,
@@ -289,14 +291,14 @@ impl AnchorApp {
             virtual_device_id: None,
             virtual_orientation: VirtualOrientation::Portrait,
             virtual_scale: 1.0,
-            virtual_width_draft: "1920".into(),
-            virtual_height_draft: "1080".into(),
+            virtual_width_draft: TextFieldState::new("1920"),
+            virtual_height_draft: TextFieldState::new("1080"),
             match_phone_dpi: true,
-            log_search: String::new(),
+            log_search: TextFieldState::default(),
             active_input: ActiveInput::None,
             cmd_editing_id: None,
-            cmd_name_draft: String::new(),
-            cmd_shell_draft: String::new(),
+            cmd_name_draft: TextFieldState::default(),
+            cmd_shell_draft: TextFieldState::default(),
             cmd_detach_draft: false,
             messages_panel,
             themes_panel,
@@ -325,8 +327,8 @@ impl AnchorApp {
     }
 
     fn submit_new_command(&mut self, cx: &mut Context<Self>) {
-        let name = self.cmd_name_draft.trim().to_string();
-        let shell = self.cmd_shell_draft.trim().to_string();
+        let name = self.cmd_name_draft.text().trim().to_string();
+        let shell = self.cmd_shell_draft.text().trim().to_string();
         if name.is_empty() || shell.is_empty() {
             return;
         }
@@ -393,7 +395,7 @@ impl AnchorApp {
             return;
         }
         if !self.palette_open {
-            // Route keyboard input to focused inline text boxes (Logs search, Command creation).
+            // Route keyboard input to focused inline text boxes (Logs search, Command creation, Virtual display).
             let target = if self.active_input != ActiveInput::None {
                 self.active_input
             } else if self.route == Route::Global(GlobalView::System) {
@@ -402,21 +404,39 @@ impl AnchorApp {
                 ActiveInput::None
             };
             if target != ActiveInput::None {
-                match key {
-                    "escape" => {
-                        match target {
-                            ActiveInput::LogSearch => self.log_search.clear(),
-                            ActiveInput::CmdName
-                            | ActiveInput::CmdShell
-                            | ActiveInput::VirtualWidth
-                            | ActiveInput::VirtualHeight => {
-                                self.active_input = ActiveInput::None;
-                            }
-                            ActiveInput::None => {}
+                let (field, opts) = match target {
+                    ActiveInput::LogSearch => (&mut self.log_search, TextFieldOpts::default()),
+                    ActiveInput::CmdName => (&mut self.cmd_name_draft, TextFieldOpts::default()),
+                    ActiveInput::CmdShell => (&mut self.cmd_shell_draft, TextFieldOpts::default()),
+                    ActiveInput::VirtualWidth => (
+                        &mut self.virtual_width_draft,
+                        TextFieldOpts {
+                            max_chars: Some(5),
+                            digits_only: true,
+                            ..Default::default()
+                        },
+                    ),
+                    ActiveInput::VirtualHeight => (
+                        &mut self.virtual_height_draft,
+                        TextFieldOpts {
+                            max_chars: Some(5),
+                            digits_only: true,
+                            ..Default::default()
+                        },
+                    ),
+                    ActiveInput::None => unreachable!(),
+                };
+                match field.handle_key_down(event, cx, opts) {
+                    TextFieldKeyOutcome::Changed => cx.notify(),
+                    TextFieldKeyOutcome::Escape => {
+                        if target == ActiveInput::LogSearch {
+                            self.log_search.clear();
+                        } else {
+                            self.active_input = ActiveInput::None;
                         }
                         cx.notify();
                     }
-                    "tab" => {
+                    TextFieldKeyOutcome::Tab { .. } => {
                         match target {
                             ActiveInput::CmdName => self.active_input = ActiveInput::CmdShell,
                             ActiveInput::CmdShell => self.active_input = ActiveInput::CmdName,
@@ -430,122 +450,12 @@ impl AnchorApp {
                         }
                         cx.notify();
                     }
-                    "enter" => {
+                    TextFieldKeyOutcome::Submit => {
                         if matches!(target, ActiveInput::CmdName | ActiveInput::CmdShell) {
                             self.submit_new_command(cx);
                         }
                     }
-                    "backspace" => {
-                        match target {
-                            ActiveInput::LogSearch => {
-                                self.log_search.pop();
-                            }
-                            ActiveInput::CmdName => {
-                                self.cmd_name_draft.pop();
-                            }
-                            ActiveInput::CmdShell => {
-                                self.cmd_shell_draft.pop();
-                            }
-                            ActiveInput::VirtualWidth => {
-                                self.virtual_width_draft.pop();
-                            }
-                            ActiveInput::VirtualHeight => {
-                                self.virtual_height_draft.pop();
-                            }
-                            ActiveInput::None => {}
-                        }
-                        cx.notify();
-                    }
-                    _ => {
-                        if ctrl_or_cmd && key.eq_ignore_ascii_case("v") {
-                            let pasted = cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .or_else(crate::platform::clipboard::get_local_clipboard)
-                                .unwrap_or_default();
-                            let clean = pasted.replace(['\r', '\n'], " ");
-                            if !clean.is_empty() {
-                                match target {
-                                    ActiveInput::LogSearch => self.log_search.push_str(&clean),
-                                    ActiveInput::CmdName => self.cmd_name_draft.push_str(&clean),
-                                    ActiveInput::CmdShell => self.cmd_shell_draft.push_str(&clean),
-                                    ActiveInput::VirtualWidth => {
-                                        for c in clean.chars().filter(|c| c.is_ascii_digit()) {
-                                            if self.virtual_width_draft.len() < 5 {
-                                                self.virtual_width_draft.push(c);
-                                            }
-                                        }
-                                    }
-                                    ActiveInput::VirtualHeight => {
-                                        for c in clean.chars().filter(|c| c.is_ascii_digit()) {
-                                            if self.virtual_height_draft.len() < 5 {
-                                                self.virtual_height_draft.push(c);
-                                            }
-                                        }
-                                    }
-                                    ActiveInput::None => {}
-                                }
-                                cx.notify();
-                            }
-                            return;
-                        }
-                        if ctrl_or_cmd && key.eq_ignore_ascii_case("c") {
-                            let val = match target {
-                                ActiveInput::LogSearch => &self.log_search,
-                                ActiveInput::CmdName => &self.cmd_name_draft,
-                                ActiveInput::CmdShell => &self.cmd_shell_draft,
-                                ActiveInput::VirtualWidth => &self.virtual_width_draft,
-                                ActiveInput::VirtualHeight => &self.virtual_height_draft,
-                                ActiveInput::None => "",
-                            };
-                            if !val.is_empty() {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    val.to_string(),
-                                ));
-                            }
-                            return;
-                        }
-                        if ctrl_or_cmd && key.eq_ignore_ascii_case("u") {
-                            match target {
-                                ActiveInput::LogSearch => self.log_search.clear(),
-                                ActiveInput::CmdName => self.cmd_name_draft.clear(),
-                                ActiveInput::CmdShell => self.cmd_shell_draft.clear(),
-                                ActiveInput::VirtualWidth => self.virtual_width_draft.clear(),
-                                ActiveInput::VirtualHeight => self.virtual_height_draft.clear(),
-                                ActiveInput::None => {}
-                            }
-                            cx.notify();
-                            return;
-                        }
-                        if !event.keystroke.modifiers.control
-                            && !event.keystroke.modifiers.alt
-                            && !event.keystroke.modifiers.platform
-                            && let Some(ch) = &event.keystroke.key_char
-                            && !ch.is_empty()
-                        {
-                            match target {
-                                ActiveInput::LogSearch => self.log_search.push_str(ch),
-                                ActiveInput::CmdName => self.cmd_name_draft.push_str(ch),
-                                ActiveInput::CmdShell => self.cmd_shell_draft.push_str(ch),
-                                ActiveInput::VirtualWidth => {
-                                    if ch.chars().all(|c| c.is_ascii_digit())
-                                        && self.virtual_width_draft.len() < 5
-                                    {
-                                        self.virtual_width_draft.push_str(ch);
-                                    }
-                                }
-                                ActiveInput::VirtualHeight => {
-                                    if ch.chars().all(|c| c.is_ascii_digit())
-                                        && self.virtual_height_draft.len() < 5
-                                    {
-                                        self.virtual_height_draft.push_str(ch);
-                                    }
-                                }
-                                ActiveInput::None => {}
-                            }
-                            cx.notify();
-                        }
-                    }
+                    TextFieldKeyOutcome::Ignored => {}
                 }
             }
             return;

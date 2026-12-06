@@ -5,16 +5,18 @@ use anchor_sdk::{
     PeerConnectionState, PeerId, PeerSnapshot, TrustState, camera, commands, files, screen,
 };
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder,
 };
 
 use super::icons;
+use super::text_input::text_input_box;
 use super::theme::{self, spx as px};
 use super::widgets::{
-    connection_label, display_state_label, icon_btn, list_row, op_state_label, primary_btn,
-    primary_icon_btn, quiet_btn, render_link_icons, render_transfer_row, section_subhead, seg_btn,
-    truncate_ellipsis,
+    card, connection_label, display_state_label, empty_state, icon_btn, joined_seg, list_row,
+    op_state_label, primary_btn, primary_icon_btn, quiet_btn, render_link_icons,
+    render_transfer_row, section_subhead, seg_btn, seg_group, truncate_ellipsis,
 };
 use super::{ActiveInput, AnchorApp, PeerTab, Route};
 
@@ -307,19 +309,12 @@ impl AnchorApp {
                     .cloned()
                     .collect();
 
-                div()
-                    .p(px(12.0))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(if bt_connected {
-                        theme::green()
-                    } else {
-                        theme::border()
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
+                card(if bt_connected {
+                    theme::green()
+                } else {
+                    theme::border()
+                })
+                .child(
                         div()
                             .flex()
                             .items_center()
@@ -986,100 +981,83 @@ impl AnchorApp {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .id("cmd-name-input")
-                            .w(px(180.0))
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .bg(theme::surface())
-                            .border_1()
-                            .border_color(if name_focused {
-                                theme::sky()
-                            } else {
-                                theme::border()
-                            })
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .cursor_text()
-                            .text_size(px(12.5))
-                            .text_color(if self.cmd_name_draft.is_empty() {
-                                theme::rock()
-                            } else {
-                                theme::splash()
-                            })
-                            .when(self.cmd_name_draft.is_empty() && name_focused, |el| {
-                                el.child(div().w(px(1.5)).h(px(14.0)).mr(px(2.0)).bg(theme::sky()))
-                            })
-                            .child(if self.cmd_name_draft.is_empty() {
-                                "Command name…".to_string()
-                            } else {
-                                self.cmd_name_draft.clone()
-                            })
-                            .when(!self.cmd_name_draft.is_empty() && name_focused, |el| {
-                                el.child(div().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme::sky()))
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = ActiveInput::CmdName;
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("cmd-shell-input")
-                            .flex_1()
-                            .h(px(30.0))
-                            .px(px(8.0))
-                            .bg(theme::surface())
-                            .border_1()
-                            .border_color(if shell_focused {
-                                theme::sky()
-                            } else {
-                                theme::border()
-                            })
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .cursor_text()
-                            .font_family("IBM Plex Mono")
-                            .text_size(px(12.0))
-                            .text_color(if self.cmd_shell_draft.is_empty() {
-                                theme::rock()
-                            } else {
-                                theme::splash()
-                            })
-                            .when(self.cmd_shell_draft.is_empty() && shell_focused, |el| {
-                                el.child(div().w(px(1.5)).h(px(14.0)).mr(px(2.0)).bg(theme::sky()))
-                            })
-                            .child(if self.cmd_shell_draft.is_empty() {
-                                "Shell command (e.g. systemctl suspend)…".to_string()
-                            } else {
-                                self.cmd_shell_draft.clone()
-                            })
-                            .when(!self.cmd_shell_draft.is_empty() && shell_focused, |el| {
-                                el.child(div().w(px(1.5)).h(px(14.0)).ml(px(1.0)).bg(theme::sky()))
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = ActiveInput::CmdShell;
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        seg_btn(
-                            "cmd-detach-toggle",
-                            if self.cmd_detach_draft {
-                                "Detached"
-                            } else {
-                                "Supervised"
-                            },
-                            self.cmd_detach_draft,
+                        text_input_box(
+                            "cmd-name-input",
+                            &self.cmd_name_draft,
+                            "Command name…",
+                            name_focused,
+                            false,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cmd_detach_draft = !this.cmd_detach_draft;
-                            cx.notify();
+                        .w(px(180.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.active_input = ActiveInput::CmdName;
+                                this.cmd_name_draft.handle_mouse_down(event);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                            if this.active_input == ActiveInput::CmdName
+                                && this.cmd_name_draft.handle_mouse_move(event)
+                            {
+                                cx.notify();
+                            }
                         })),
+                    )
+                    .child(
+                        text_input_box(
+                            "cmd-shell-input",
+                            &self.cmd_shell_draft,
+                            "Shell command (e.g. systemctl suspend)…",
+                            shell_focused,
+                            true,
+                        )
+                        .flex_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.active_input = ActiveInput::CmdShell;
+                                this.cmd_shell_draft.handle_mouse_down(event);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                            if this.active_input == ActiveInput::CmdShell
+                                && this.cmd_shell_draft.handle_mouse_move(event)
+                            {
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        seg_group()
+                            .child(
+                                joined_seg(
+                                    "cmd-mode-supervised",
+                                    "Supervised",
+                                    !self.cmd_detach_draft,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cmd_detach_draft = false;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                joined_seg(
+                                    "cmd-mode-detached",
+                                    "Detached",
+                                    self.cmd_detach_draft,
+                                    true,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cmd_detach_draft = true;
+                                    cx.notify();
+                                })),
+                            ),
                     )
                     .child(
                         primary_btn(
@@ -1109,10 +1087,7 @@ impl AnchorApp {
             )
             // Saved commands list
             .child(if cstate.saved.is_empty() {
-                div()
-                    .text_size(px(12.5))
-                    .text_color(theme::rock())
-                    .child("No saved commands yet. Add one above to run it locally or on this peer.")
+                empty_state("No saved commands yet. Add one above to run it locally or on this peer.")
                     .into_any_element()
             } else {
                 div()
@@ -1191,8 +1166,8 @@ impl AnchorApp {
                                             move |this, _, window, cx| {
                                                 this.cmd_editing_id =
                                                     Some(cmd_id_edit.clone());
-                                                this.cmd_name_draft = name_edit.clone();
-                                                this.cmd_shell_draft = shell_edit.clone();
+                                                this.cmd_name_draft.set(name_edit.clone());
+                                                this.cmd_shell_draft.set(shell_edit.clone());
                                                 this.cmd_detach_draft = detach_edit;
                                                 this.active_input = ActiveInput::CmdShell;
                                                 window.focus(&this.focus_handle);

@@ -5,12 +5,15 @@ use std::fs;
 
 use anchor_core::AnchorCore;
 use gpui::{
-    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb,
+    Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, rgb,
 };
 use tokio::runtime::Handle as TokioHandle;
 
+use super::text_input::{TextFieldKeyOutcome, TextFieldOpts, TextFieldState, text_input_box};
 use super::theme::{self, SCHEMA_VERSION, ThemeColors, ThemeConfig, spx as px};
+use super::widgets::{panel_card, primary_btn, quiet_btn, status_badge};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DraftField {
@@ -64,14 +67,82 @@ impl DraftField {
     }
 }
 
+struct DraftColors {
+    bg: TextFieldState,
+    surface: TextFieldState,
+    border: TextFieldState,
+    accent: TextFieldState,
+    accent_hover: TextFieldState,
+    connected: TextFieldState,
+    danger: TextFieldState,
+    warning: TextFieldState,
+    text_primary: TextFieldState,
+    text_secondary: TextFieldState,
+    text_muted: TextFieldState,
+    icon: TextFieldState,
+}
+
+impl DraftColors {
+    fn from_theme_colors(c: &ThemeColors) -> Self {
+        Self {
+            bg: TextFieldState::new(&c.bg),
+            surface: TextFieldState::new(&c.surface),
+            border: TextFieldState::new(&c.border),
+            accent: TextFieldState::new(&c.accent),
+            accent_hover: TextFieldState::new(&c.accent_hover),
+            connected: TextFieldState::new(&c.connected),
+            danger: TextFieldState::new(&c.danger),
+            warning: TextFieldState::new(&c.warning),
+            text_primary: TextFieldState::new(&c.text_primary),
+            text_secondary: TextFieldState::new(&c.text_secondary),
+            text_muted: TextFieldState::new(&c.text_muted),
+            icon: TextFieldState::new(&c.icon),
+        }
+    }
+
+    fn to_theme_colors(&self) -> ThemeColors {
+        ThemeColors {
+            bg: self.bg.text().to_string(),
+            surface: self.surface.text().to_string(),
+            border: self.border.text().to_string(),
+            accent: self.accent.text().to_string(),
+            accent_hover: self.accent_hover.text().to_string(),
+            connected: self.connected.text().to_string(),
+            danger: self.danger.text().to_string(),
+            warning: self.warning.text().to_string(),
+            text_primary: self.text_primary.text().to_string(),
+            text_secondary: self.text_secondary.text().to_string(),
+            text_muted: self.text_muted.text().to_string(),
+            icon: self.icon.text().to_string(),
+        }
+    }
+}
+
+fn filter_theme_id_char(c: char) -> Option<char> {
+    let lc = c.to_ascii_lowercase();
+    if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '-' || lc == '_' {
+        Some(lc)
+    } else {
+        None
+    }
+}
+
+fn filter_hex_char(c: char) -> Option<char> {
+    if c == '#' || c.is_ascii_hexdigit() {
+        Some(c.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
 pub struct ThemesPanel {
     core: AnchorCore,
     rt: TokioHandle,
     focus_handle: FocusHandle,
     active_field: DraftField,
-    draft_name: String,
-    draft_id: String,
-    draft_colors: ThemeColors,
+    draft_name: TextFieldState,
+    draft_id: TextFieldState,
+    draft_colors: DraftColors,
     status_message: Option<(String, bool)>, // (text, is_error)
 }
 
@@ -87,22 +158,22 @@ impl ThemesPanel {
             rt,
             focus_handle: cx.focus_handle(),
             active_field: DraftField::None,
-            draft_name: format!("{} Custom", current.name),
-            draft_id: format!("{}-custom", current.id),
-            draft_colors: current.colors,
+            draft_name: TextFieldState::new(format!("{} Custom", current.name)),
+            draft_id: TextFieldState::new(format!("{}-custom", current.id)),
+            draft_colors: DraftColors::from_theme_colors(&current.colors),
             status_message: None,
         }
     }
 
     fn load_into_maker(&mut self, cfg: &ThemeConfig, fork_if_builtin: bool) {
         if fork_if_builtin && theme::is_builtin_id(&cfg.id) {
-            self.draft_name = format!("{} Custom", cfg.name);
-            self.draft_id = format!("{}-custom", cfg.id);
+            self.draft_name.set(format!("{} Custom", cfg.name));
+            self.draft_id.set(format!("{}-custom", cfg.id));
         } else {
-            self.draft_name = cfg.name.clone();
-            self.draft_id = cfg.id.clone();
+            self.draft_name.set(cfg.name.clone());
+            self.draft_id.set(cfg.id.clone());
         }
-        self.draft_colors = cfg.colors.clone();
+        self.draft_colors = DraftColors::from_theme_colors(&cfg.colors);
         self.status_message = Some((format!("Loaded '{}' into theme maker", cfg.name), false));
     }
 
@@ -117,39 +188,53 @@ impl ThemesPanel {
         }
     }
 
-    fn draft_value_mut(&mut self, field: DraftField) -> Option<&mut String> {
+    fn draft_field_mut(&mut self, field: DraftField) -> Option<(&mut TextFieldState, TextFieldOpts)> {
+        let name_opts = TextFieldOpts {
+            max_chars: Some(64),
+            ..Default::default()
+        };
+        let id_opts = TextFieldOpts {
+            max_chars: Some(64),
+            char_filter: Some(filter_theme_id_char),
+            ..Default::default()
+        };
+        let hex_opts = TextFieldOpts {
+            max_chars: Some(7),
+            char_filter: Some(filter_hex_char),
+            ..Default::default()
+        };
         match field {
             DraftField::None => None,
-            DraftField::Name => Some(&mut self.draft_name),
-            DraftField::Id => Some(&mut self.draft_id),
-            DraftField::Bg => Some(&mut self.draft_colors.bg),
-            DraftField::Surface => Some(&mut self.draft_colors.surface),
-            DraftField::Border => Some(&mut self.draft_colors.border),
-            DraftField::Accent => Some(&mut self.draft_colors.accent),
-            DraftField::AccentHover => Some(&mut self.draft_colors.accent_hover),
-            DraftField::Connected => Some(&mut self.draft_colors.connected),
-            DraftField::Danger => Some(&mut self.draft_colors.danger),
-            DraftField::Warning => Some(&mut self.draft_colors.warning),
-            DraftField::TextPrimary => Some(&mut self.draft_colors.text_primary),
-            DraftField::TextSecondary => Some(&mut self.draft_colors.text_secondary),
-            DraftField::TextMuted => Some(&mut self.draft_colors.text_muted),
-            DraftField::Icon => Some(&mut self.draft_colors.icon),
+            DraftField::Name => Some((&mut self.draft_name, name_opts)),
+            DraftField::Id => Some((&mut self.draft_id, id_opts)),
+            DraftField::Bg => Some((&mut self.draft_colors.bg, hex_opts)),
+            DraftField::Surface => Some((&mut self.draft_colors.surface, hex_opts)),
+            DraftField::Border => Some((&mut self.draft_colors.border, hex_opts)),
+            DraftField::Accent => Some((&mut self.draft_colors.accent, hex_opts)),
+            DraftField::AccentHover => Some((&mut self.draft_colors.accent_hover, hex_opts)),
+            DraftField::Connected => Some((&mut self.draft_colors.connected, hex_opts)),
+            DraftField::Danger => Some((&mut self.draft_colors.danger, hex_opts)),
+            DraftField::Warning => Some((&mut self.draft_colors.warning, hex_opts)),
+            DraftField::TextPrimary => Some((&mut self.draft_colors.text_primary, hex_opts)),
+            DraftField::TextSecondary => Some((&mut self.draft_colors.text_secondary, hex_opts)),
+            DraftField::TextMuted => Some((&mut self.draft_colors.text_muted, hex_opts)),
+            DraftField::Icon => Some((&mut self.draft_colors.icon, hex_opts)),
         }
     }
 
     fn save_and_apply_draft(&mut self, cx: &mut Context<Self>) {
         let cfg = ThemeConfig {
             schema_version: SCHEMA_VERSION,
-            id: self.draft_id.trim().to_string(),
-            name: self.draft_name.trim().to_string(),
-            colors: self.draft_colors.clone(),
+            id: self.draft_id.text().trim().to_string(),
+            name: self.draft_name.text().trim().to_string(),
+            colors: self.draft_colors.to_theme_colors(),
         };
         match theme::upsert_theme(cfg) {
             Ok(saved) => match theme::apply_theme(&saved.id) {
                 Ok(applied) => {
-                    self.draft_id = applied.id.clone();
-                    self.draft_name = applied.name.clone();
-                    self.draft_colors = applied.colors.clone();
+                    self.draft_id.set(applied.id.clone());
+                    self.draft_name.set(applied.name.clone());
+                    self.draft_colors = DraftColors::from_theme_colors(&applied.colors);
                     self.status_message = Some((
                         format!("Saved and applied '{}' ({})", applied.name, applied.id),
                         false,
@@ -171,80 +256,28 @@ impl ThemesPanel {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_field == DraftField::None {
+        let active = self.active_field;
+        let Some((state, opts)) = self.draft_field_mut(active) else {
             return;
-        }
-        let key = event.keystroke.key.as_str();
-        if event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform
-        {
-            return;
-        }
-        match key {
-            "escape" => {
+        };
+        match state.handle_key_down(event, cx, opts) {
+            TextFieldKeyOutcome::Changed => cx.notify(),
+            TextFieldKeyOutcome::Escape => {
                 self.active_field = DraftField::None;
                 cx.notify();
             }
-            "tab" => {
-                self.active_field = if event.keystroke.modifiers.shift {
+            TextFieldKeyOutcome::Tab { reverse } => {
+                self.active_field = if reverse {
                     self.active_field.prev()
                 } else {
                     self.active_field.next()
                 };
                 cx.notify();
             }
-            "enter" => {
+            TextFieldKeyOutcome::Submit => {
                 self.save_and_apply_draft(cx);
             }
-            "backspace" => {
-                if let Some(buf) = self.draft_value_mut(self.active_field) {
-                    buf.pop();
-                }
-                cx.notify();
-            }
-            _ => {
-                if let Some(ch) = &event.keystroke.key_char
-                    && !ch.is_empty()
-                {
-                    let field = self.active_field;
-                    if let Some(buf) = self.draft_value_mut(field) {
-                        let max_len = match field {
-                            DraftField::Name | DraftField::Id => 64,
-                            _ => 7,
-                        };
-                        for c in ch.chars() {
-                            if buf.chars().count() >= max_len {
-                                break;
-                            }
-                            if c.is_control() {
-                                continue;
-                            }
-                            match field {
-                                DraftField::Id => {
-                                    let lc = c.to_ascii_lowercase();
-                                    if lc.is_ascii_lowercase()
-                                        || lc.is_ascii_digit()
-                                        || lc == '-'
-                                        || lc == '_'
-                                    {
-                                        buf.push(lc);
-                                    }
-                                }
-                                DraftField::Name => {
-                                    buf.push(c);
-                                }
-                                _ => {
-                                    if c == '#' || c.is_ascii_hexdigit() {
-                                        buf.push(c.to_ascii_uppercase());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                }
-            }
+            TextFieldKeyOutcome::Ignored => {}
         }
     }
 
@@ -375,11 +408,11 @@ impl ThemesPanel {
         id: &'static str,
         label: &'static str,
         field: DraftField,
-        value: &str,
+        state: &TextFieldState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focused = self.active_field == field;
-        let parsed = theme::parse_hex_u32(value);
+        let parsed = theme::parse_hex_u32(state.text());
         let swatch_color = parsed.map(rgb).unwrap_or_else(theme::danger);
 
         div()
@@ -416,13 +449,10 @@ impl ThemesPanel {
                     ),
             )
             .child(
-                div()
-                    .id(id)
+                text_input_box(id, state, "#000000", focused, true)
                     .w(px(108.0))
                     .h(px(26.0))
-                    .px(px(8.0))
                     .bg(theme::ink())
-                    .border_1()
                     .border_color(if focused {
                         theme::sky()
                     } else if parsed.is_none() {
@@ -430,18 +460,27 @@ impl ThemesPanel {
                     } else {
                         theme::border()
                     })
-                    .flex()
-                    .items_center()
-                    .cursor_text()
-                    .font_family("IBM Plex Mono")
-                    .text_size(px(12.0))
-                    .text_color(theme::splash())
-                    .child(value.to_string())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_field = field;
-                        window.focus(&this.focus_handle);
-                        cx.notify();
-                    })),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.active_field = field;
+                            if let Some((f, _)) = this.draft_field_mut(field) {
+                                f.handle_mouse_down(event);
+                            }
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &MouseMoveEvent, _window, cx| {
+                            if this.active_field == field
+                                && let Some((f, _)) = this.draft_field_mut(field)
+                                && f.handle_mouse_move(event)
+                            {
+                                cx.notify();
+                            }
+                        },
+                    )),
             )
     }
 }
@@ -621,20 +660,10 @@ impl Render for ThemesPanel {
                                                             .child(t.id.clone()),
                                                     )
                                                     .when(is_active, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(theme::green())
-                                                                .child("active"),
-                                                        )
+                                                        el.child(status_badge("active", theme::green()))
                                                     })
                                                     .when(is_builtin && !is_active, |el| {
-                                                        el.child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(theme::rock())
-                                                                .child("built-in"),
-                                                        )
+                                                        el.child(status_badge("built-in", theme::rock()))
                                                     }),
                                             ),
                                     )
@@ -733,27 +762,13 @@ impl Render for ThemesPanel {
             )
             // Custom Theme Maker
             .child(
-                div()
-                    .p(px(14.0))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(theme::border())
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(theme::splash())
-                                    .child("Custom theme maker"),
-                            ),
-                    )
-                    // Name & ID row
+                panel_card("Custom theme maker").child(
+                    div()
+                        .p(px(14.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        // Name & ID row
                     .child(
                         div()
                             .flex()
@@ -772,28 +787,35 @@ impl Render for ThemesPanel {
                                             .child("Theme name"),
                                     )
                                     .child(
-                                        div()
-                                            .id("theme-maker-name")
-                                            .h(px(28.0))
-                                            .px(px(8.0))
-                                            .bg(theme::ink())
-                                            .border_1()
-                                            .border_color(if name_focused {
-                                                theme::sky()
-                                            } else {
-                                                theme::border()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_text()
-                                            .text_size(px(12.5))
-                                            .text_color(theme::splash())
-                                            .child(self.draft_name.clone())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_field = DraftField::Name;
-                                                window.focus(&this.focus_handle);
-                                                cx.notify();
-                                            })),
+                                        text_input_box(
+                                            "theme-maker-name",
+                                            &self.draft_name,
+                                            "Theme name…",
+                                            name_focused,
+                                            false,
+                                        )
+                                        .h(px(28.0))
+                                        .bg(theme::ink())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |this, event: &MouseDownEvent, window, cx| {
+                                                    this.active_field = DraftField::Name;
+                                                    this.draft_name.handle_mouse_down(event);
+                                                    window.focus(&this.focus_handle);
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_move(cx.listener(
+                                            |this, event: &MouseMoveEvent, _window, cx| {
+                                                if this.active_field == DraftField::Name
+                                                    && this.draft_name.handle_mouse_move(event)
+                                                {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        )),
                                     ),
                             )
                             .child(
@@ -809,29 +831,35 @@ impl Render for ThemesPanel {
                                             .child("Unique ID (a-z, 0-9, -, _)"),
                                     )
                                     .child(
-                                        div()
-                                            .id("theme-maker-id")
-                                            .h(px(28.0))
-                                            .px(px(8.0))
-                                            .bg(theme::ink())
-                                            .border_1()
-                                            .border_color(if id_focused {
-                                                theme::sky()
-                                            } else {
-                                                theme::border()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .cursor_text()
-                                            .font_family("IBM Plex Mono")
-                                            .text_size(px(12.0))
-                                            .text_color(theme::splash())
-                                            .child(self.draft_id.clone())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.active_field = DraftField::Id;
-                                                window.focus(&this.focus_handle);
-                                                cx.notify();
-                                            })),
+                                        text_input_box(
+                                            "theme-maker-id",
+                                            &self.draft_id,
+                                            "my-theme",
+                                            id_focused,
+                                            true,
+                                        )
+                                        .h(px(28.0))
+                                        .bg(theme::ink())
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                |this, event: &MouseDownEvent, window, cx| {
+                                                    this.active_field = DraftField::Id;
+                                                    this.draft_id.handle_mouse_down(event);
+                                                    window.focus(&this.focus_handle);
+                                                    cx.notify();
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_move(cx.listener(
+                                            |this, event: &MouseMoveEvent, _window, cx| {
+                                                if this.active_field == DraftField::Id
+                                                    && this.draft_id.handle_mouse_move(event)
+                                                {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        )),
                                     ),
                             ),
                     )
@@ -966,33 +994,7 @@ impl Render for ThemesPanel {
                                 ),
                             ),
                     ),
+                ),
             )
     }
-}
-
-fn primary_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(10.0))
-        .py(px(5.0))
-        .bg(theme::sky())
-        .text_size(px(12.5))
-        .text_color(theme::ink())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::sky_hover()))
-        .child(label.to_string())
-}
-
-fn quiet_btn(id: impl Into<gpui::ElementId>, label: &str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(8.0))
-        .py(px(5.0))
-        .text_size(px(12.5))
-        .text_color(theme::splash_ring())
-        .cursor_pointer()
-        .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
-        .child(label.to_string())
 }

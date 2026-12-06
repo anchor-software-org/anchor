@@ -90,6 +90,11 @@ enum SmsCmd {
         before_timestamp_unix_ms: i64,
         limit: u32,
     },
+    RequestAttachment {
+        peer: PeerId,
+        part_id: i64,
+        transfer_id: String,
+    },
     Ack {
         id: OperationId,
         succeeded: bool,
@@ -389,6 +394,43 @@ impl SmsHandle {
                                 &conversations,
                                 &messages,
                             );
+                        }
+                    }
+                    SmsCmd::RequestAttachment {
+                        peer,
+                        part_id,
+                        transfer_id,
+                    } => {
+                        if let Ok(Some((session_gen, session))) =
+                            peers.session_for(peer, LinkPreference::Fastest).await
+                            && let Ok(cid) = crate::wire::ensure_capability_open(
+                                &peers,
+                                peer,
+                                session_gen,
+                                &session,
+                                anchor_sdk::sms::CAPABILITY_NAME,
+                                anchor_sdk::sms::CAPABILITY_MAJOR,
+                                &mut open_outbound,
+                            )
+                            .await
+                        {
+                            let payload = anchor_sdk::sms::encode_attachment_request(
+                                anchor_sdk::sms::AttachmentRequest {
+                                    part_id,
+                                    transfer_id,
+                                },
+                            );
+                            if session
+                                .send_record(
+                                    cid,
+                                    anchor_sdk::sms::ATTACHMENT_REQUEST_TYPE_URL,
+                                    payload,
+                                )
+                                .await
+                                .is_err()
+                            {
+                                open_outbound.remove(&(peer, session_gen));
+                            }
                         }
                     }
                     SmsCmd::Ack {
@@ -736,6 +778,22 @@ impl SmsHandle {
                 conversation_id,
                 before_timestamp_unix_ms,
                 limit,
+            })
+            .await;
+    }
+
+    pub async fn request_attachment(
+        &self,
+        peer: PeerId,
+        part_id: i64,
+        transfer_id: impl Into<String>,
+    ) {
+        let _ = self
+            .cmd_tx
+            .send(SmsCmd::RequestAttachment {
+                peer,
+                part_id,
+                transfer_id: transfer_id.into(),
             })
             .await;
     }

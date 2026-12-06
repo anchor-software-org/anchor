@@ -616,35 +616,32 @@ class SmsPlugin(
 
 
     private fun queryLatestMessageInThread(cr: ContentResolver, threadId: Long): JSONObject? {
-        val smsCursor = cr.query(
+        val latestSms = cr.query(
             Uri.parse("content://sms"),
             arrayOf("_id", "thread_id", "address", "body", "date", "type", "read", "sub_id"),
             "thread_id = ?",
             arrayOf(threadId.toString()),
             "date DESC, _id DESC LIMIT 1"
-        )
-
-        smsCursor?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                return buildSmsJson(cursor, threadId)
-            }
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) buildSmsJson(cursor, threadId) else null
         }
 
-        val mmsCursor = cr.query(
+        val latestMms = cr.query(
             Uri.parse("content://mms"),
             arrayOf("_id", "thread_id", "date", "msg_box", "read", "sub_id"),
             "thread_id = ?",
             arrayOf(threadId.toString()),
             "date DESC, _id DESC LIMIT 1"
-        )
-
-        mmsCursor?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                return buildMmsJson(cr, cursor, threadId)
-            }
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) buildMmsJson(cr, cursor, threadId) else null
         }
 
-        return null
+        return when {
+            latestSms == null -> latestMms
+            latestMms == null -> latestSms
+            latestMms.optLong("date", 0L) >= latestSms.optLong("date", 0L) -> latestMms
+            else -> latestSms
+        }
     }
 
     private fun querySmsMessages(

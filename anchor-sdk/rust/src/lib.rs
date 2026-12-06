@@ -13,6 +13,7 @@ pub mod calls;
 pub mod camera;
 pub mod clipboard;
 pub mod commands;
+pub mod crypto;
 pub mod device;
 pub mod endpoint;
 pub mod files;

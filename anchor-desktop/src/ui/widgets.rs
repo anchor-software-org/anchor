@@ -130,6 +130,24 @@ pub(super) fn section_subhead(label: &str) -> gpui::Div {
         .child(label.to_string())
 }
 
+pub(super) fn card(border_color: gpui::Rgba) -> gpui::Div {
+    div()
+        .p(px(12.0))
+        .bg(theme::surface())
+        .border_1()
+        .border_color(border_color)
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+}
+
+pub(super) fn empty_state(msg: impl Into<String>) -> gpui::Div {
+    div()
+        .text_size(px(12.5))
+        .text_color(theme::rock())
+        .child(msg.into())
+}
+
 pub(super) fn seg_btn(
     id: impl Into<gpui::ElementId>,
     label: &str,
@@ -159,6 +177,128 @@ pub(super) fn seg_btn(
         .cursor_pointer()
         .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
         .child(label.to_string())
+}
+
+/// Outer container for seamless joined segmented-control items (`joined_seg`).
+pub(super) fn seg_group() -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(theme::border())
+        .bg(theme::ink())
+}
+
+/// Seamless joined segmented-control item (shared outer border, 2px sky bottom bar when active).
+pub(super) fn joined_seg(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    active: bool,
+    is_last: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(!is_last, |el| el.border_r_1().border_color(theme::border()))
+        .bg(if active {
+            theme::water_deep()
+        } else {
+            theme::ink()
+        })
+        .hover(|s| s.bg(theme::water_deep()))
+        .text_size(px(12.0))
+        .text_color(if active {
+            theme::splash()
+        } else {
+            theme::rock_highlight()
+        })
+        .child(label.to_string())
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .bg(theme::sky()),
+            )
+        })
+}
+
+/// Compact 24px monospace `On` / `Off` bordered boolean toggle button.
+pub(super) fn toggle_pill(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(24.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(if on { theme::sky() } else { theme::border() })
+        .bg(if on {
+            theme::water_deep()
+        } else {
+            theme::surface()
+        })
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::water_deep()))
+        .font_family("IBM Plex Mono")
+        .text_size(px(11.0))
+        .text_color(if on {
+            theme::sky()
+        } else {
+            theme::rock_highlight()
+        })
+        .child(if on { "On" } else { "Off" })
+}
+
+/// Titled surface card with a 1px border and a bottom-bordered header bar.
+pub(super) fn panel_card(title: &str) -> gpui::Div {
+    div()
+        .min_w_0()
+        .bg(theme::surface())
+        .border_1()
+        .border_color(theme::border())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(16.0))
+                .py(px(11.0))
+                .border_b_1()
+                .border_color(theme::border())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::splash())
+                .child(title.to_string()),
+        )
+}
+
+/// Compact 1px bordered status badge.
+pub(super) fn status_badge(label: impl Into<String>, color: gpui::Rgba) -> gpui::Div {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .py(px(1.0))
+        .border_1()
+        .border_color(color)
+        .text_size(px(10.0))
+        .text_color(color)
+        .child(label.into())
 }
 
 pub(super) fn connection_label(state: &PeerConnectionState) -> &'static str {

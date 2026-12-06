@@ -3,13 +3,16 @@
 use anchor_core::LinkPriorityPolicy;
 use anchor_sdk::{PeerConnectionState, PeerId, TrustState};
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
+    Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    prelude::FluentBuilder,
 };
 
+use super::text_input::text_input_box;
 use super::theme::{self, spx as px};
 use super::widgets::{
-    link_label, list_row, primary_btn, quiet_btn, render_transfer_row, section_subhead, seg_btn,
+    empty_state, joined_seg, link_label, list_row, primary_btn, quiet_btn, render_transfer_row,
+    section_subhead, seg_btn, seg_group, toggle_pill,
 };
 use super::{ActiveInput, AnchorApp, GlobalView};
 
@@ -32,10 +35,7 @@ impl AnchorApp {
                     .filter(|p| p.trust == TrustState::Untrusted)
                     .collect();
                 if paired.is_empty() && nearby.is_empty() {
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme::rock())
-                        .child("No paired devices yet. Open Anchor on your phone to connect.")
+                    empty_state("No paired devices yet. Open Anchor on your phone to connect.")
                         .into_any_element()
                 } else {
                     div()
@@ -362,11 +362,7 @@ impl AnchorApp {
                             ),
                     )
                     .child(if history.is_empty() {
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme::rock())
-                            .child("Clipboard history is empty.")
-                            .into_any_element()
+                        empty_state("Clipboard history is empty.").into_any_element()
                     } else {
                         div()
                             .border_t_1()
@@ -449,11 +445,7 @@ impl AnchorApp {
                             .child(format!("Folder: {}", f.shared_folder.display())),
                     )
                     .child(if f.transfers.is_empty() {
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme::rock())
-                            .child("No file transfers yet.")
-                            .into_any_element()
+                        empty_state("No file transfers yet.").into_any_element()
                     } else {
                         div()
                             .max_w(px(560.0))
@@ -520,15 +512,13 @@ impl AnchorApp {
                                         "Preferred connection link".into(),
                                         "when a peer is reachable over both USB and Wi-Fi".into(),
                                         Some(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
+                                            seg_group()
                                                 .child(
-                                                    seg_btn(
+                                                    joined_seg(
                                                         "lp-usb",
                                                         "USB first",
                                                         s.link_priority == LinkPriorityPolicy::UsbFirst,
+                                                        false,
                                                     )
                                                     .on_click(cx.listener(|this, _, _, _| {
                                                         this.core.system.update_settings(|st| {
@@ -538,10 +528,11 @@ impl AnchorApp {
                                                     })),
                                                 )
                                                 .child(
-                                                    seg_btn(
+                                                    joined_seg(
                                                         "lp-wifi",
                                                         "Wi-Fi first",
                                                         s.link_priority == LinkPriorityPolicy::WifiFirst,
+                                                        true,
                                                     )
                                                     .on_click(cx.listener(|this, _, _, _| {
                                                         this.core.system.update_settings(|st| {
@@ -557,7 +548,7 @@ impl AnchorApp {
                                         "LAN discovery".into(),
                                         "Find devices on local Wi-Fi".into(),
                                         Some(
-                                            seg_btn("set-mdns", if s.mdns_discovery { "On" } else { "Off" }, s.mdns_discovery)
+                                            toggle_pill("set-mdns", s.mdns_discovery)
                                                 .on_click(cx.listener(|this, _, _, _| {
                                                     this.core.system.update_settings(|st| {
                                                         st.mdns_discovery = !st.mdns_discovery;
@@ -570,7 +561,7 @@ impl AnchorApp {
                                         "USB link discovery".into(),
                                         "Find devices over USB tethering".into(),
                                         Some(
-                                            seg_btn("set-usb", if s.usb_probe_discovery { "On" } else { "Off" }, s.usb_probe_discovery)
+                                            toggle_pill("set-usb", s.usb_probe_discovery)
                                                 .on_click(cx.listener(|this, _, _, _| {
                                                     this.core.system.update_settings(|st| {
                                                         st.usb_probe_discovery = !st.usb_probe_discovery;
@@ -606,15 +597,13 @@ impl AnchorApp {
                                         "Target FPS".into(),
                                         String::new(),
                                         Some(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children([30u32, 60, 120].into_iter().map(|fps| {
-                                                    seg_btn(
+                                            seg_group()
+                                                .children([30u32, 60, 120].into_iter().enumerate().map(|(idx, fps)| {
+                                                    joined_seg(
                                                         SharedString::from(format!("fps-{fps}")),
                                                         &format!("{fps}"),
                                                         s.encode_fps == fps,
+                                                        idx == 2,
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, _| {
                                                         this.core.system.update_settings(|st| {
@@ -629,15 +618,13 @@ impl AnchorApp {
                                         "Bitrate".into(),
                                         "Mbps".into(),
                                         Some(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children([10u32, 20, 30].into_iter().map(|mbps| {
-                                                    seg_btn(
+                                            seg_group()
+                                                .children([10u32, 20, 30].into_iter().enumerate().map(|(idx, mbps)| {
+                                                    joined_seg(
                                                         SharedString::from(format!("br-{mbps}")),
                                                         &format!("{mbps}M"),
                                                         s.encode_bitrate_mbps == mbps,
+                                                        idx == 2,
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, _| {
                                                         this.core.system.update_settings(|st| {
@@ -652,15 +639,13 @@ impl AnchorApp {
                                         "Rate control".into(),
                                         String::new(),
                                         Some(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children(["VBR", "CBR"].into_iter().map(|rc| {
-                                                    seg_btn(
+                                            seg_group()
+                                                .children(["VBR", "CBR"].into_iter().enumerate().map(|(idx, rc)| {
+                                                    joined_seg(
                                                         SharedString::from(format!("rc-{rc}")),
                                                         rc,
                                                         s.rate_control == rc,
+                                                        idx == 1,
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, _| {
                                                         this.core.system.update_settings(|st| {
@@ -675,7 +660,7 @@ impl AnchorApp {
                                         "Split-GPU VPP".into(),
                                         "color convert on capture GPU, encode on iGPU".into(),
                                         Some(
-                                            seg_btn("set-split", if s.split_gpu_vpp { "Auto" } else { "Off" }, s.split_gpu_vpp)
+                                            toggle_pill("set-split", s.split_gpu_vpp)
                                                 .on_click(cx.listener(|this, _, _, _| {
                                                     this.core.system.update_settings(|st| {
                                                         st.split_gpu_vpp = !st.split_gpu_vpp;
@@ -702,11 +687,7 @@ impl AnchorApp {
                                         "Auto-route phone audio to PC".into(),
                                         "Route Bluetooth calls & media audio to PC automatically".into(),
                                         Some(
-                                            seg_btn(
-                                                "set-bt-auto-audio",
-                                                if s.bt_auto_route_audio { "On" } else { "Off" },
-                                                s.bt_auto_route_audio,
-                                            )
+                                            toggle_pill("set-bt-auto-audio", s.bt_auto_route_audio)
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 let next = !this.core.system.state().settings.bt_auto_route_audio;
                                                 this.core.system.update_settings(|st| {
@@ -724,7 +705,7 @@ impl AnchorApp {
                                         "Auto-create virtual webcam".into(),
                                         "/dev/video42".into(),
                                         Some(
-                                            seg_btn("set-cam-auto", if s.camera_auto_load { "On" } else { "Off" }, s.camera_auto_load)
+                                            toggle_pill("set-cam-auto", s.camera_auto_load)
                                                 .on_click(cx.listener(|this, _, _, _| {
                                                     let next = !this.core.system.state().settings.camera_auto_load;
                                                     this.core.system.update_settings(|st| {
@@ -755,15 +736,13 @@ impl AnchorApp {
                                         "Camera stream".into(),
                                         format!("{} fps · {} kbps", cam.fps, cam.bitrate_kbps),
                                         Some(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .children([(30u32, 2000u32), (30, 6000), (60, 6000), (60, 12000)].into_iter().map(|(fps, br)| {
-                                                    seg_btn(
+                                            seg_group()
+                                                .children([(30u32, 2000u32), (30, 6000), (60, 6000), (60, 12000)].into_iter().enumerate().map(|(idx, (fps, br))| {
+                                                    joined_seg(
                                                         SharedString::from(format!("cam-{fps}-{br}")),
                                                         &format!("{fps}p/{}M", br / 1000),
                                                         cam.fps == fps && cam.bitrate_kbps == br,
+                                                        idx == 3,
                                                     )
                                                     .on_click(cx.listener(move |this, _, _, _| {
                                                         this.core.camera.set_stream_params(fps, br);
@@ -794,7 +773,7 @@ impl AnchorApp {
             }
             GlobalView::System => {
                 let sys = self.core.system.state();
-                let query = self.log_search.trim().to_lowercase();
+                let query = self.log_search.text().trim().to_lowercase();
                 let total_logs = sys.logs.len();
                 let filtered: Vec<String> = sys
                     .logs
@@ -817,37 +796,32 @@ impl AnchorApp {
                             .justify_between()
                             .gap(px(10.0))
                             .child(
-                                div()
-                                    .id("log-search-box")
-                                    .flex_1()
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .bg(theme::surface())
-                                    .border_1()
-                                    .border_color(if search_focused {
-                                        theme::sky()
-                                    } else {
-                                        theme::border()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .cursor_text()
-                                    .font_family("IBM Plex Mono")
-                                    .text_size(px(12.0))
-                                    .text_color(if self.log_search.is_empty() {
-                                        theme::rock()
-                                    } else {
-                                        theme::splash()
-                                    })
-                                    .child(if self.log_search.is_empty() {
-                                        "Filter logs… (type to search, Esc to clear)".to_string()
-                                    } else {
-                                        self.log_search.clone()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                text_input_box(
+                                    "log-search-box",
+                                    &self.log_search,
+                                    "Filter logs… (type to search, Esc to clear)",
+                                    search_focused,
+                                    true,
+                                )
+                                .flex_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                         this.active_input = ActiveInput::LogSearch;
+                                        this.log_search.handle_mouse_down(event);
+                                        window.focus(&this.focus_handle);
                                         cx.notify();
-                                    })),
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _window, cx| {
+                                        if this.active_input == ActiveInput::LogSearch
+                                            && this.log_search.handle_mouse_move(event)
+                                        {
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
                             )
                             .child(
                                 div()
@@ -874,15 +848,12 @@ impl AnchorApp {
                             ))),
                     )
                     .child(if filtered.is_empty() {
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme::rock())
-                            .child(if query.is_empty() {
-                                "Waiting for events…".to_string()
-                            } else {
-                                format!("No logs matching \"{}\".", self.log_search)
-                            })
-                            .into_any_element()
+                        empty_state(if query.is_empty() {
+                            "Waiting for events…".to_string()
+                        } else {
+                            format!("No logs matching \"{}\".", self.log_search.text())
+                        })
+                        .into_any_element()
                     } else {
                         div()
                             .border_t_1()

@@ -4,23 +4,27 @@
 //! `theme::border`, `theme::sky`, `theme::green`) with sharp 0px geometry and quiet
 //! 1px borders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anchor_core::{
-    AnchorCore, OperationState, PendingSms, SmsChatMessage, SmsState, SmsThreadSummary,
+    AnchorCore, FilesState, OperationState, PendingSms, SmsChatMessage, SmsState,
+    SmsThreadSummary, TransferDirection,
 };
 use anchor_sdk::PeerId;
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, ScrollHandle, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
-    div, img, prelude::FluentBuilder, uniform_list,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window, div, img,
+    prelude::FluentBuilder, uniform_list,
 };
 use tokio::runtime::Handle as TokioHandle;
 
+use super::text_input::{TextFieldKeyOutcome, TextFieldOpts, TextFieldState, text_input_box};
 use super::theme::{self, spx as px};
 
 const INITIAL_PAGE_LIMIT: u32 = 40;
@@ -57,10 +61,10 @@ pub enum ActiveField {
 #[derive(Clone, Debug, Default)]
 pub struct MessagesUiState {
     pub selected_thread: Option<i64>,
-    pub search_query: String,
+    pub search_query: TextFieldState,
     pub composing_new: bool,
-    pub new_recipient: String,
-    pub draft_body: String,
+    pub new_recipient: TextFieldState,
+    pub draft_body: TextFieldState,
     pub active_field: ActiveField,
 }
 
@@ -81,20 +85,38 @@ pub enum MessagesAction {
 }
 
 impl MessagesUiState {
-    /// Process a keystroke against the currently active text field.
-    /// Returns `Some(MessagesAction)` when Enter triggers a send or thread selection.
+    fn active_field_mut(&mut self) -> Option<&mut TextFieldState> {
+        match self.active_field {
+            ActiveField::Search => Some(&mut self.search_query),
+            ActiveField::Recipient => Some(&mut self.new_recipient),
+            ActiveField::Composer => Some(&mut self.draft_body),
+            ActiveField::None => None,
+        }
+    }
+
+    /// Process a GPUI `KeyDownEvent` against the currently active text field.
+    /// Returns `(changed, action)` where `changed` indicates the view should re-render
+    /// and `action` is `Some` when Enter triggers a send or thread selection.
     pub fn handle_key_down(
         &mut self,
-        key: &str,
-        key_char: Option<&str>,
-        ctrl_or_alt_or_platform: bool,
+        event: &KeyDownEvent,
+        cx: &mut gpui::App,
         active_thread: Option<(i64, &str)>,
-    ) -> Option<MessagesAction> {
-        if ctrl_or_alt_or_platform {
-            return None;
-        }
-        match key {
-            "escape" => {
+    ) -> (bool, Option<MessagesAction>) {
+        let Some(field) = self.active_field_mut() else {
+            if event.keystroke.key == "escape" && self.composing_new {
+                self.composing_new = false;
+                self.new_recipient.clear();
+                return (true, None);
+            }
+            return (false, None);
+        };
+
+        let outcome = field.handle_key_down(event, cx, TextFieldOpts::default());
+        match outcome {
+            TextFieldKeyOutcome::Changed => (true, None),
+            TextFieldKeyOutcome::Ignored => (false, None),
+            TextFieldKeyOutcome::Escape => {
                 match self.active_field {
                     ActiveField::Search if !self.search_query.is_empty() => {
                         self.search_query.clear();
@@ -108,47 +130,36 @@ impl MessagesUiState {
                         self.active_field = ActiveField::None;
                     }
                 }
-                None
+                (true, None)
             }
-            "tab" => {
+            TextFieldKeyOutcome::Tab { .. } => {
                 if self.composing_new {
                     self.active_field = match self.active_field {
                         ActiveField::Recipient => ActiveField::Composer,
                         _ => ActiveField::Recipient,
                     };
+                    (true, None)
+                } else {
+                    (false, None)
                 }
-                None
             }
-            "backspace" => {
-                match self.active_field {
-                    ActiveField::Search => {
-                        self.search_query.pop();
-                    }
-                    ActiveField::Recipient => {
-                        self.new_recipient.pop();
-                    }
-                    ActiveField::Composer => {
-                        self.draft_body.pop();
-                    }
-                    ActiveField::None => {}
-                }
-                None
-            }
-            "enter" => match self.active_field {
-                ActiveField::Search => Some(MessagesAction::SelectFirstMatch),
+            TextFieldKeyOutcome::Submit => match self.active_field {
+                ActiveField::Search => (true, Some(MessagesAction::SelectFirstMatch)),
                 ActiveField::Recipient => {
-                    if !self.new_recipient.trim().is_empty() {
+                    if !self.new_recipient.text().trim().is_empty() {
                         self.active_field = ActiveField::Composer;
+                        (true, None)
+                    } else {
+                        (false, None)
                     }
-                    None
                 }
                 ActiveField::Composer => {
-                    let body = self.draft_body.trim().to_string();
+                    let body = self.draft_body.text().trim().to_string();
                     if body.is_empty() {
-                        return None;
+                        return (false, None);
                     }
                     let target = if self.composing_new {
-                        let addr = self.new_recipient.trim().to_string();
+                        let addr = self.new_recipient.text().trim().to_string();
                         if addr.is_empty() {
                             None
                         } else {
@@ -159,31 +170,20 @@ impl MessagesUiState {
                     };
                     if let Some((thread_id, address)) = target {
                         self.draft_body.clear();
-                        Some(MessagesAction::SendMessage {
-                            thread_id,
-                            address,
-                            body,
-                        })
+                        (
+                            true,
+                            Some(MessagesAction::SendMessage {
+                                thread_id,
+                                address,
+                                body,
+                            }),
+                        )
                     } else {
-                        None
+                        (false, None)
                     }
                 }
-                ActiveField::None => None,
+                ActiveField::None => (false, None),
             },
-            _ => {
-                if let Some(ch) = key_char
-                    && !ch.is_empty()
-                    && !ch.chars().all(|c| c.is_control())
-                {
-                    match self.active_field {
-                        ActiveField::Search => self.search_query.push_str(ch),
-                        ActiveField::Recipient => self.new_recipient.push_str(ch),
-                        ActiveField::Composer => self.draft_body.push_str(ch),
-                        ActiveField::None => {}
-                    }
-                }
-                None
-            }
         }
     }
 }
@@ -201,6 +201,10 @@ pub struct MessagesPanel {
     /// Cached snapshot of `core.sms.state()`, refreshed only when `sms_watch` fires.
     /// Avoids cloning all 328+ threads and message histories on every render/keystroke.
     sms_state: SmsState,
+    /// Cached snapshot of `core.files.state()`, used to track MMS attachment downloads.
+    files_state: FilesState,
+    /// Attachment `transfer_id` prefixes requested by clicking a bubble, to auto-open on completion.
+    pending_open_attachments: HashSet<String>,
     /// Cached indices into `sms_state.conversations[&peer]` matching `ui.search_query`.
     filtered_indices: Vec<usize>,
     /// Cached decoded-ready `Arc<gpui::Image>` entries for contact avatars and MMS thumbnails.
@@ -225,11 +229,21 @@ pub struct MessagesPanel {
 impl MessagesPanel {
     pub fn new(core: AnchorCore, rt: TokioHandle, cx: &mut Context<Self>) -> Self {
         let initial_state = core.sms.state();
+        let initial_files = core.files.state();
         let mut sms_watch = core.sms.watch();
+        let mut files_watch = core.files.watch();
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(16);
+        let wake_files = wake_tx.clone();
         rt.spawn(async move {
             while sms_watch.changed().await.is_ok() {
                 if wake_tx.try_send(()).is_err() && wake_tx.is_closed() {
+                    break;
+                }
+            }
+        });
+        rt.spawn(async move {
+            while files_watch.changed().await.is_ok() {
+                if wake_files.try_send(()).is_err() && wake_files.is_closed() {
                     break;
                 }
             }
@@ -257,6 +271,8 @@ impl MessagesPanel {
             ui: MessagesUiState::default(),
             focus_handle: cx.focus_handle(),
             sms_state: initial_state,
+            files_state: initial_files,
+            pending_open_attachments: HashSet::new(),
             filtered_indices: Vec::new(),
             image_cache: HashMap::new(),
             read_watermarks: HashMap::new(),
@@ -352,8 +368,42 @@ impl MessagesPanel {
         }
 
         self.sms_state = new_state;
+        self.files_state = self.core.files.state();
+        if !self.pending_open_attachments.is_empty() {
+            let mut completed_paths: Vec<(String, PathBuf)> = Vec::new();
+            for tid in &self.pending_open_attachments {
+                if let Some(path) = find_downloaded_attachment(&self.files_state, tid) {
+                    completed_paths.push((tid.clone(), path));
+                }
+            }
+            for (tid, path) in completed_paths {
+                self.pending_open_attachments.remove(&tid);
+                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+            }
+        }
         self.rebuild_filtered_indices();
         self.maybe_auto_select_thread();
+    }
+
+    fn open_or_download_attachment(
+        &mut self,
+        peer: PeerId,
+        part_id: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let transfer_id = attachment_transfer_id(part_id);
+        if let Some(path) = find_downloaded_attachment(&self.files_state, &transfer_id) {
+            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+            return;
+        }
+        if !self.pending_open_attachments.insert(transfer_id.clone()) {
+            return;
+        }
+        let sms = self.core.sms.clone();
+        self.rt.spawn(async move {
+            sms.request_attachment(peer, part_id, transfer_id).await;
+        });
+        cx.notify();
     }
 
     fn rebuild_filtered_indices(&mut self) {
@@ -364,7 +414,7 @@ impl MessagesPanel {
         let Some(threads) = self.sms_state.conversations.get(&peer) else {
             return;
         };
-        let q = self.ui.search_query.trim().to_lowercase();
+        let q = self.ui.search_query.text().trim().to_lowercase();
         if q.is_empty() {
             self.filtered_indices.extend(0..threads.len());
             return;
@@ -431,11 +481,32 @@ impl MessagesPanel {
             self.last_requested_page = None;
         }
 
+        let summary_latest_ts = self
+            .sms_state
+            .conversations
+            .get(&peer)
+            .and_then(|list| list.iter().find(|t| t.thread_id == thread_id))
+            .map(|t| t.last_timestamp_ms)
+            .unwrap_or(0);
         let needs_load = self
             .sms_state
             .messages
             .get(&(peer, thread_id))
-            .is_none_or(|m| m.messages.is_empty() && !m.loading);
+            .is_none_or(|m| {
+                if m.loading {
+                    return false;
+                }
+                if m.messages.is_empty() {
+                    return true;
+                }
+                let cached_latest = m
+                    .messages
+                    .iter()
+                    .map(|msg| msg.timestamp_ms)
+                    .max()
+                    .unwrap_or(0);
+                summary_latest_ts > cached_latest
+            });
         if needs_load {
             let sms = self.core.sms.clone();
             self.rt.spawn(async move {
@@ -497,11 +568,6 @@ impl MessagesPanel {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mods = event.keystroke.modifiers;
-        let ctrl_or_alt_or_platform = mods.control || mods.alt || mods.platform;
-        if ctrl_or_alt_or_platform {
-            return;
-        }
         let Some(peer) = self.peer else {
             return;
         };
@@ -515,17 +581,11 @@ impl MessagesPanel {
         });
         let active_ref = active_thread.as_ref().map(|(tid, addr)| (*tid, addr.as_str()));
 
-        let prev_query_len = self.ui.search_query.len();
-        let was_search = self.ui.active_field == ActiveField::Search;
+        let prev_query = self.ui.search_query.text().to_string();
 
-        let action = self.ui.handle_key_down(
-            event.keystroke.key.as_str(),
-            event.keystroke.key_char.as_deref(),
-            ctrl_or_alt_or_platform,
-            active_ref,
-        );
+        let (changed, action) = self.ui.handle_key_down(event, cx, active_ref);
 
-        if was_search || self.ui.search_query.len() != prev_query_len {
+        if self.ui.search_query.text() != prev_query {
             self.rebuild_filtered_indices();
         }
 
@@ -552,7 +612,9 @@ impl MessagesPanel {
             }
             None => {}
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn render_thread_rows(
@@ -767,64 +829,53 @@ impl MessagesPanel {
                     .border_b_1()
                     .border_color(theme::border())
                     .child(
-                        div()
-                            .id("sms-search-box")
-                            .w_full()
-                            .h(px(30.0))
-                            .px(px(9.0))
-                            .bg(theme::surface())
-                            .border_1()
-                            .border_color(if search_focused {
-                                theme::sky()
-                            } else {
-                                theme::border()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .cursor_text()
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        text_input_box(
+                            "sms-search-box",
+                            &self.ui.search_query,
+                            "Filter threads...",
+                            search_focused,
+                            false,
+                        )
+                        .w_full()
+                        .gap(px(6.0))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 this.ui.active_field = ActiveField::Search;
+                                this.ui.search_query.handle_mouse_down(event);
                                 window.focus(&this.focus_handle);
                                 cx.notify();
-                            }))
-                            .child(
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                            if this.ui.active_field == ActiveField::Search
+                                && this.ui.search_query.handle_mouse_move(event)
+                            {
+                                cx.notify();
+                            }
+                        }))
+                        .when(has_query, |el| {
+                            el.child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .id("sms-search-clear")
+                                    .flex_none()
+                                    .px(px(3.0))
                                     .text_size(px(12.0))
-                                    .text_color(if !has_query {
-                                        theme::rock()
-                                    } else {
-                                        theme::splash()
-                                    })
-                                    .child(if !has_query {
-                                        "Filter threads...".to_string()
-                                    } else {
-                                        self.ui.search_query.clone()
-                                    }),
-                            )
-                            .when(has_query, |el| {
-                                el.child(
-                                    div()
-                                        .id("sms-search-clear")
-                                        .flex_none()
-                                        .px(px(3.0))
-                                        .text_size(px(12.0))
-                                        .text_color(theme::rock())
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(theme::splash()))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                    .text_color(theme::rock())
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(theme::splash()))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
                                             this.ui.search_query.clear();
                                             this.rebuild_filtered_indices();
                                             cx.notify();
-                                        }))
-                                        .child("×"),
-                                )
-                            }),
+                                        }),
+                                    )
+                                    .child("×"),
+                            )
+                        }),
                     ),
             )
             // Virtualized scrollable thread list clipped cleanly below the search bar
@@ -882,7 +933,7 @@ impl MessagesPanel {
 
         let can_compose = self.ui.composing_new || active_summary.is_some();
         let send_target: Option<(i64, String)> = if self.ui.composing_new {
-            let addr = self.ui.new_recipient.trim().to_string();
+            let addr = self.ui.new_recipient.text().trim().to_string();
             if addr.is_empty() {
                 None
             } else {
@@ -938,51 +989,31 @@ impl MessagesPanel {
                         .child("To:"),
                 )
                 .child(
-                    div()
-                        .id("sms-recipient-box")
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(30.0))
-                        .px(px(9.0))
-                        .bg(theme::surface())
-                        .border_1()
-                        .border_color(if rec_focused {
-                            theme::sky()
-                        } else {
-                            theme::border()
-                        })
-                        .flex()
-                        .items_center()
-                        .cursor_text()
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    text_input_box(
+                        "sms-recipient-box",
+                        &self.ui.new_recipient,
+                        "Phone number (e.g. +15551234567)",
+                        rec_focused,
+                        false,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.ui.active_field = ActiveField::Recipient;
+                            this.ui.new_recipient.handle_mouse_down(event);
                             window.focus(&this.focus_handle);
                             cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(12.5))
-                                .text_color(if self.ui.new_recipient.is_empty() {
-                                    theme::rock()
-                                } else {
-                                    theme::splash()
-                                })
-                                .child(if self.ui.new_recipient.is_empty() {
-                                    if rec_focused {
-                                        "|".to_string()
-                                    } else {
-                                        "Phone number (e.g. +15551234567)".to_string()
-                                    }
-                                } else if rec_focused {
-                                    format!("{}|", self.ui.new_recipient)
-                                } else {
-                                    self.ui.new_recipient.clone()
-                                }),
-                        ),
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                        if this.ui.active_field == ActiveField::Recipient
+                            && this.ui.new_recipient.handle_mouse_move(event)
+                        {
+                            cx.notify();
+                        }
+                    })),
                 )
                 .child(
                     flat_quiet_btn("sms-cancel-new", "Cancel").on_click(cx.listener(
@@ -1115,7 +1146,18 @@ impl MessagesPanel {
             Some(t) => t
                 .messages
                 .iter()
-                .map(|m| render_message_bubble(m, now_ms, is_group, &mut self.image_cache))
+                .map(|m| {
+                    render_message_bubble(
+                        m,
+                        peer,
+                        now_ms,
+                        is_group,
+                        &mut self.image_cache,
+                        &self.files_state,
+                        &self.pending_open_attachments,
+                        cx,
+                    )
+                })
                 .collect(),
             None => Vec::new(),
         };
@@ -1137,14 +1179,14 @@ impl MessagesPanel {
             .pending
             .iter()
             .filter(|p| {
-                if p.peer != peer || p.state == OperationState::Completed {
+                if p.peer != peer {
                     return false;
                 }
                 if recent_outgoing_bodies.contains(&p.body.as_str()) {
                     return false;
                 }
                 if self.ui.composing_new {
-                    let rec = self.ui.new_recipient.trim();
+                    let rec = self.ui.new_recipient.text().trim();
                     !rec.is_empty() && p.address == rec
                 } else if let Some(selected_tid) = self.ui.selected_thread {
                     p.thread_id == selected_tid
@@ -1302,7 +1344,7 @@ impl MessagesPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let focused = self.ui.active_field == ActiveField::Composer;
-        let can_send = send_target.is_some() && !self.ui.draft_body.trim().is_empty();
+        let can_send = send_target.is_some() && !self.ui.draft_body.text().trim().is_empty();
         let target_for_click = send_target;
 
         div()
@@ -1316,44 +1358,33 @@ impl MessagesPanel {
             .items_center()
             .gap(px(8.0))
             .child(
-                div()
-                    .id("sms-composer-input")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h(px(36.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .bg(theme::surface())
-                    .border_1()
-                    .border_color(if focused {
-                        theme::sky()
-                    } else {
-                        theme::border()
-                    })
-                    .flex()
-                    .items_center()
-                    .cursor_text()
-                    .on_click(cx.listener(|this, _, window, cx| {
+                text_input_box(
+                    "sms-composer-input",
+                    &self.ui.draft_body,
+                    "Write a message... (Enter to send)",
+                    focused,
+                    false,
+                )
+                .flex_1()
+                .min_w_0()
+                .h(px(36.0))
+                .px(px(12.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         this.ui.active_field = ActiveField::Composer;
+                        this.ui.draft_body.handle_mouse_down(event);
                         window.focus(&this.focus_handle);
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_size(px(13.0))
-                            .line_height(px(19.0))
-                            .text_color(if self.ui.draft_body.is_empty() {
-                                theme::rock()
-                            } else {
-                                theme::splash()
-                            })
-                            .child(if self.ui.draft_body.is_empty() {
-                                "Write a message... (Enter to send)".to_string()
-                            } else {
-                                self.ui.draft_body.clone()
-                            }),
-                    ),
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                    if this.ui.active_field == ActiveField::Composer
+                        && this.ui.draft_body.handle_mouse_move(event)
+                    {
+                        cx.notify();
+                    }
+                })),
             )
             .child(
                 div()
@@ -1385,7 +1416,7 @@ impl MessagesPanel {
                     .cursor_pointer()
                     .when(can_send, |el| el.hover(|s| s.bg(theme::sky_hover())))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let body = this.ui.draft_body.trim().to_string();
+                        let body = this.ui.draft_body.text().trim().to_string();
                         if body.is_empty() {
                             return;
                         }
@@ -1571,11 +1602,67 @@ fn is_group_conversation(
     false
 }
 
+fn attachment_transfer_id(part_id: i64) -> String {
+    format!("mms_part_{part_id}")
+}
+
+fn find_downloaded_attachment(files: &FilesState, transfer_id: &str) -> Option<PathBuf> {
+    files
+        .transfers
+        .iter()
+        .rev()
+        .find(|t| {
+            t.direction == TransferDirection::Receive
+                && t.state == OperationState::Completed
+                && t.file_name.starts_with(transfer_id)
+                && t.final_path.as_ref().is_some_and(|p| p.exists())
+        })
+        .and_then(|t| t.final_path.clone())
+}
+
+enum AttachmentStatus {
+    Downloaded,
+    Downloading(Option<u8>),
+    NotDownloaded,
+}
+
+fn attachment_status(
+    files: &FilesState,
+    pending_open: &HashSet<String>,
+    part_id: i64,
+) -> AttachmentStatus {
+    let tid = attachment_transfer_id(part_id);
+    if find_downloaded_attachment(files, &tid).is_some() {
+        return AttachmentStatus::Downloaded;
+    }
+    if let Some(active) = files.transfers.iter().rev().find(|t| {
+        t.direction == TransferDirection::Receive
+            && t.file_name.starts_with(&tid)
+            && matches!(
+                t.state,
+                OperationState::Queued | OperationState::Sent | OperationState::Accepted
+            )
+    }) {
+        let pct = (active.size_bytes > 0)
+            .then(|| ((active.bytes_done.saturating_mul(100)) / active.size_bytes).min(100) as u8);
+        return AttachmentStatus::Downloading(pct);
+    }
+    if pending_open.contains(&tid) {
+        return AttachmentStatus::Downloading(None);
+    }
+    AttachmentStatus::NotDownloaded
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_message_bubble(
     msg: &SmsChatMessage,
+    peer: PeerId,
     now_ms: u64,
     is_group: bool,
     image_cache: &mut ImageCache,
+    files_state: &FilesState,
+    pending_open: &HashSet<String>,
+    cx: &mut Context<MessagesPanel>,
 ) -> AnyElement {
     let time_str = format_timestamp_ms(msg.timestamp_ms, now_ms);
     let sender_label: Option<String> = if is_group && !msg.outgoing {
@@ -1593,31 +1680,133 @@ fn render_message_bubble(
         .attachments
         .iter()
         .map(|att| {
-            if let Some(data) = cached_attachment(image_cache, att.part_id, &att.thumbnail_jpeg) {
+            let part_id = att.part_id;
+            let status = attachment_status(files_state, pending_open, part_id);
+            let action_label = match status {
+                AttachmentStatus::Downloaded => "Open ↗".to_string(),
+                AttachmentStatus::Downloading(Some(pct)) => format!("Downloading {pct}%…"),
+                AttachmentStatus::Downloading(None) => "Downloading…".to_string(),
+                AttachmentStatus::NotDownloaded => "Download & Open ↗".to_string(),
+            };
+            let is_downloading = matches!(status, AttachmentStatus::Downloading(_));
+
+            if let Some(data) = cached_attachment(image_cache, part_id, &att.thumbnail_jpeg) {
                 div()
-                    .max_w(px(320.0))
-                    .max_h(px(240.0))
+                    .id(("sms-att", part_id as u64))
+                    .w(px(240.0))
                     .overflow_hidden()
                     .bg(theme::ink())
                     .border_1()
-                    .border_color(theme::border())
+                    .border_color(if is_downloading {
+                        theme::sky()
+                    } else {
+                        theme::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme::sky()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_or_download_attachment(peer, part_id, cx);
+                    }))
+                    .flex()
+                    .flex_col()
                     .child(
-                        img(data)
-                            .max_w(px(320.0))
-                            .max_h(px(240.0))
-                            .object_fit(ObjectFit::Contain),
+                        div()
+                            .w_full()
+                            .max_h(px(220.0))
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(data)
+                                    .max_w(px(240.0))
+                                    .max_h(px(220.0))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .bg(theme::surface())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::rock_highlight())
+                                    .child(att.mime_type.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::sky())
+                                    .child(action_label),
+                            ),
                     )
                     .into_any_element()
             } else {
+                let kind = if att.mime_type.starts_with("video/") {
+                    "Video"
+                } else if att.mime_type.starts_with("audio/") {
+                    "Audio"
+                } else {
+                    "Attachment"
+                };
+                let subtype = att
+                    .mime_type
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or(&att.mime_type)
+                    .to_string();
                 div()
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .id(("sms-att", part_id as u64))
+                    .w(px(240.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
                     .bg(theme::ink())
                     .border_1()
-                    .border_color(theme::border())
-                    .text_size(px(11.5))
-                    .text_color(theme::rock_highlight())
-                    .child(format!("Attachment · {}", att.mime_type))
+                    .border_color(if is_downloading {
+                        theme::sky()
+                    } else {
+                        theme::border()
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::water_deep()).border_color(theme::sky()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_or_download_attachment(peer, part_id, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(theme::splash())
+                            .child(format!("{kind} · {subtype}")),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .text_color(theme::sky())
+                            .child(action_label),
+                    )
                     .into_any_element()
             }
         })
@@ -1692,16 +1881,21 @@ fn render_message_bubble(
 }
 
 fn render_pending_bubble(op: &PendingSms) -> AnyElement {
-    let (badge_label, badge_color) = match &op.state {
+    let (badge_label, badge_color, border_color) = match &op.state {
         OperationState::Queued | OperationState::Sent | OperationState::Accepted => {
-            ("Sending…".to_string(), theme::sky())
+            ("Sending…".to_string(), theme::rock_highlight(), theme::sky())
         }
-        OperationState::Completed => ("Sent".to_string(), theme::green()),
+        OperationState::Completed => ("Sent".to_string(), theme::rock(), theme::sky()),
         OperationState::OutcomeUnknown => (
             "Outcome unknown (disconnected before ack — not retried)".to_string(),
             theme::warning(),
+            theme::warning(),
         ),
-        OperationState::Failed { reason } => (format!("Failed: {reason}"), theme::danger()),
+        OperationState::Failed { reason } => (
+            format!("Failed: {reason}"),
+            theme::danger(),
+            theme::danger(),
+        ),
     };
 
     div()
@@ -1722,7 +1916,7 @@ fn render_pending_bubble(op: &PendingSms) -> AnyElement {
                 .rounded_br(px(2.0))
                 .bg(theme::water_mid())
                 .border_1()
-                .border_color(badge_color)
+                .border_color(border_color)
                 .child(
                     div()
                         .text_size(px(13.0))

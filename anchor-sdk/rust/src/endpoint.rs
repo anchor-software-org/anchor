@@ -146,9 +146,7 @@ pub struct AnchorEndpoint {
 
 impl AnchorEndpoint {
     pub fn bind(config: EndpointConfig) -> Result<Self, EndpointError> {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
+        crate::crypto::install_default_provider();
         let server_config = quinn_transport::server_config(config.identity.server_config()?)
             .map_err(|_| EndpointError::TransportConfiguration)?;
         let socket =
@@ -240,9 +238,7 @@ struct RequireClientCertForPinCheck {
 
 impl RequireClientCertForPinCheck {
     fn new() -> Self {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let provider = crate::crypto::default_provider();
         Self {
             algs: provider.signature_verification_algorithms,
         }
@@ -296,9 +292,7 @@ struct PinnedServerCertVerifier {
 
 impl PinnedServerCertVerifier {
     fn new(expected_fingerprint: Option<[u8; SHA256_BYTES]>) -> Self {
-        let provider = rustls::crypto::CryptoProvider::get_default()
-            .cloned()
-            .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+        let provider = crate::crypto::default_provider();
         Self {
             expected_fingerprint,
             algs: provider.signature_verification_algorithms,
