@@ -35,6 +35,7 @@ import org.anchor.sdk.MsQuicTransport
 import org.anchor.sdk.DeviceProtocol
 import org.anchor.sdk.NotificationsProtocol
 import org.anchor.sdk.InputProtocol
+import org.anchor.sdk.CallsProtocol
 import org.anchor.sdk.MediaProtocol
 import org.anchor.sdk.AdditionalProtocols
 import org.anchor.sdk.ScreenProtocol
@@ -67,12 +68,12 @@ class NetworkPlugin(
     private val trustedStore: TrustedStore,
     private val deviceId: String,
     private val deviceName: String,
-    private val hasSmsPermissions: () -> Boolean,
     private val context: android.content.Context,
     private val onSdkClipboardReady: (AnchorSession, AnchorCapability, ByteArray) -> Unit = { _, _, _ -> },
     private val onSdkNotificationsReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkInputReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkMediaReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
+    private val onSdkCallsReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkScreenReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkCameraReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkSmsReady: (AnchorCapability) -> Unit = { _ -> },
@@ -109,13 +110,6 @@ class NetworkPlugin(
 
     val isConnected: Boolean
         get() = sdkEventJob?.isActive == true
-
-    /** Respond to a pairing request. */
-    fun respondToPairing(accepted: Boolean) {
-        if (accepted) {
-            Log.w(TAG, "Pairing approval ignored: this device did not initiate a nearby pairing request")
-        }
-    }
 
     override fun start(scope: CoroutineScope) {
         if (!::processScope.isInitialized) {
@@ -294,12 +288,6 @@ class NetworkPlugin(
             if (!isValidIpOrHost(clean)) {
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
                     """{"type":"connection_status","status":"disconnected","error":"Enter a valid IP like 192.168.1.10"}"""
-                )))
-                return
-            }
-            if (clean.contains(":") || clean.contains("/")) {
-                broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                    """{"type":"connection_status","status":"disconnected","error":"Enter just the IP — no port or scheme"}"""
                 )))
                 return
             }
@@ -565,32 +553,6 @@ class NetworkPlugin(
         return host.takeIf { it.isNotBlank() }?.let { it to port }
     }
 
-    /** Connect to the paired desktop. */
-    fun connect(ip: String, port: Int = 5027) {
-        val clean = ip.trim()
-        if (clean.isBlank()) {
-            broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                """{"type":"connection_status","status":"disconnected","error":"Enter an IP address"}"""
-            )))
-            return
-        }
-        if (!isValidIpOrHost(clean)) {
-            broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                """{"type":"connection_status","status":"disconnected","error":"Enter a valid IP like 192.168.1.10"}"""
-            )))
-            return
-        }
-        val desktopId = trustedStore.devices.keys.singleOrNull()
-        if (desktopId == null) {
-            Log.w(TAG, "QUIC connect needs a paired desktop ID (legacy port argument ignored)")
-            broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                """{"type":"connection_status","status":"disconnected","error":"Select a paired desktop"}"""
-            )))
-            return
-        }
-        connect(clean, desktopId)
-    }
-
     /**
      * Establishes the v1 SDK session. The SDK identity is generated once in
      * app-private storage because Android Keystore keys cannot be exported to
@@ -756,6 +718,15 @@ class NetworkPlugin(
         )
         onSdkMediaReady(session, mediaCapability)
         Log.i(TAG, "SDK media capability attached (session=${mediaCapability.sessionId})")
+        runCatching {
+            val callsCapability = session.openCapability(
+                CallsProtocol.ENDPOINT_ID,
+                CallsProtocol.CAPABILITY_NAME,
+                CallsProtocol.CAPABILITY_MAJOR,
+            )
+            onSdkCallsReady(session, callsCapability)
+            Log.i(TAG, "SDK calls capability attached (session=${callsCapability.sessionId})")
+        }.onFailure { Log.w(TAG, "Desktop did not advertise org.anchor.calls@1: ${it.message}") }
         // Open ALL capabilities sequentially before starting any background
         // stream/datagram readers (e.g. VideoPlugin / CameraPlugin) so no
         // concurrent reader can steal a CapabilityOpened response.

@@ -65,10 +65,8 @@ object ActiveAnchorPalette {
 val NordDark0: Color get() = ActiveAnchorPalette.bg
 val NordDark1: Color get() = ActiveAnchorPalette.surface
 val NordDark2: Color get() = ActiveAnchorPalette.border
-val NordDark3: Color get() = ActiveAnchorPalette.surfaceHigh
 
 val AnchorSky: Color get() = ActiveAnchorPalette.accent
-val AnchorSkyHover: Color get() = ActiveAnchorPalette.accentHover
 val AnchorIconColor: Color get() = ActiveAnchorPalette.icon
 val AnchorGreen: Color get() = ActiveAnchorPalette.connected
 val AnchorRed: Color get() = ActiveAnchorPalette.danger
@@ -78,30 +76,3 @@ val NordLight2: Color get() = ActiveAnchorPalette.textPrimary
 val NordLight1: Color get() = ActiveAnchorPalette.textSecondary
 val NordLight0: Color get() = ActiveAnchorPalette.textMuted
 val NordMuted: Color get() = ActiveAnchorPalette.textFaint
-
-// Legacy symbol aliases kept so existing screens compile cleanly without churn.
-val AnchorBlue80: Color get() = AnchorSky
-val NavyBlue80: Color get() = NordDark2
-val SeaGreen80: Color get() = AnchorGreen
-val SandBeige80: Color get() = NordLight0
-val CoralRed80: Color get() = AnchorRed
-
-val AnchorBlue40: Color get() = AnchorSky
-val NavyBlue40: Color get() = NordDark2
-val SeaGreen40: Color get() = AnchorGreen
-val SandBeige40: Color get() = NordMuted
-val CoralRed40: Color get() = AnchorRed
-
-val DeepOcean: Color get() = NordDark2
-val WaveBlue: Color get() = AnchorSky
-val SeaFoam: Color get() = AnchorGreen
-val Lighthouse: Color get() = AnchorAmber
-val RopeBeige: Color get() = NordLight0
-val AnchorGray: Color get() = NordDark1
-
-val PureWhite: Color get() = NordLight2
-val OffWhite: Color get() = NordLight1
-val LightGray: Color get() = NordLight0
-val MediumGray: Color get() = NordMuted
-val DarkGray: Color get() = NordDark1
-val CharcoalBlack: Color get() = NordDark0

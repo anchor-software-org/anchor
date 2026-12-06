@@ -8,12 +8,10 @@ import androidx.lifecycle.viewModelScope
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
-import com.anchor.core.MessageBroker
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.DeviceListEntry
 import com.anchor.data.MdnsDiscovery
 import com.anchor.data.PairedDeviceDisplay
-import com.anchor.data.PairingState
 import com.anchor.data.TrustedDeviceEntry
 import com.anchor.data.TrustedStore
 import com.anchor.data.WiredDiscovery
@@ -38,14 +36,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AnchorApplication
     private val broker = app.broker
     private val trustedStore = app.trustedStore
-    private val myDeviceId = app.myDeviceId
-    private val myDeviceName = app.myDeviceName
 
     val videoPlugin = app.videoPlugin
     val inputPlugin = app.inputPlugin
     private val networkPlugin = app.networkPlugin
     val notificationPlugin = app.notificationPlugin
-    private val smsPlugin = app.smsPlugin
     val clipboardPlugin = app.clipboardPlugin
     val fileTransferPlugin = app.fileTransferPlugin
     val cameraPlugin = app.cameraPlugin
@@ -124,19 +119,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         prefs.edit().putStringSet("notif_ignored_apps", HashSet(next)).apply()
     }
 
-    // UI State
-    private val _logs = MutableStateFlow("Ready to connect\n")
-    val logs = _logs.asStateFlow()
-
     // Connection state is owned by AnchorApplication (process-scoped).
     // ViewModel just exposes it so UI can observe.
     val connectionState = app.connectionState
     val latencyMs = app.latencyMs
     val desktopBattery = app.desktopBattery
-
-    // Pairing state
-    private val _pairingState = MutableStateFlow<PairingState>(PairingState.Idle)
-    val pairingState = _pairingState.asStateFlow()
 
     // Paired devices list
     private val _pairedDevices = MutableStateFlow<List<PairedDeviceDisplay>>(emptyList())
@@ -204,44 +191,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun handleGuiEvent(event: AnchorEvent) {
         when (val msg = event.message) {
-            is AnchorMessage.Json -> {
-                if (msg.payload.contains("\"type\":\"pairing_request\"")) {
-                    parsePairingRequest(msg.payload)
-                } else {
-                    parseJsonMessage(msg.payload)
-                    _logs.value += "${msg.payload}\n"
-                }
-            }
-            is AnchorMessage.Generic -> {
-                _logs.value += "${msg.text}\n"
-            }
+            is AnchorMessage.Json -> parseJsonMessage(msg.payload)
             else -> {}
-        }
-    }
-
-    private fun parsePairingRequest(payload: String) {
-        try {
-            val json = Json.parseToJsonElement(payload).jsonObject
-            _pairingState.value = PairingState.Requested(
-                deviceId = json["device_id"]?.jsonPrimitive?.content ?: "unknown",
-                deviceName = json["device_name"]?.jsonPrimitive?.content ?: "Unknown",
-                deviceType = json["device_type"]?.jsonPrimitive?.content ?: "unknown",
-                fingerprint = json["fingerprint"]?.jsonPrimitive?.content ?: "N/A",
-                certificatePem = json["certificate_pem"]?.jsonPrimitive?.content?.replace("\\n", "\n") ?: ""
-            )
-        } catch (e: Exception) {
-            Log.e("anchor", "Failed to parse pairing request: ${e.message}")
-        }
-    }
-
-    fun respondToPairing(accepted: Boolean) {
-        _pairingState.value = if (accepted) PairingState.Accepted else PairingState.Rejected
-        networkPlugin.respondToPairing(accepted)
-
-        viewModelScope.launch {
-            delay(500)
-            _pairingState.value = PairingState.Idle
-            if (accepted) refreshPairedDevices()
         }
     }
 
@@ -406,12 +357,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )))
                 return
             }
-            if (clean.contains(":") || clean.contains("/")) {
-                broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                    """{"type":"connection_status","status":"disconnected","error":"Enter just the IP — no port or scheme"}"""
-                )))
-                return
-            }
             val currentStatus = connectionState.value.status
             if (currentStatus == ConnectionStatus.CONNECTED ||
                 currentStatus == ConnectionStatus.CONNECTING ||
@@ -451,7 +396,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         reconnectJob = null
         networkPlugin.disconnect()
         videoPlugin.onTransportStopped()
-        _logs.value += "Disconnected\n"
         refreshPairedDevices()
         // Keep manualDisconnect true for 10 seconds so auto-reconnect doesn't fire
         // from any lingering disconnect events
@@ -489,23 +433,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delayMs = (delayMs * 2).coerceAtMost(30_000)
             }
         }
-    }
-
-    fun sendCommand(pluginId: String, command: String, data: Map<String, String> = emptyMap()) {
-        val json = buildString {
-            append("""{"plugin_id":"$pluginId","command":"$command"""")
-            for ((key, value) in data) {
-                append(""","$key":"$value"""")
-            }
-            append("}")
-        }
-        broker.send(
-            AnchorEvent(
-                target = AnchorTarget.Network,
-                message = AnchorMessage.Json(json)
-            )
-        )
-        _logs.value += "Sent: $json\n"
     }
 
     override fun onCleared() {

@@ -17,7 +17,7 @@ use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, ScrollHandle, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
-    div, img, prelude::FluentBuilder, rgb, uniform_list,
+    div, img, prelude::FluentBuilder, uniform_list,
 };
 use tokio::runtime::Handle as TokioHandle;
 
@@ -25,7 +25,7 @@ use super::theme::{self, spx as px};
 
 const INITIAL_PAGE_LIMIT: u32 = 40;
 const OLDER_PAGE_LIMIT: u32 = 30;
-const THREAD_ROW_HEIGHT: f32 = 54.0;
+const THREAD_ROW_HEIGHT: f32 = 64.0;
 const LOAD_OLDER_THRESHOLD_PX: f32 = -120.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -205,6 +205,11 @@ pub struct MessagesPanel {
     filtered_indices: Vec<usize>,
     /// Cached decoded-ready `Arc<gpui::Image>` entries for contact avatars and MMS thumbnails.
     image_cache: ImageCache,
+    /// Local read watermark (`(peer, thread_id) -> latest_timestamp_ms`) so opening a
+    /// thread clears its unread badge immediately (Android forbids non-default SMS apps
+    /// from writing `read = 1` back to `content://sms`). Re-arms automatically when a
+    /// newer message arrives.
+    read_watermarks: HashMap<(PeerId, i64), u64>,
     /// Virtualized scroll handle for the left thread list (`uniform_list`).
     thread_list_scroll: UniformListScrollHandle,
     /// Scroll handle for the right message history pane.
@@ -254,6 +259,7 @@ impl MessagesPanel {
             sms_state: initial_state,
             filtered_indices: Vec::new(),
             image_cache: HashMap::new(),
+            read_watermarks: HashMap::new(),
             thread_list_scroll: UniformListScrollHandle::new(),
             message_scroll: ScrollHandle::new(),
             pending_scroll_to_bottom: false,
@@ -408,6 +414,15 @@ impl MessagesPanel {
         self.ui.composing_new = false;
         self.ui.selected_thread = Some(thread_id);
         self.ui.active_field = ActiveField::Composer;
+        if let Some(ts) = self
+            .sms_state
+            .conversations
+            .get(&peer)
+            .and_then(|list| list.iter().find(|t| t.thread_id == thread_id))
+            .map(|t| t.last_timestamp_ms)
+        {
+            self.read_watermarks.insert((peer, thread_id), ts);
+        }
         window.focus(&self.focus_handle);
 
         if changed {
@@ -563,24 +578,25 @@ impl MessagesPanel {
             };
             let tid = thread.thread_id;
             let selected = !composing_new && selected_thread == Some(tid);
+            let locally_read = self
+                .peer
+                .and_then(|p| self.read_watermarks.get(&(p, tid)))
+                .is_some_and(|&wm| thread.last_timestamp_ms <= wm);
+            let is_unread = thread.unread && !selected && !locally_read;
             let time_str = format_timestamp_ms(thread.last_timestamp_ms, now_ms);
-            let preview = truncate_single_line(&thread.last_body, 38);
-            let avatar_img =
-                cached_avatar(&mut self.image_cache, tid, &thread.avatar_jpeg);
+            let title = truncate_single_line(&thread.display_name, 22);
+            let preview = truncate_single_line(&thread.last_body, 30);
+            let avatar_img = cached_avatar(&mut self.image_cache, tid, &thread.avatar_jpeg);
 
             rows.push(
                 div()
                     .id(SharedString::from(format!("sms-thread-{tid}")))
                     .w_full()
                     .h(px(THREAD_ROW_HEIGHT))
-                    .px(px(10.0))
+                    .flex_none()
+                    .overflow_hidden()
                     .border_b_1()
-                    .border_l_2()
-                    .border_color(if selected {
-                        theme::sky()
-                    } else {
-                        theme::border()
-                    })
+                    .border_color(theme::border())
                     .bg(if selected {
                         theme::water_mid()
                     } else {
@@ -597,72 +613,90 @@ impl MessagesPanel {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_thread(tid, window, cx);
                     }))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .child(render_avatar(avatar_img, &thread.display_name, 28.0))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .size_full()
+                            .when(selected, |el| el.border_l_2().border_color(theme::sky()))
+                            .pl(if selected { px(10.0) } else { px(12.0) })
+                            .pr(px(12.0))
+                            .py(px(8.0))
                             .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(render_avatar(avatar_img, &thread.display_name, 36.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
                                             .min_w_0()
-                                            .overflow_hidden()
-                                            .text_size(px(12.5))
-                                            .font_weight(if thread.unread {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(theme::splash())
-                                            .child(truncate_single_line(
-                                                &thread.display_name,
-                                                22,
-                                            )),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(13.0))
+                                                    .line_height(px(17.0))
+                                                    .font_weight(if is_unread {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(theme::splash())
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .when(is_unread, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .flex_none()
+                                                                .bg(theme::sky()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .text_size(px(10.5))
+                                                            .line_height(px(14.0))
+                                                            .text_color(theme::rock())
+                                                            .child(time_str),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .when(thread.unread, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .bg(theme::sky()),
-                                                )
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.0))
+                                            .line_height(px(16.0))
+                                            .text_color(if is_unread {
+                                                theme::rock_highlight()
+                                            } else {
+                                                theme::rock()
                                             })
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(theme::rock())
-                                                    .child(time_str),
-                                            ),
+                                            .child(preview),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .text_size(px(11.5))
-                                    .text_color(if thread.unread {
-                                        theme::rock_highlight()
-                                    } else {
-                                        theme::rock()
-                                    })
-                                    .child(preview),
                             ),
                     )
                     .into_any_element(),
@@ -673,6 +707,7 @@ impl MessagesPanel {
 
     fn render_left_pane(&self, peer: PeerId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let search_focused = self.ui.active_field == ActiveField::Search;
+        let has_query = !self.ui.search_query.is_empty();
         let filtered_count = self.filtered_indices.len();
         let all_empty = self
             .sms_state
@@ -681,7 +716,7 @@ impl MessagesPanel {
             .is_none_or(|list| list.is_empty());
 
         div()
-            .w(px(248.0))
+            .w(px(268.0))
             .h_full()
             .flex_none()
             .border_r_1()
@@ -693,14 +728,15 @@ impl MessagesPanel {
             // Top toolbar: New message + Refresh
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
+                    .flex_none()
+                    .px(px(12.0))
+                    .py(px(9.0))
                     .border_b_1()
                     .border_color(theme::border())
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         flat_primary_btn("sms-new-msg", "New message").on_click(cx.listener(
                             |this, _, window, cx| {
@@ -725,7 +761,8 @@ impl MessagesPanel {
             // Search filter input
             .child(
                 div()
-                    .px(px(10.0))
+                    .flex_none()
+                    .px(px(12.0))
                     .py(px(8.0))
                     .border_b_1()
                     .border_color(theme::border())
@@ -733,8 +770,8 @@ impl MessagesPanel {
                         div()
                             .id("sms-search-box")
                             .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
+                            .h(px(30.0))
+                            .px(px(9.0))
                             .bg(theme::surface())
                             .border_1()
                             .border_color(if search_focused {
@@ -745,6 +782,7 @@ impl MessagesPanel {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.0))
                             .cursor_text()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.ui.active_field = ActiveField::Search;
@@ -756,49 +794,77 @@ impl MessagesPanel {
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_size(px(12.0))
-                                    .text_color(if self.ui.search_query.is_empty() {
+                                    .text_color(if !has_query {
                                         theme::rock()
                                     } else {
                                         theme::splash()
                                     })
-                                    .child(if self.ui.search_query.is_empty() {
+                                    .child(if !has_query {
                                         "Filter threads...".to_string()
                                     } else {
                                         self.ui.search_query.clone()
                                     }),
-                            ),
+                            )
+                            .when(has_query, |el| {
+                                el.child(
+                                    div()
+                                        .id("sms-search-clear")
+                                        .flex_none()
+                                        .px(px(3.0))
+                                        .text_size(px(12.0))
+                                        .text_color(theme::rock())
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(theme::splash()))
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.ui.search_query.clear();
+                                            this.rebuild_filtered_indices();
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                )
+                            }),
                     ),
             )
-            // Virtualized scrollable thread list
-            .child(if filtered_count == 0 {
+            // Virtualized scrollable thread list clipped cleanly below the search bar
+            .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(12.0))
-                    .py(px(16.0))
-                    .text_size(px(12.0))
-                    .text_color(theme::rock())
-                    .child(if all_empty {
-                        "No conversations synced yet."
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(if filtered_count == 0 {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(12.0))
+                            .py(px(16.0))
+                            .text_size(px(12.0))
+                            .text_color(theme::rock())
+                            .child(if all_empty {
+                                "No conversations synced yet."
+                            } else {
+                                "No matching threads."
+                            })
+                            .into_any_element()
                     } else {
-                        "No matching threads."
-                    })
-                    .into_any_element()
-            } else {
-                uniform_list(
-                    "sms-thread-list",
-                    filtered_count,
-                    cx.processor(move |this, range, _window, cx| {
-                        this.render_thread_rows(peer, range, cx)
+                        uniform_list(
+                            "sms-thread-list",
+                            filtered_count,
+                            cx.processor(move |this, range, _window, cx| {
+                                this.render_thread_rows(peer, range, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .track_scroll(self.thread_list_scroll.clone())
+                        .into_any_element()
                     }),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .track_scroll(self.thread_list_scroll.clone())
-                .into_any_element()
-            })
+            )
     }
 
     fn render_right_pane(&mut self, peer: PeerId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -855,8 +921,9 @@ impl MessagesPanel {
         if self.ui.composing_new {
             let rec_focused = self.ui.active_field == ActiveField::Recipient;
             return div()
-                .px(px(14.0))
-                .py(px(9.0))
+                .flex_none()
+                .px(px(16.0))
+                .py(px(10.0))
                 .border_b_1()
                 .border_color(theme::border())
                 .bg(theme::ink())
@@ -865,6 +932,7 @@ impl MessagesPanel {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_none()
                         .text_size(px(12.0))
                         .text_color(theme::rock())
                         .child("To:"),
@@ -873,8 +941,9 @@ impl MessagesPanel {
                     div()
                         .id("sms-recipient-box")
                         .flex_1()
-                        .h(px(28.0))
-                        .px(px(8.0))
+                        .min_w_0()
+                        .h(px(30.0))
+                        .px(px(9.0))
                         .bg(theme::surface())
                         .border_1()
                         .border_color(if rec_focused {
@@ -892,6 +961,10 @@ impl MessagesPanel {
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(12.5))
                                 .text_color(if self.ui.new_recipient.is_empty() {
                                     theme::rock()
@@ -928,30 +1001,38 @@ impl MessagesPanel {
             let tid = summary.thread_id;
             let avatar_img = cached_avatar(&mut self.image_cache, tid, &summary.avatar_jpeg);
             return div()
-                .px(px(14.0))
-                .py(px(9.0))
+                .flex_none()
+                .px(px(16.0))
+                .py(px(10.0))
                 .border_b_1()
                 .border_color(theme::border())
                 .bg(theme::ink())
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(12.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .min_w_0()
-                        .child(render_avatar(avatar_img, &summary.display_name, 26.0))
+                        .child(render_avatar(avatar_img, &summary.display_name, 32.0))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .min_w_0()
+                                .gap(px(1.0))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(px(13.5))
+                                        .line_height(px(18.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::splash())
                                         .child(summary.display_name.clone()),
@@ -962,7 +1043,11 @@ impl MessagesPanel {
                                     |el| {
                                         el.child(
                                             div()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
                                                 .text_size(px(11.0))
+                                                .line_height(px(15.0))
                                                 .text_color(theme::rock())
                                                 .child(summary.address.clone()),
                                         )
@@ -986,8 +1071,9 @@ impl MessagesPanel {
         }
 
         div()
-            .px(px(14.0))
-            .py(px(11.0))
+            .flex_none()
+            .px(px(16.0))
+            .py(px(12.0))
             .border_b_1()
             .border_color(theme::border())
             .text_size(px(12.5))
@@ -1021,11 +1107,15 @@ impl MessagesPanel {
         let has_messages = thread_msgs.is_some_and(|t| !t.messages.is_empty());
         let show_top_banner = tid.is_some() && has_messages && (has_more || loading);
 
+        let is_group = thread_msgs
+            .map(|t| is_group_conversation(active_summary, &t.messages))
+            .unwrap_or(false);
+
         let message_elements: Vec<AnyElement> = match thread_msgs {
             Some(t) => t
                 .messages
                 .iter()
-                .map(|m| render_message_bubble(m, now_ms, &mut self.image_cache))
+                .map(|m| render_message_bubble(m, now_ms, is_group, &mut self.image_cache))
                 .collect(),
             None => Vec::new(),
         };
@@ -1101,7 +1191,11 @@ impl MessagesPanel {
         }
 
         div()
-            .id("sms-message-history")
+            .id("sms-msg-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
             .track_scroll(&self.message_scroll)
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, _cx| {
                 if this.pending_scroll_to_bottom || this.pending_prepend_anchor.is_some() {
@@ -1116,19 +1210,16 @@ impl MessagesPanel {
                     }
                 }
             }))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(16.0))
-            .py(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
+            .p(px(16.0))
             // Top pagination / loading indicator
             .when(show_top_banner, |el| {
                 let thread_id = tid.unwrap_or(0);
                 el.child(
                     div()
+                        .flex_none()
                         .w_full()
                         .pb(px(4.0))
                         .flex()
@@ -1136,16 +1227,16 @@ impl MessagesPanel {
                         .child(if loading {
                             div()
                                 .px(px(12.0))
-                                .py(px(4.0))
+                                .py(px(5.0))
                                 .text_size(px(11.5))
                                 .text_color(theme::rock())
-                                .child("Loading earlier messages…")
+                                .child("Loading older messages…")
                                 .into_any_element()
                         } else {
                             div()
                                 .id("sms-load-earlier")
                                 .px(px(12.0))
-                                .py(px(4.0))
+                                .py(px(5.0))
                                 .border_1()
                                 .border_color(theme::border())
                                 .bg(theme::surface())
@@ -1166,7 +1257,7 @@ impl MessagesPanel {
                                         .await;
                                     });
                                 }))
-                                .child("Load earlier")
+                                .child("Load older messages")
                                 .into_any_element()
                         }),
                 )
@@ -1175,13 +1266,14 @@ impl MessagesPanel {
             .when(loading && !has_messages, |el| {
                 el.child(
                     div()
+                        .flex_none()
                         .py(px(16.0))
                         .text_size(px(12.0))
                         .text_color(theme::rock())
                         .child("Loading messages..."),
                 )
             })
-            // Messages
+            // Messages (each row is flex_none so variable-height bubbles never shrink or clip)
             .children(message_elements)
             // Pending / status-tracked outbound SMS operations
             .children(pending_elements)
@@ -1189,6 +1281,7 @@ impl MessagesPanel {
             .when(!loading && !has_messages && !has_pending, |el| {
                 el.child(
                     div()
+                        .flex_none()
                         .py(px(24.0))
                         .text_size(px(12.5))
                         .text_color(theme::rock())
@@ -1213,7 +1306,8 @@ impl MessagesPanel {
         let target_for_click = send_target;
 
         div()
-            .px(px(12.0))
+            .flex_none()
+            .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
             .border_color(theme::border())
@@ -1225,9 +1319,10 @@ impl MessagesPanel {
                 div()
                     .id("sms-composer-input")
                     .flex_1()
-                    .min_h(px(34.0))
-                    .px(px(10.0))
-                    .py(px(7.0))
+                    .min_w_0()
+                    .min_h(px(36.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
                     .bg(theme::surface())
                     .border_1()
                     .border_color(if focused {
@@ -1246,7 +1341,8 @@ impl MessagesPanel {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
                             .text_color(if self.ui.draft_body.is_empty() {
                                 theme::rock()
                             } else {
@@ -1263,8 +1359,8 @@ impl MessagesPanel {
                 div()
                     .id("sms-send-btn")
                     .flex_none()
-                    .px(px(14.0))
-                    .py(px(7.0))
+                    .h(px(36.0))
+                    .px(px(16.0))
                     .bg(if can_send {
                         theme::sky()
                     } else {
@@ -1276,7 +1372,11 @@ impl MessagesPanel {
                     } else {
                         theme::border()
                     })
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(if can_send {
                         theme::ink()
                     } else {
@@ -1402,6 +1502,7 @@ fn cached_attachment(cache: &mut ImageCache, part_id: i64, bytes: &[u8]) -> Opti
 // ── Rendering primitives (sharp 0px geometry, Nord slate) ───────────────────
 
 fn render_initials_box(initials: String, size: f32) -> AnyElement {
+    let font_size = if size >= 34.0 { 12.5 } else { 11.0 };
     div()
         .w(px(size))
         .h(px(size))
@@ -1412,7 +1513,7 @@ fn render_initials_box(initials: String, size: f32) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.0))
+        .text_size(px(font_size))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::rock_highlight())
         .child(initials)
@@ -1442,36 +1543,79 @@ fn render_avatar(avatar: Option<Arc<Image>>, display_name: &str, size: f32) -> A
     render_initials_box(initials, size)
 }
 
+fn is_group_conversation(
+    summary: Option<&SmsThreadSummary>,
+    messages: &[SmsChatMessage],
+) -> bool {
+    if let Some(s) = summary
+        && (s.address.contains(',') || s.address.contains(';'))
+    {
+        return true;
+    }
+    let mut first_sender: Option<&str> = None;
+    for m in messages.iter().filter(|m| !m.outgoing) {
+        let sender = if !m.address.is_empty() {
+            m.address.as_str()
+        } else {
+            m.display_name.as_str()
+        };
+        if sender.is_empty() {
+            continue;
+        }
+        match first_sender {
+            None => first_sender = Some(sender),
+            Some(first) if first != sender => return true,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
 fn render_message_bubble(
     msg: &SmsChatMessage,
     now_ms: u64,
+    is_group: bool,
     image_cache: &mut ImageCache,
 ) -> AnyElement {
     let time_str = format_timestamp_ms(msg.timestamp_ms, now_ms);
+    let sender_label: Option<String> = if is_group && !msg.outgoing {
+        let label = if !msg.display_name.is_empty() {
+            msg.display_name.trim()
+        } else {
+            msg.address.trim()
+        };
+        (!label.is_empty()).then(|| label.to_string())
+    } else {
+        None
+    };
+
     let attachments: Vec<AnyElement> = msg
         .attachments
         .iter()
         .map(|att| {
             if let Some(data) = cached_attachment(image_cache, att.part_id, &att.thumbnail_jpeg) {
                 div()
-                    .max_w(px(220.0))
-                    .max_h(px(180.0))
+                    .max_w(px(320.0))
+                    .max_h(px(240.0))
                     .overflow_hidden()
+                    .bg(theme::ink())
+                    .border_1()
+                    .border_color(theme::border())
                     .child(
                         img(data)
-                            .max_w(px(220.0))
-                            .max_h(px(180.0))
+                            .max_w(px(320.0))
+                            .max_h(px(240.0))
                             .object_fit(ObjectFit::Contain),
                     )
                     .into_any_element()
             } else {
                 div()
                     .px(px(8.0))
-                    .py(px(4.0))
+                    .py(px(5.0))
                     .bg(theme::ink())
                     .border_1()
                     .border_color(theme::border())
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(theme::rock_highlight())
                     .child(format!("Attachment · {}", att.mime_type))
                     .into_any_element()
@@ -1480,17 +1624,33 @@ fn render_message_bubble(
         .collect();
 
     div()
+        .flex_none()
         .w_full()
-        .py(px(3.0))
         .flex()
-        .when(msg.outgoing, |el| el.justify_end())
-        .when(!msg.outgoing, |el| el.justify_start())
+        .flex_col()
+        .when(msg.outgoing, |el| el.items_end())
+        .when(!msg.outgoing, |el| el.items_start())
+        .when_some(sender_label, |el, label| {
+            el.child(
+                div()
+                    .mb(px(3.0))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::rock_highlight())
+                    .child(label),
+            )
+        })
         .child(
             div()
-                .max_w(px(460.0))
+                .max_w(px(520.0))
                 .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
+                .px(px(13.0))
+                .py(px(9.0))
+                .rounded_tl(px(10.0))
+                .rounded_tr(px(10.0))
+                .rounded_bl(if msg.outgoing { px(10.0) } else { px(2.0) })
+                .rounded_br(if msg.outgoing { px(2.0) } else { px(10.0) })
                 .bg(if msg.outgoing {
                     theme::water_mid()
                 } else {
@@ -1504,75 +1664,80 @@ fn render_message_bubble(
                 })
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .when(!attachments.is_empty(), |el| {
                     el.child(div().flex().flex_wrap().gap(px(6.0)).children(attachments))
                 })
                 .when(!msg.body.is_empty(), |el| {
                     el.child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
+                            .line_height(px(19.0))
                             .text_color(theme::splash())
                             .child(msg.body.clone()),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .text_size(px(10.0))
-                        .text_color(theme::rock())
-                        .child(time_str),
-                ),
+                }),
         )
+        .when(!time_str.is_empty(), |el| {
+            el.child(
+                div()
+                    .mt(px(3.0))
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .text_color(theme::rock())
+                    .child(time_str),
+            )
+        })
         .into_any_element()
 }
 
 fn render_pending_bubble(op: &PendingSms) -> AnyElement {
     let (badge_label, badge_color) = match &op.state {
         OperationState::Queued | OperationState::Sent | OperationState::Accepted => {
-            ("Sending...".to_string(), theme::sky())
+            ("Sending…".to_string(), theme::sky())
         }
         OperationState::Completed => ("Sent".to_string(), theme::green()),
         OperationState::OutcomeUnknown => (
             "Outcome unknown (disconnected before ack — not retried)".to_string(),
-            rgb(0xebcb8b), // Nord yellow
+            theme::warning(),
         ),
-        OperationState::Failed { reason } => (
-            format!("Failed: {reason}"),
-            rgb(0xbf616a), // Nord red
-        ),
+        OperationState::Failed { reason } => (format!("Failed: {reason}"), theme::danger()),
     };
 
     div()
+        .flex_none()
         .w_full()
         .flex()
-        .justify_end()
+        .flex_col()
+        .items_end()
         .child(
             div()
-                .max_w(px(460.0))
-                .px(px(11.0))
-                .py(px(8.0))
+                .max_w(px(520.0))
+                .min_w_0()
+                .px(px(13.0))
+                .py(px(9.0))
+                .rounded_tl(px(10.0))
+                .rounded_tr(px(10.0))
+                .rounded_bl(px(10.0))
+                .rounded_br(px(2.0))
                 .bg(theme::water_mid())
                 .border_1()
                 .border_color(badge_color)
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
+                        .line_height(px(19.0))
                         .text_color(theme::splash())
                         .child(op.body.clone()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .text_size(px(10.5))
-                        .text_color(badge_color)
-                        .child(badge_label),
                 ),
+        )
+        .child(
+            div()
+                .mt(px(3.0))
+                .text_size(px(10.5))
+                .line_height(px(14.0))
+                .text_color(badge_color)
+                .child(badge_label),
         )
         .into_any_element()
 }
@@ -1647,11 +1812,24 @@ fn initials_for(name: &str) -> String {
 }
 
 fn truncate_single_line(s: &str, max_chars: usize) -> String {
-    let single = s.replace(['\n', '\r'], " ");
-    let mut chars = single.chars();
+    let mut single = String::with_capacity(s.len().min(max_chars * 4));
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' || ch == ' ' {
+            if !prev_space {
+                single.push(' ');
+                prev_space = true;
+            }
+        } else {
+            single.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = single.trim_end();
+    let mut chars = trimmed.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
-        format!("{collected}…")
+        format!("{}…", collected.trim_end())
     } else {
         collected
     }

@@ -1,47 +1,85 @@
 import SwiftUI
 
 struct ClipboardView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var clipboardPlugin: ClipboardPlugin
 
+    private var isRegular: Bool { horizontalSizeClass == .regular }
+
     var body: some View {
+        let p = themeStore.palette
         VStack(spacing: 0) {
+            // Action bar matching desktop-clipboard.png
+            HStack(spacing: 10) {
+                Text("Clipboard")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+
+                Spacer()
+
+                AnchorPrimaryButton(title: "Send to Desktop") {
+                    clipboardPlugin.sendCurrentClipboard()
+                }
+
+                if !clipboardPlugin.history.isEmpty {
+                    AnchorSecondaryButton(title: "Clear history") {
+                        clipboardPlugin.clearHistory()
+                    }
+                }
+            }
+            .padding(.horizontal, isRegular ? 24 : 16)
+            .padding(.vertical, 12)
+            .background(p.bg)
+
+            AnchorDivider()
+
             if let notice = clipboardPlugin.notice {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                HStack(spacing: 8) {
+                    Text(notice)
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.warning)
+                    Spacer()
+                }
+                .padding(.horizontal, isRegular ? 24 : 16)
+                .padding(.vertical, 8)
+                .background(p.surface)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(p.border).frame(height: 1)
+                }
             }
 
-            // History
             if clipboardPlugin.history.isEmpty {
                 Spacer()
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     Image("AndroidClipboard")
                         .renderingMode(.template)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 44, height: 44)
-                        .foregroundColor(.anchorGray.opacity(0.4))
+                        .frame(width: 34, height: 34)
+                        .foregroundStyle(p.textFaint)
                     Text("No clipboard history yet")
-                        .font(.system(size: 14))
-                        .foregroundColor(.anchorGray)
-                    Text("Copy text on your desktop or tap Send above")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Copy text on your desktop or tap Send to Desktop.")
                         .font(.system(size: 12))
-                        .foregroundColor(.anchorGray.opacity(0.6))
+                        .foregroundStyle(p.textFaint)
                 }
+                .padding(24)
                 Spacer()
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(spacing: 0) {
                             ForEach(clipboardPlugin.history) { entry in
-                                ClipboardHistoryCard(entry: entry, onCopy: clipboardPlugin.copyToLocalClipboard)
-                                    .id(entry.id)
+                                ClipboardHistoryCard(
+                                    entry: entry,
+                                    onCopy: clipboardPlugin.copyToLocalClipboard
+                                )
+                                .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, isRegular ? 24 : 16)
                         .padding(.vertical, 8)
                     }
                     .onChange(of: clipboardPlugin.history.count) {
@@ -54,104 +92,69 @@ struct ClipboardView: View {
                 }
             }
         }
-        .background(Color.charcoalBlack)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack(spacing: 12) {
-                if !clipboardPlugin.history.isEmpty {
-                    Button("Clear") { clipboardPlugin.clearHistory() }
-                        .foregroundColor(.anchorGray)
-                }
-                Spacer()
-                Button(action: { clipboardPlugin.sendCurrentClipboard() }) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "paperplane.fill")
-                        Text("Send to Desktop")
-                    }
-                    .font(.system(size: 14, weight: .medium))
-                    .padding(.horizontal, 20)
-                    .frame(height: 44)
-                    .background(Color.darkGray)
-                    .foregroundColor(.offWhite)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(Color.charcoalBlack)
-            .overlay(alignment: .top) {
-                Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-            }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.bg)
     }
 }
 
 struct ClipboardHistoryCard: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let entry: ClipboardHistoryEntry
     let onCopy: (ClipboardHistoryEntry) -> Void
 
     var body: some View {
+        let p = themeStore.palette
         VStack(alignment: .leading, spacing: 8) {
-            // Header row: direction and quiet metadata.
-            HStack {
-                Text(entry.source == "local" ? "Sent" : "Received")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.anchorGray)
-
-                Spacer()
-
-                // Size · compressed · time
-                HStack(spacing: 5) {
-                    Text(formatSize(entry.sizeBytes))
-                        .font(.system(size: 10))
-                        .foregroundColor(.anchorGray)
-                    if entry.compressed {
-                        Text("·")
-                            .font(.system(size: 10))
-                            .foregroundColor(.anchorGray.opacity(0.5))
-                        Text("compressed")
-                            .font(.system(size: 10))
-                            .foregroundColor(.anchorGray)
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if entry.isImage, let imageData = entry.imageData, let uiImage = UIImage(data: imageData) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxHeight: 180)
+                            .clipShape(Rectangle())
+                            .overlay {
+                                Rectangle().stroke(p.border, lineWidth: 1)
+                            }
+                    } else if let text = entry.text {
+                        Text(text)
+                            .font(.system(size: 13))
+                            .foregroundStyle(p.textPrimary)
+                            .lineLimit(3)
                     }
-                    Text("·")
-                        .font(.system(size: 10))
-                        .foregroundColor(.anchorGray.opacity(0.5))
-                    Text(entry.timestamp, style: .time)
-                        .font(.system(size: 10))
-                        .foregroundColor(.anchorGray)
+
+                    HStack(spacing: 6) {
+                        Text(entry.source == "local" ? "Sent" : "Received")
+                        Text("·")
+                        Text(formatSize(entry.sizeBytes))
+                        Text("·")
+                        Text(entry.timestamp, style: .time)
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.textFaint)
+                }
+
+                Spacer(minLength: 8)
+
+                AnchorSecondaryButton(title: "Copy") {
+                    onCopy(entry)
                 }
             }
-
-            // Content: image or text
-            if entry.isImage, let imageData = entry.imageData, let uiImage = UIImage(data: imageData) {
-                SwiftUI.Image(uiImage: uiImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxHeight: 200)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-            } else if let text = entry.text {
-                Text(text)
-                    .font(.system(size: 13))
-                    .foregroundColor(.offWhite.opacity(0.9))
-                    .lineLimit(4)
-                    .lineSpacing(3)
-            }
-
-            Text(entry.isImage ? "Tap to copy image" : "Tap to copy")
-                .font(.system(size: 10))
-                .foregroundColor(.anchorGray.opacity(0.5))
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.darkGray.opacity(0.55))
+        .padding(.vertical, 12)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
+        .contentShape(Rectangle())
         .onTapGesture {
             onCopy(entry)
         }
     }
 
     private func formatSize(_ bytes: Int) -> String {
-        if bytes < 1024 { return "\(bytes)B" }
-        if bytes < 1024 * 1024 { return "\(bytes / 1024)KB" }
-        return String(format: "%.1fMB", Double(bytes) / (1024.0 * 1024.0))
+        if bytes < 1024 { return "\(bytes) B" }
+        if bytes < 1024 * 1024 { return "\(bytes / 1024) KB" }
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
     }
 }
 
@@ -159,17 +162,15 @@ struct ClipboardHistoryCard: View {
 struct ClipboardView_Previews: PreviewProvider {
     static var previews: some View {
         Group {
-            ScreenWithTopBar(title: "Clipboard", onMenu: {}) {
-                ClipboardView(clipboardPlugin: .preview(history: ClipboardHistoryEntry.previewSamples))
-            }
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Clipboard Filled")
+            ClipboardView(clipboardPlugin: .preview(history: ClipboardHistoryEntry.previewSamples))
+                .environmentObject(ThemeStore.shared)
+                .preferredColorScheme(.dark)
+                .previewDisplayName("Clipboard Filled")
 
-            ScreenWithTopBar(title: "Clipboard", onMenu: {}) {
-                ClipboardView(clipboardPlugin: .preview())
-            }
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Clipboard Empty")
+            ClipboardView(clipboardPlugin: .preview())
+                .environmentObject(ThemeStore.shared)
+                .preferredColorScheme(.dark)
+                .previewDisplayName("Clipboard Empty")
         }
     }
 }

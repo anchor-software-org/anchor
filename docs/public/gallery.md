@@ -1,77 +1,59 @@
 # Gallery
 
-A visual tour of what Anchor can do across Linux Wayland and Android — all from a single native app.
+These screenshots show Anchor running on Linux Wayland with paired Android devices.
 
-> All screenshots below were captured from Anchor's isolated mock demo (`cargo run --example gallery_demo`) using synthetic devices and sample data.
+> All screenshots were captured using synthetic sample devices and data.
 
----
+## Multi-device workspace
 
-## Multi-Device Workspace
+Connect phones, tablets, and desktops over Wi-Fi or USB tethering on an encrypted QUIC connection. View link transport, battery level, and charging status for each device, and switch between peers from the sidebar.
 
-Connect phones, tablets, and desktops over **Wi-Fi** or **USB tethering** on a single encrypted QUIC connection. See live link transport, battery percentage, and charging status at a glance, with instant switching between peers.
+![Paired devices connected over USB and Wi-Fi with live battery status](./assets/gallery/desktop-devices.png)
 
-![Paired devices connected over USB and Wi-Fi with live battery status](assets/gallery/desktop-devices.png)
+## Virtual displays and Sideboat
 
----
+Use your phone or tablet as a second Linux Wayland monitor. Match the resolution and DPI of a connected device, or set a custom resolution. Stream with hardware H.264 encoding and touch, pointer, and keyboard input.
 
-## Virtual Displays & Sideboat
+![Virtual display builder matching Pixel 9 Pro and Galaxy Tab S10 dimensions](./assets/gallery/desktop-display.png)
 
-Turn your phone or tablet into a second Linux Wayland monitor. Match the exact resolution and DPI of any connected device (in portrait or landscape, at `0.25×`, `0.5×`, `Native`, or `2×` scale) or define a custom resolution, then stream with low-latency hardware H.264 encoding and full touch/pointer/keyboard input.
+## SMS and MMS messaging
 
-![Virtual display builder matching Pixel 9 Pro and Galaxy Tab S10 dimensions](assets/gallery/desktop-display.png)
+Read synced conversation threads, filter contacts, view attachments, and reply to messages from your Linux desktop.
 
----
+![Synced SMS conversation threads and chat view on Linux desktop](./assets/gallery/desktop-messages.png)
 
-## SMS & MMS Messaging
+## Media controls and now playing
 
-Browse synced conversation threads, filter contacts, view attachments, and reply to texts directly from Linux without picking up your phone.
+See what is playing on your phone with album art and track details. Control playback with `Prev`, `Play`/`Pause`, and `Next`, or use Linux MPRIS2 media keys.
 
-![Synced SMS conversation threads and chat view on Linux desktop](assets/gallery/desktop-messages.png)
+![Now playing card with square album artwork and transport controls](./assets/gallery/desktop-media.png)
 
----
+## Live notifications
 
-## Media Controls & Now Playing
+Forward Android notifications to your Wayland notification daemon. Review recent alerts in the device overview tab.
 
-See what's playing on your phone with cover art and track metadata, control playback (`Prev`, `Play`/`Pause`, `Next`), and integrate automatically with Linux MPRIS2 media keys.
+![Mirrored Android notifications in the device overview tab](./assets/gallery/desktop-overview.png)
 
-![Now playing card with square album artwork and transport controls](assets/gallery/desktop-media.png)
+## Clipboard sync
 
----
+Sync clipboard text across devices automatically, or send items to a specific device with one click.
 
-## Live Notifications
+![Clipboard sync history with auto-send toggle and per-device targeting](./assets/gallery/desktop-clipboard.png)
 
-Mirror Android notifications to your Wayland desktop notification daemon and review recent alerts inside each device's overview tab.
+## Remote commands
 
-![Mirrored Android notifications in the device overview tab](assets/gallery/desktop-overview.png)
+Save reusable shell commands on Linux. Run them in **Headless (capture)** mode for scripts or **Detached (GUI)** mode for desktop apps, either locally or from your phone.
 
----
+![Saved shell commands with headless and detached GUI execution modes](./assets/gallery/desktop-commands.png)
 
-## Clipboard Sync
+## Themes and custom theme maker
 
-Automatically sync clipboard text across devices or send snippets to specific peers with one click.
+Pick a built-in palette (**Anchor Nord**, **Catppuccin Mocha**, **Tokyo Night**, **Gruvbox Dark**, **Everforest Dark**) or edit hex colors live. Export themes as JSON and sync them to Android to update both the app palette and the adaptive launcher icon.
 
-![Clipboard sync history with auto-send toggle and per-device targeting](assets/gallery/desktop-clipboard.png)
+![Themes browser and live custom theme maker with mobile sync](./assets/gallery/desktop-themes.png)
 
----
+## Command palette (`Ctrl+K`)
 
-## Remote Commands
+Jump between paired devices, views, and actions with `Ctrl+K`. Scale the interface with `Ctrl+`, `Ctrl-`, and `Ctrl+0`.
 
-Define reusable shell commands — either **Headless (capture)** for scripts or **Detached (GUI)** for launching desktop apps — and trigger them locally or from your phone.
-
-![Saved shell commands with headless and detached GUI execution modes](assets/gallery/desktop-commands.png)
-
----
-
-## Themes & Custom Theme Maker
-
-Switch between built-in palettes (**Anchor Nord**, **Catppuccin Mocha**, **Tokyo Night**, **Gruvbox Dark**, **Everforest Dark**), build your own theme with live hex editing, import/export versioned JSON, and **Sync & apply** straight to your phone (updating the Android app palette and adaptive home-screen icon together).
-
-![Themes browser and live custom theme maker with mobile sync](assets/gallery/desktop-themes.png)
-
----
-
-## Keyboard-First Command Palette (`Ctrl+K`)
-
-Jump between paired devices, global views, and quick actions from anywhere with `Ctrl+K`, or scale the entire interface with `Ctrl+` / `Ctrl-` / `Ctrl+0`.
-
-![Ctrl+K command palette filtering devices, views, and actions](assets/gallery/desktop-palette.png)
+![Ctrl+K command palette filtering devices, views, and actions](./assets/gallery/desktop-palette.png)

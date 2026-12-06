@@ -530,6 +530,24 @@ async fn run_display_actor(
                     .await;
                 }
 
+                // A peer can only display one active stream at a time: evict any prior
+                // session on this peer (and unplug its old virtual output if unused).
+                let old_ids: Vec<DisplaySessionId> = sessions
+                    .iter()
+                    .filter(|(_, s)| s.peer == peer)
+                    .map(|(sid, _)| *sid)
+                    .collect();
+                for old_id in old_ids {
+                    if let Some(old) = sessions.remove(&old_id)
+                        && matches!(old.mode, DisplayMode::Extend { .. })
+                        && old.output != output_id
+                        && !sessions.values().any(|s| s.output == old.output)
+                    {
+                        let _ = backend.remove_virtual_output(&old.output);
+                        state.outputs.retain(|o| o.id != old.output);
+                    }
+                }
+
                 let id = DisplaySessionId(ids.next());
                 sessions.insert(
                     id,
@@ -583,9 +601,81 @@ async fn run_display_actor(
                 }
             }
             Cmd::RemoveVirtualOutput { id, reply } => {
+                // Collect every peer actively streaming this output (either via a desktop-created
+                // DisplaySession or via a phone-initiated remote_screen_start / selected_output).
+                let mut affected_peers: Vec<(PeerId, Option<SessionGen>)> = Vec::new();
+                let mut removed_session_ids = Vec::new();
+                for (sid, s) in &sessions {
+                    if s.output == id {
+                        removed_session_ids.push(*sid);
+                        affected_peers.push((s.peer, Some(s.session_gen)));
+                    }
+                }
+                for sid in removed_session_ids {
+                    sessions.remove(&sid);
+                }
+                for (peer, sel_out) in &selected_outputs {
+                    if *sel_out == id.0 && !affected_peers.iter().any(|(p, _)| p == peer) {
+                        affected_peers.push((*peer, None));
+                    }
+                }
+                selected_outputs.retain(|_, out| *out != id.0);
+
+                // Stop the screencopy/encoder worker and notify every affected phone BEFORE
+                // unplugging the virtual output so neither side keeps streaming a dead output.
+                for (peer, maybe_gen) in affected_peers {
+                    state.remote_screen_starts.remove(&peer);
+                    state.peer_metrics.remove(&peer);
+                    let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
+                    if let Ok(Some((cur_gen, session))) =
+                        peers.session_for(peer, LinkPreference::QuicOnly).await
+                        && maybe_gen.is_none_or(|g| g == cur_gen)
+                        && let Some(&cid) = open_outbound.get(&(peer, cur_gen))
+                    {
+                        let stop_bytes = v2::capabilities::screen::ScreenStop {}.encode_to_vec();
+                        let _ = session
+                            .send_record(cid, screen::STOP_TYPE_URL, stop_bytes)
+                            .await;
+                        let idle_bytes = screen::encode_status(screen::ScreenStatus {
+                            state: v2::capabilities::screen::ScreenState::Stopped as i32,
+                            output_id: String::new(),
+                            width: 0,
+                            height: 0,
+                            fps: 0,
+                            bitrate_kbps: 0,
+                        });
+                        let _ = session
+                            .send_record(cid, screen::STATUS_TYPE_URL, idle_bytes)
+                            .await;
+                    }
+                }
+
                 let _ = backend.remove_virtual_output(&id);
                 state.outputs.retain(|o| o.id != id);
-                sessions.retain(|_, s| s.output != id);
+                // Refresh output list on every connected screen capability so phones drop the removed output.
+                for (&(peer, cur_gen), &cid) in &open_outbound {
+                    if let Ok(Some((live_gen, session))) =
+                        peers.session_for(peer, LinkPreference::QuicOnly).await
+                        && live_gen == cur_gen
+                    {
+                        let list_bytes = screen::encode_output_list(
+                            state
+                                .outputs
+                                .iter()
+                                .map(|o| screen::ScreenOutput {
+                                    output_id: o.id.0.clone(),
+                                    display_name: o.name.clone(),
+                                    width: o.width,
+                                    height: o.height,
+                                    refresh_millihz: o.refresh_mhz,
+                                })
+                                .collect(),
+                        );
+                        let _ = session
+                            .send_record(cid, screen::OUTPUT_LIST_TYPE_URL, list_bytes)
+                            .await;
+                    }
+                }
                 publish(&mut state, &sessions, &state_tx);
                 let _ = reply.send(Ok(()));
             }
@@ -746,6 +836,35 @@ async fn run_display_actor(
                             .unwrap_or(sel.output_id);
                         if !resolved.is_empty() {
                             selected_outputs.insert(peer, resolved.clone());
+                            let mut updated_session = false;
+                            let mut to_unplug = Vec::new();
+                            for s in sessions.values_mut() {
+                                if s.peer == peer && s.state == DisplaySessionState::Live {
+                                    if matches!(s.mode, DisplayMode::Extend { .. })
+                                        && s.output.0 != resolved
+                                    {
+                                        to_unplug.push(s.output.clone());
+                                        s.mode = DisplayMode::Mirror {
+                                            output: OutputId(resolved.clone()),
+                                        };
+                                    }
+                                    s.output = OutputId(resolved.clone());
+                                    updated_session = true;
+                                }
+                            }
+                            for old_out in to_unplug {
+                                if !sessions.values().any(|s| s.output == old_out) {
+                                    let _ = backend.remove_virtual_output(&old_out);
+                                    state.outputs.retain(|o| o.id != old_out);
+                                }
+                            }
+                            if state.remote_screen_starts.contains_key(&peer) {
+                                state.remote_screen_starts.insert(peer, resolved.clone());
+                                updated_session = true;
+                            }
+                            if updated_session {
+                                publish(&mut state, &sessions, &state_tx);
+                            }
                             let is_active = state.remote_screen_starts.contains_key(&peer)
                                 || sessions.values().any(|s| {
                                     s.peer == peer && s.state == DisplaySessionState::Live

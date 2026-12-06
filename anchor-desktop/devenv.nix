@@ -23,6 +23,7 @@
     fontconfig
     freetype
     ibm-plex
+    noto-fonts-color-emoji
     wayland
     wl-clipboard
     playerctl
@@ -43,6 +44,7 @@
   # Used by Rust crates that generate bindings with bindgen.
   env.LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
   env.ANCHOR_FONT_DIR = "${pkgs.ibm-plex}/share/fonts/opentype";
+  env.ANCHOR_EMOJI_FONT = "${pkgs.noto-fonts-color-emoji}/share/fonts/noto/NotoColorEmoji.ttf";
 
   env.LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
     pkgs.vulkan-loader

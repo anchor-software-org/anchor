@@ -35,6 +35,7 @@ impl MockBluetoothBackend {
                     available: true,
                     powered: powered && !soft_blocked,
                     soft_blocked,
+                    address: Some([0x04, 0xCF, 0x4B, 0x20, 0xE6, 0x2F]),
                     name: "vm-hci0".into(),
                     discovering: false,
                 },
@@ -364,12 +365,16 @@ async fn bluetooth_call_audio_route_mute_and_volume_invariants() {
     // Incoming call -> route audio to PC -> mute -> clamp volume -> end call.
     core.bluetooth
         .set_active_call(Some(ActiveCallInfo {
+            call_id: "call-42".into(),
             peer: phone_peer,
             caller_name: "Alex Rivera".into(),
             caller_number: "+1 555-0142".into(),
             phase: CallPhase::Active,
+            muted: false,
             audio_on_pc: false,
             started_at_unix_ms: 1_700_000_000_000,
+            can_answer: false,
+            can_hangup: true,
         }))
         .await;
     core.bluetooth
@@ -413,6 +418,241 @@ async fn bluetooth_call_audio_route_mute_and_volume_invariants() {
     assert!(!snap.active_links.contains(&LinkKind::Bluetooth));
 
     core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_capability_ringing_answer_mute_route_hangup_and_disconnect_cleanup() {
+    use anchor_sdk::{LinkPreference, PeerEvent, SessionEvent, calls};
+
+    let (d_id, d_fp) = make_cert();
+    let (p_id, p_fp) = make_cert();
+    let desktop_peer = PeerId([0xC1; NODE_ID_BYTES]);
+    let phone_peer = PeerId([0xC2; NODE_ID_BYTES]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = AnchorCore::start(CoreConfig {
+        endpoint: EndpointConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            identity: d_id,
+            session_identity: SessionIdentity {
+                node_id: desktop_peer.0,
+                display_name: "Workstation".into(),
+                device_kind: v2::DeviceKind::Desktop as i32,
+                endpoints: vec![v2::EndpointAdvertisement {
+                    endpoint_id: "io.anchor.desktop".into(),
+                    capabilities: vec![calls::advertisement()],
+                }],
+            },
+        },
+        shared_folder: dir.path().to_path_buf(),
+        environment: EnvironmentCapabilities::default(),
+        output_backend: Box::new(VirtualOutputBackend::default()),
+    })
+    .unwrap();
+
+    let phone = PeersHandle::start(EndpointConfig {
+        bind_address: "127.0.0.1:0".parse().unwrap(),
+        identity: p_id,
+        session_identity: SessionIdentity {
+            node_id: phone_peer.0,
+            display_name: "Pixel 9 Pro".into(),
+            device_kind: v2::DeviceKind::Phone as i32,
+            endpoints: vec![],
+        },
+    })
+    .unwrap();
+
+    core.peers
+        .add_trusted_peer(TrustedPeer {
+            id: phone_peer,
+            display_name: "Pixel 9 Pro".into(),
+            device_kind: v2::DeviceKind::Phone as i32,
+            certificate_fingerprint: p_fp,
+            server_name: "anchor.local".into(),
+        })
+        .await
+        .unwrap();
+    core.peers
+        .record_address(
+            phone_peer,
+            PeerEndpoint::Udp(phone.local_addr()),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+    phone
+        .add_trusted_peer(TrustedPeer {
+            id: desktop_peer,
+            display_name: "Workstation".into(),
+            device_kind: v2::DeviceKind::Desktop as i32,
+            certificate_fingerprint: d_fp,
+            server_name: "anchor.local".into(),
+        })
+        .await
+        .unwrap();
+    phone
+        .record_address(
+            desktop_peer,
+            PeerEndpoint::Udp(core.peers.local_addr()),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+    core.peers.connect(phone_peer).await.unwrap();
+
+    let mut phone_ev = phone.subscribe();
+    let (_, sess) = phone
+        .session_for(desktop_peer, LinkPreference::Fastest)
+        .await
+        .unwrap()
+        .expect("phone session");
+    let (_, cid) = sess
+        .request_capability_open(
+            "io.anchor.desktop",
+            calls::CAPABILITY_NAME,
+            calls::CAPABILITY_MAJOR,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Phone reports incoming ringing call.
+    sess.send_record(
+        cid,
+        calls::STATE_TYPE_URL,
+        calls::encode_state(calls::CallState {
+            call_id: "c-100".into(),
+            caller_name: "Alex Rivera".into(),
+            caller_number: "+1 555-0142".into(),
+            phase: calls::CallStatePhase::Ringing as i32,
+            muted: false,
+            audio_on_pc: false,
+            started_at_unix_ms: 1_700_000_000_000,
+            can_answer: true,
+            can_hangup: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut bt_rx = core.bluetooth.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bt_rx
+                .borrow()
+                .call_audio
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.call_id == "c-100" && c.phase == CallPhase::Ringing)
+            {
+                return;
+            }
+            bt_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("desktop should see ringing call");
+
+    // 2. Desktop sends Answer command -> Phone receives it over QUIC.
+    core.bluetooth
+        .send_call_command(
+            phone_peer,
+            "c-100",
+            calls::CallCommandAction::Answer,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(PeerEvent::SessionEvent {
+                event:
+                    SessionEvent::CapabilityRecord {
+                        type_url, payload, ..
+                    },
+                ..
+            }) = phone_ev.recv().await
+                && type_url == calls::COMMAND_TYPE_URL
+            {
+                return calls::decode_command(&payload).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("phone should receive Answer command");
+    assert_eq!(received.call_id, "c-100");
+    assert_eq!(received.action, calls::CallCommandAction::Answer as i32);
+    assert!(received.audio_on_pc);
+
+    // 3. Phone transitions call to Ended -> Desktop clears active call.
+    sess.send_record(
+        cid,
+        calls::STATE_TYPE_URL,
+        calls::encode_state(calls::CallState {
+            call_id: "c-100".into(),
+            phase: calls::CallStatePhase::Ended as i32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bt_rx.borrow().call_audio.active_call.is_none() {
+                return;
+            }
+            bt_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("desktop should clear ended call");
+
+    // 4. Phone starts another call and disconnects abruptly -> Desktop clears stale call.
+    sess.send_record(
+        cid,
+        calls::STATE_TYPE_URL,
+        calls::encode_state(calls::CallState {
+            call_id: "c-101".into(),
+            caller_name: "Maya Chen".into(),
+            phase: calls::CallStatePhase::Ringing as i32,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bt_rx
+                .borrow()
+                .call_audio
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.call_id == "c-101")
+            {
+                return;
+            }
+            bt_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    phone.disconnect(desktop_peer).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bt_rx.borrow().call_audio.active_call.is_none() {
+                return;
+            }
+            bt_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("disconnect must clear stale active call");
+
+    core.shutdown().await;
+    phone.shutdown().await;
 }
 
 #[derive(Clone, Debug)]

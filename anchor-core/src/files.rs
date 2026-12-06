@@ -3,8 +3,9 @@
 
 use std::{
     collections::HashMap,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anchor_sdk::{
@@ -18,6 +19,12 @@ use crate::types::{IdGen, OperationId, OperationState};
 
 /// Max file size accepted on a single in-band stream in this build (256 MiB).
 const MAX_STREAM_FILE_BYTES: usize = 256 * 1024 * 1024;
+/// Chunk size used for streaming file I/O and QUIC send/recv loops (64 KiB).
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Minimum byte delta between live progress publications (128 KiB).
+const PROGRESS_EMIT_BYTES: u64 = 128 * 1024;
+/// Minimum time interval between live progress publications (50 ms).
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferDirection {
@@ -32,6 +39,7 @@ pub struct TransferRecord {
     pub file_name: String,
     pub direction: TransferDirection,
     pub size_bytes: u64,
+    pub bytes_done: u64,
     pub final_path: Option<PathBuf>,
     pub state: OperationState,
 }
@@ -73,6 +81,20 @@ enum Cmd {
         bytes: Vec<u8>,
         expected_sha256: [u8; 32],
         reply: oneshot::Sender<Result<(OperationId, PathBuf), FileError>>,
+    },
+    StreamChunk {
+        peer: PeerId,
+        quic_stream_id: u64,
+        chunk: Vec<u8>,
+    },
+    StreamFinished {
+        peer: PeerId,
+        quic_stream_id: u64,
+    },
+    StreamFailed {
+        peer: PeerId,
+        quic_stream_id: u64,
+        reason: String,
     },
     WireEvent {
         peer: PeerId,
@@ -201,6 +223,180 @@ impl FilesHandle {
     }
 }
 
+struct PendingFileOffer {
+    op_id: OperationId,
+    file_name: String,
+    expected_sha256: [u8; 32],
+}
+
+struct InboundStreamSink {
+    staging_path: PathBuf,
+    file: Option<std::fs::File>,
+    hasher: Sha256,
+    bytes_received: u64,
+    last_emitted_bytes: u64,
+    last_emitted_at: Instant,
+    finished: bool,
+    final_sha256: Option<[u8; 32]>,
+    failed: Option<String>,
+}
+
+impl InboundStreamSink {
+    fn create(shared_folder: &Path, ids: &IdGen) -> Self {
+        let _ = std::fs::create_dir_all(shared_folder);
+        let staging_path = shared_folder.join(format!(".anchor-part-{}", ids.next()));
+        let (file, failed) = match std::fs::File::create(&staging_path) {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        Self {
+            staging_path,
+            file,
+            hasher: Sha256::new(),
+            bytes_received: 0,
+            last_emitted_bytes: 0,
+            last_emitted_at: Instant::now(),
+            finished: false,
+            final_sha256: None,
+            failed,
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) {
+        if self.failed.is_some() || self.finished {
+            return;
+        }
+        if let Some(file) = self.file.as_mut() {
+            if let Err(e) = file.write_all(chunk) {
+                self.failed = Some(format!("failed writing staged file: {e}"));
+                self.file = None;
+                return;
+            }
+            self.hasher.update(chunk);
+            self.bytes_received += chunk.len() as u64;
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(mut file) = self.file.take()
+            && let Err(e) = file.flush()
+            && self.failed.is_none()
+        {
+            self.failed = Some(format!("failed flushing staged file: {e}"));
+        }
+        if self.failed.is_none() {
+            let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
+            self.final_sha256 = Some(digest);
+        }
+        self.finished = true;
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.file = None;
+        if self.failed.is_none() {
+            self.failed = Some(reason);
+        }
+        self.finished = true;
+    }
+
+    fn cleanup(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.staging_path);
+    }
+}
+
+fn update_transfer_progress(
+    state: &mut FilesState,
+    state_tx: &watch::Sender<FilesState>,
+    op_id: OperationId,
+    bytes_done: u64,
+) {
+    if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == op_id) {
+        rec.bytes_done = bytes_done;
+        let _ = state_tx.send(state.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_finalize_inbound_transfer(
+    peer: PeerId,
+    transfer_id: &[u8; 16],
+    quic_stream_id: u64,
+    pending_offers: &mut HashMap<(PeerId, [u8; 16]), PendingFileOffer>,
+    inbound_streams: &mut HashMap<(PeerId, u64), InboundStreamSink>,
+    stream_to_transfer: &mut HashMap<(PeerId, u64), [u8; 16]>,
+    transfer_to_stream: &mut HashMap<(PeerId, [u8; 16]), u64>,
+    state: &mut FilesState,
+    state_tx: &watch::Sender<FilesState>,
+) {
+    let stream_ready = inbound_streams
+        .get(&(peer, quic_stream_id))
+        .is_some_and(|s| s.finished || s.failed.is_some());
+    if !stream_ready || !pending_offers.contains_key(&(peer, *transfer_id)) {
+        return;
+    }
+    let Some(offer) = pending_offers.remove(&(peer, *transfer_id)) else {
+        return;
+    };
+    let Some(mut sink) = inbound_streams.remove(&(peer, quic_stream_id)) else {
+        return;
+    };
+    stream_to_transfer.remove(&(peer, quic_stream_id));
+    transfer_to_stream.remove(&(peer, *transfer_id));
+
+    // Ensure the staging file handle is closed before renaming or removing.
+    sink.file = None;
+
+    if let Some(reason) = sink.failed.take() {
+        sink.cleanup();
+        if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
+            rec.bytes_done = sink.bytes_received;
+            rec.state = OperationState::Failed { reason };
+        }
+        let _ = state_tx.send(state.clone());
+        return;
+    }
+
+    let hash_matches = sink.final_sha256 == Some(offer.expected_sha256);
+    if !hash_matches {
+        sink.cleanup();
+        if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
+            rec.bytes_done = sink.bytes_received;
+            rec.state = OperationState::Failed {
+                reason: "sha256 integrity mismatch".into(),
+            };
+        }
+        let _ = state_tx.send(state.clone());
+        return;
+    }
+
+    let final_path = state.shared_folder.join(&offer.file_name);
+    let rename_res = std::fs::rename(&sink.staging_path, &final_path);
+    if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
+        rec.size_bytes = sink.bytes_received;
+        rec.bytes_done = sink.bytes_received;
+        match rename_res {
+            Ok(()) => {
+                rec.final_path = Some(final_path);
+                rec.state = OperationState::Completed;
+            }
+            Err(e) => {
+                sink.cleanup();
+                rec.final_path = None;
+                rec.state = OperationState::Failed {
+                    reason: e.to_string(),
+                };
+            }
+        }
+    } else if rename_res.is_err() {
+        sink.cleanup();
+    }
+    let _ = state_tx.send(state.clone());
+}
+
 async fn run_files_actor(
     peers: PeersHandle,
     mut state: FilesState,
@@ -210,6 +406,10 @@ async fn run_files_actor(
 ) {
     let ids = IdGen::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
+    let mut pending_offers: HashMap<(PeerId, [u8; 16]), PendingFileOffer> = HashMap::new();
+    let mut inbound_streams: HashMap<(PeerId, u64), InboundStreamSink> = HashMap::new();
+    let mut stream_to_transfer: HashMap<(PeerId, u64), [u8; 16]> = HashMap::new();
+    let mut transfer_to_stream: HashMap<(PeerId, [u8; 16]), u64> = HashMap::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -219,7 +419,7 @@ async fn run_files_actor(
             }
             Cmd::PeerConnected { peer, generation } => {
                 // Spawn an inbound stream accept loop for this session so incoming
-                // 0-RTT in-band file streams are received and verified automatically.
+                // in-band file streams are received and verified automatically.
                 if let Ok(Some((cur_gen, session))) =
                     peers.session_for(peer, LinkPreference::Fastest).await
                     && cur_gen == generation
@@ -229,36 +429,270 @@ async fn run_files_actor(
             }
             Cmd::PeerDisconnected { peer, generation } => {
                 open_outbound.remove(&(peer, generation));
+                let mut changed = false;
+                pending_offers.retain(|(p, _), offer| {
+                    if *p == peer {
+                        if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id)
+                            && matches!(rec.state, OperationState::Accepted | OperationState::Queued)
+                        {
+                            rec.state = OperationState::Failed {
+                                reason: "peer disconnected".into(),
+                            };
+                            changed = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                inbound_streams.retain(|(p, _), sink| {
+                    if *p == peer {
+                        sink.cleanup();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                stream_to_transfer.retain(|(p, _), _| *p != peer);
+                transfer_to_stream.retain(|(p, _), _| *p != peer);
+                for rec in &mut state.transfers {
+                    if rec.peer == peer
+                        && matches!(
+                            rec.state,
+                            OperationState::Queued | OperationState::Sent | OperationState::Accepted
+                        )
+                    {
+                        rec.state = OperationState::Failed {
+                            reason: "peer disconnected".into(),
+                        };
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = state_tx.send(state.clone());
+                }
+            }
+            Cmd::StreamChunk {
+                peer,
+                quic_stream_id,
+                chunk,
+            } => {
+                let sink = inbound_streams
+                    .entry((peer, quic_stream_id))
+                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                sink.write_chunk(&chunk);
+
+                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied()
+                    && let Some(offer) = pending_offers.get(&(peer, tid))
+                {
+                    let should_emit = sink.bytes_received.saturating_sub(sink.last_emitted_bytes)
+                        >= PROGRESS_EMIT_BYTES
+                        || sink.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL;
+                    if should_emit {
+                        let op_id = offer.op_id;
+                        let done = sink.bytes_received;
+                        sink.last_emitted_bytes = done;
+                        sink.last_emitted_at = Instant::now();
+                        update_transfer_progress(&mut state, &state_tx, op_id, done);
+                    }
+                }
+            }
+            Cmd::StreamFinished {
+                peer,
+                quic_stream_id,
+            } => {
+                let sink = inbound_streams
+                    .entry((peer, quic_stream_id))
+                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                sink.finish();
+                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
+                    try_finalize_inbound_transfer(
+                        peer,
+                        &tid,
+                        quic_stream_id,
+                        &mut pending_offers,
+                        &mut inbound_streams,
+                        &mut stream_to_transfer,
+                        &mut transfer_to_stream,
+                        &mut state,
+                        &state_tx,
+                    );
+                }
+            }
+            Cmd::StreamFailed {
+                peer,
+                quic_stream_id,
+                reason,
+            } => {
+                let sink = inbound_streams
+                    .entry((peer, quic_stream_id))
+                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                sink.fail(reason);
+                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
+                    try_finalize_inbound_transfer(
+                        peer,
+                        &tid,
+                        quic_stream_id,
+                        &mut pending_offers,
+                        &mut inbound_streams,
+                        &mut stream_to_transfer,
+                        &mut transfer_to_stream,
+                        &mut state,
+                        &state_tx,
+                    );
+                }
             }
             Cmd::WireEvent {
                 peer,
                 generation,
                 event,
-            } => {
-                if let SessionEvent::CapabilityOpenRequested {
+            } => match event {
+                SessionEvent::CapabilityOpenRequested {
                     request_id,
                     capability_session_id,
                     endpoint_id,
                     capability_name,
                     capability_major,
-                } = event
-                    && capability_name == files::CAPABILITY_NAME
-                    && capability_major == files::CAPABILITY_MAJOR
-                    && let Ok(Some((cur_gen, session))) =
-                        peers.session_for(peer, LinkPreference::Fastest).await
-                    && cur_gen == generation
+                } if capability_name == files::CAPABILITY_NAME
+                    && capability_major == files::CAPABILITY_MAJOR =>
                 {
-                    let _ = session
-                        .accept_capability_open(
-                            request_id,
-                            capability_session_id,
-                            &endpoint_id,
-                            &capability_name,
-                            capability_major,
-                        )
-                        .await;
+                    if let Ok(Some((cur_gen, session))) =
+                        peers.session_for(peer, LinkPreference::Fastest).await
+                        && cur_gen == generation
+                        && session
+                            .accept_capability_open(
+                                request_id,
+                                capability_session_id,
+                                &endpoint_id,
+                                &capability_name,
+                                capability_major,
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        // Cache inbound capability so Desktop can also send files to peers
+                        // (like Android) that open `org.anchor.files@1` on Desktop.
+                        open_outbound.insert((peer, generation), capability_session_id);
+                    }
                 }
-            }
+                SessionEvent::CapabilityRecord {
+                    capability_session_id,
+                    type_url,
+                    payload,
+                } if type_url == files::OFFER_TYPE_URL => {
+                    open_outbound.insert((peer, generation), capability_session_id);
+                    if let Ok(offer) = files::decode_offer(&payload) {
+                        let safe_name = sanitize_file_name(&offer.filename);
+                        let valid = offer.transfer_id.len() == 16
+                            && offer.sha256.len() == 32
+                            && safe_name.is_some();
+                        if valid && let Some(safe_name) = safe_name {
+                            let mut tid = [0u8; 16];
+                            tid.copy_from_slice(&offer.transfer_id);
+                            let mut sha = [0u8; 32];
+                            sha.copy_from_slice(&offer.sha256);
+
+                            let op_id = OperationId(ids.next());
+                            let already_received = transfer_to_stream
+                                .get(&(peer, tid))
+                                .and_then(|sid| inbound_streams.get(&(peer, *sid)))
+                                .map(|s| s.bytes_received)
+                                .unwrap_or(0);
+
+                            state.transfers.insert(
+                                0,
+                                TransferRecord {
+                                    id: op_id,
+                                    peer,
+                                    file_name: safe_name.clone(),
+                                    direction: TransferDirection::Receive,
+                                    size_bytes: offer.byte_length,
+                                    bytes_done: already_received,
+                                    final_path: None,
+                                    state: OperationState::Accepted,
+                                },
+                            );
+                            let _ = state_tx.send(state.clone());
+
+                            pending_offers.insert(
+                                (peer, tid),
+                                PendingFileOffer {
+                                    op_id,
+                                    file_name: safe_name,
+                                    expected_sha256: sha,
+                                },
+                            );
+                            if let Some(sid) = transfer_to_stream.get(&(peer, tid)).copied() {
+                                try_finalize_inbound_transfer(
+                                    peer,
+                                    &tid,
+                                    sid,
+                                    &mut pending_offers,
+                                    &mut inbound_streams,
+                                    &mut stream_to_transfer,
+                                    &mut transfer_to_stream,
+                                    &mut state,
+                                    &state_tx,
+                                );
+                            }
+                        }
+                        if let Ok(Some((cur_gen, session))) =
+                            peers.session_for(peer, LinkPreference::Fastest).await
+                            && cur_gen == generation
+                        {
+                            let decision = files::encode_decision(files::FileDecision {
+                                transfer_id: offer.transfer_id,
+                                accepted: valid,
+                                ..Default::default()
+                            });
+                            let _ = session
+                                .send_record(
+                                    capability_session_id,
+                                    files::DECISION_TYPE_URL,
+                                    decision,
+                                )
+                                .await;
+                        }
+                    }
+                }
+                SessionEvent::CapabilityRecord {
+                    type_url, payload, ..
+                } if type_url == files::CONTENT_START_TYPE_URL => {
+                    if let Ok(start) = files::decode_content_start(&payload)
+                        && start.transfer_id.len() == 16
+                    {
+                        let mut tid = [0u8; 16];
+                        tid.copy_from_slice(&start.transfer_id);
+                        stream_to_transfer.insert((peer, start.quic_stream_id), tid);
+                        transfer_to_stream.insert((peer, tid), start.quic_stream_id);
+
+                        if let Some(offer) = pending_offers.get(&(peer, tid))
+                            && let Some(sink) =
+                                inbound_streams.get_mut(&(peer, start.quic_stream_id))
+                            && sink.bytes_received > 0
+                        {
+                            let op_id = offer.op_id;
+                            let done = sink.bytes_received;
+                            sink.last_emitted_bytes = done;
+                            sink.last_emitted_at = Instant::now();
+                            update_transfer_progress(&mut state, &state_tx, op_id, done);
+                        }
+
+                        try_finalize_inbound_transfer(
+                            peer,
+                            &tid,
+                            start.quic_stream_id,
+                            &mut pending_offers,
+                            &mut inbound_streams,
+                            &mut stream_to_transfer,
+                            &mut transfer_to_stream,
+                            &mut state,
+                            &state_tx,
+                        );
+                    }
+                }
+                _ => {}
+            },
             Cmd::SendFiles { peer, paths, reply } => {
                 let Some((session_gen, session)) = peers
                     .session_for(peer, LinkPreference::Fastest)
@@ -294,8 +728,8 @@ async fn run_files_actor(
                         .and_then(|n| n.to_str())
                         .unwrap_or("unnamed")
                         .to_string();
-                    let bytes = match std::fs::read(&path) {
-                        Ok(b) => b,
+                    let mut file = match std::fs::File::open(&path) {
+                        Ok(f) => f,
                         Err(e) => {
                             state.transfers.insert(
                                 0,
@@ -305,42 +739,85 @@ async fn run_files_actor(
                                     file_name,
                                     direction: TransferDirection::Send,
                                     size_bytes: 0,
+                                    bytes_done: 0,
                                     final_path: Some(path),
                                     state: OperationState::Failed {
                                         reason: e.to_string(),
                                     },
                                 },
                             );
+                            let _ = state_tx.send(state.clone());
                             op_ids.push(id);
                             continue;
                         }
                     };
-                    let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-                    let transfer_state =
-                        match stream_file_to_peer(&session, cap_id, &file_name, &bytes, sha256)
-                            .await
-                        {
-                            Ok(()) => OperationState::Completed,
-                            Err(e) => OperationState::Failed {
-                                reason: e.to_string(),
-                            },
-                        };
+                    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
 
+                    // Immediately publish the in-progress transfer record before hashing/streaming.
                     state.transfers.insert(
                         0,
                         TransferRecord {
                             id,
                             peer,
-                            file_name,
+                            file_name: file_name.clone(),
                             direction: TransferDirection::Send,
-                            size_bytes: bytes.len() as u64,
-                            final_path: Some(path),
-                            state: transfer_state,
+                            size_bytes,
+                            bytes_done: 0,
+                            final_path: Some(path.clone()),
+                            state: OperationState::Sent,
                         },
                     );
+                    let _ = state_tx.send(state.clone());
+
+                    let (sha256, actual_size) = match hash_file_streaming(&mut file) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id) {
+                                rec.state = OperationState::Failed {
+                                    reason: e.to_string(),
+                                };
+                            }
+                            let _ = state_tx.send(state.clone());
+                            op_ids.push(id);
+                            continue;
+                        }
+                    };
+                    if actual_size != size_bytes
+                        && let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id)
+                    {
+                        rec.size_bytes = actual_size;
+                        let _ = state_tx.send(state.clone());
+                    }
+
+                    let transfer_res = stream_file_to_peer(
+                        &session,
+                        cap_id,
+                        &file_name,
+                        &mut file,
+                        actual_size,
+                        sha256,
+                        |done| update_transfer_progress(&mut state, &state_tx, id, done),
+                    )
+                    .await;
+
+                    if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id) {
+                        match transfer_res {
+                            Ok(()) => {
+                                rec.size_bytes = actual_size;
+                                rec.bytes_done = actual_size;
+                                rec.final_path = Some(path);
+                                rec.state = OperationState::Completed;
+                            }
+                            Err(e) => {
+                                rec.state = OperationState::Failed {
+                                    reason: e.to_string(),
+                                };
+                            }
+                        }
+                    }
+                    let _ = state_tx.send(state.clone());
                     op_ids.push(id);
                 }
-                let _ = state_tx.send(state.clone());
                 let _ = reply.send(Ok(op_ids));
             }
             Cmd::ReceiveStaged {
@@ -378,6 +855,7 @@ async fn run_files_actor(
                             file_name: safe_name,
                             direction: TransferDirection::Receive,
                             size_bytes: bytes.len() as u64,
+                            bytes_done: bytes.len() as u64,
                             final_path: None,
                             state: OperationState::Failed {
                                 reason: "integrity hash mismatch".into(),
@@ -404,6 +882,7 @@ async fn run_files_actor(
                         file_name: safe_name,
                         direction: TransferDirection::Receive,
                         size_bytes: bytes.len() as u64,
+                        bytes_done: bytes.len() as u64,
                         final_path: Some(final_path.clone()),
                         state: OperationState::Completed,
                     },
@@ -479,114 +958,180 @@ async fn ensure_files_capability(
     Ok(opened)
 }
 
-/// Wire layout on an in-band `files::OFFER_TYPE_URL` stream:
-///   `[name_len: u16 BE][name UTF-8][sha256: 32 bytes][raw file bytes...]` -> FIN
-/// Receiver replies `b"OK"` on success or `b"ERR"` on failure.
-async fn stream_file_to_peer(
+fn hash_file_streaming(file: &mut std::fs::File) -> Result<([u8; 32], u64), std::io::Error> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok((hasher.finalize().into(), total))
+}
+
+/// Canonical `org.anchor.files@1` transfer (compatible with Android `FileTransferPlugin.kt`
+/// and Rust peers):
+/// 1. Control record: `FileOffer` (`OFFER_TYPE_URL`)
+/// 2. Open in-band QUIC stream (`CONTENT_STREAM_TYPE_URL`)
+/// 3. Control record: `FileContentStart` (`CONTENT_START_TYPE_URL`) with `quic_stream_id`
+/// 4. Write raw bytes in chunks + FIN on the stream
+/// 5. Control record: `FileComplete` (`COMPLETE_TYPE_URL`)
+async fn stream_file_to_peer<F>(
     session: &Session,
     cap_id: u64,
     file_name: &str,
-    bytes: &[u8],
+    file: &mut std::fs::File,
+    size_bytes: u64,
     sha256: [u8; 32],
-) -> Result<(), FileError> {
-    let name_bytes = file_name.as_bytes();
-    let name_len = u16::try_from(name_bytes.len()).map_err(|_| FileError::InvalidFileName)?;
+    mut on_progress: F,
+) -> Result<(), FileError>
+where
+    F: FnMut(u64),
+{
+    let mut transfer_id = [0u8; 16];
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    transfer_id[..8].copy_from_slice(&(now as u64).to_be_bytes());
+    transfer_id[8..16].copy_from_slice(&sha256[..8]);
+
+    let offer = files::encode_offer(files::FileOffer {
+        transfer_id: transfer_id.to_vec(),
+        filename: file_name.to_string(),
+        mime_type: "application/octet-stream".into(),
+        byte_length: size_bytes,
+        sha256: sha256.to_vec(),
+    });
+    session
+        .send_record(cap_id, files::OFFER_TYPE_URL, offer)
+        .await
+        .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
+
     let mut stream = session
-        .open_stream(cap_id, files::OFFER_TYPE_URL)
+        .open_stream(cap_id, files::CONTENT_STREAM_TYPE_URL)
         .await
         .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-    stream
-        .send
-        .write_all(&name_len.to_be_bytes())
+    let quic_stream_id = stream.stream_id();
+
+    let start = files::encode_content_start(files::FileContentStart {
+        transfer_id: transfer_id.to_vec(),
+        quic_stream_id,
+    });
+    session
+        .send_record(cap_id, files::CONTENT_START_TYPE_URL, start)
         .await
         .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-    stream
-        .send
-        .write_all(name_bytes)
-        .await
-        .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-    stream
-        .send
-        .write_all(&sha256)
-        .await
-        .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-    stream
-        .send
-        .write_all(bytes)
-        .await
-        .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
+
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut bytes_done = 0u64;
+    let mut last_emitted_bytes = 0u64;
+    let mut last_emitted_at = Instant::now();
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        stream
+            .send
+            .write_all(&buf[..n])
+            .await
+            .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
+        bytes_done += n as u64;
+        if bytes_done.saturating_sub(last_emitted_bytes) >= PROGRESS_EMIT_BYTES
+            || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
+        {
+            on_progress(bytes_done);
+            last_emitted_bytes = bytes_done;
+            last_emitted_at = Instant::now();
+        }
+    }
+    if bytes_done != last_emitted_bytes {
+        on_progress(bytes_done);
+    }
+
     stream
         .send
         .finish()
         .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
 
-    let ack = stream
-        .recv
-        .read_to_end(16)
+    let complete = files::encode_complete(files::FileComplete {
+        transfer_id: transfer_id.to_vec(),
+        sha256: sha256.to_vec(),
+    });
+    session
+        .send_record(cap_id, files::COMPLETE_TYPE_URL, complete)
         .await
         .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-    if ack == b"OK" {
-        Ok(())
-    } else {
-        Err(FileError::RemoteFailed("peer rejected file".into()))
-    }
+
+    Ok(())
 }
 
 fn spawn_inbound_file_accepter(peer: PeerId, session: Session, cmd_tx: mpsc::Sender<Cmd>) {
     tokio::spawn(async move {
         while let Ok(mut accepted) = session.accept_stream().await {
-            if accepted.payload_type_url != files::OFFER_TYPE_URL {
+            if accepted.payload_type_url != files::CONTENT_STREAM_TYPE_URL {
                 continue;
             }
+            let quic_stream_id = accepted.stream.stream_id();
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
-                let mut len_buf = [0u8; 2];
-                if accepted.stream.recv.read_exact(&mut len_buf).await.is_err() {
-                    return;
+                let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                let mut total_read = 0usize;
+                loop {
+                    match accepted.stream.recv.read(&mut buf).await {
+                        Ok(Some(0)) => continue,
+                        Ok(Some(n)) => {
+                            total_read = total_read.saturating_add(n);
+                            if total_read > MAX_STREAM_FILE_BYTES {
+                                let _ = tx
+                                    .send(Cmd::StreamFailed {
+                                        peer,
+                                        quic_stream_id,
+                                        reason: "file exceeds maximum stream size".into(),
+                                    })
+                                    .await;
+                                return;
+                            }
+                            if tx
+                                .send(Cmd::StreamChunk {
+                                    peer,
+                                    quic_stream_id,
+                                    chunk: buf[..n].to_vec(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = tx
+                                .send(Cmd::StreamFinished {
+                                    peer,
+                                    quic_stream_id,
+                                })
+                                .await;
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx
+                                .send(Cmd::StreamFailed {
+                                    peer,
+                                    quic_stream_id,
+                                    reason: e.to_string(),
+                                })
+                                .await;
+                            return;
+                        }
+                    }
                 }
-                let name_len = u16::from_be_bytes(len_buf) as usize;
-                let mut name_buf = vec![0u8; name_len];
-                if accepted.stream.recv.read_exact(&mut name_buf).await.is_err() {
-                    return;
-                }
-                let Ok(file_name) = String::from_utf8(name_buf) else {
-                    return;
-                };
-                let mut expected_sha256 = [0u8; 32];
-                if accepted
-                    .stream
-                    .recv
-                    .read_exact(&mut expected_sha256)
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let Ok(bytes) = accepted
-                    .stream
-                    .recv
-                    .read_to_end(MAX_STREAM_FILE_BYTES)
-                    .await
-                else {
-                    return;
-                };
-                let (reply_tx, reply_rx) = oneshot::channel();
-                let _ = tx
-                    .send(Cmd::ReceiveStaged {
-                        peer,
-                        file_name,
-                        bytes,
-                        expected_sha256,
-                        reply: reply_tx,
-                    })
-                    .await;
-                let ok = matches!(reply_rx.await, Ok(Ok(_)));
-                let _ = accepted
-                    .stream
-                    .send
-                    .write_all(if ok { b"OK" } else { b"ERR" })
-                    .await;
-                let _ = accepted.stream.send.finish();
             });
         }
     });

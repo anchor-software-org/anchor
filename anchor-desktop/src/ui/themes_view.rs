@@ -751,12 +751,6 @@ impl Render for ThemesPanel {
                                     .text_size(px(12.5))
                                     .text_color(theme::splash())
                                     .child("Custom theme maker"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme::rock())
-                                    .child("Click any field to type · Tab for next · Enter to save"),
                             ),
                     )
                     // Name & ID row

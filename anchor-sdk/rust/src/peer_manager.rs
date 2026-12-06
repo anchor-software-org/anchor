@@ -249,6 +249,8 @@ struct ActiveSlot {
     generation: SessionGen,
     direction: DialDirection,
     link: LinkKind,
+    remote_incarnation: u64,
+    remote_dial_seq: u64,
     session: Option<Session>,
 }
 
@@ -430,6 +432,43 @@ impl PeerTable {
         endpoints: Vec<v2::EndpointAdvertisement>,
         session: Option<Session>,
     ) -> (InstallDecision, Option<Session>) {
+        let (inc, seq) = session
+            .as_ref()
+            .map(|s| (s.peer().incarnation, s.peer().dial_seq))
+            .unwrap_or((0, 0));
+        self.install_session_with_epoch(
+            id,
+            presented_fingerprint,
+            direction,
+            link,
+            endpoints,
+            session,
+            inc,
+            seq,
+        )
+    }
+
+    /// Install a session using Lamport-style `(remote_incarnation, remote_dial_seq)`
+    /// conflict resolution — zero wall-clock timers or heuristics:
+    /// - Different non-zero `remote_incarnation`: peer restarted -> always replace zombie.
+    /// - Same `remote_incarnation`, strictly higher `remote_dial_seq`: peer dropped old
+    ///   link and reconnected -> always replace zombie.
+    /// - Same `remote_incarnation`, strictly lower `remote_dial_seq`: stale delayed
+    ///   handshake -> reject.
+    /// - Same `(remote_incarnation, remote_dial_seq)` (or legacy peer while `connecting`):
+    ///   genuine simultaneous dial -> antisymmetric `local_id < remote_id` tie-breaker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_session_with_epoch(
+        &mut self,
+        id: PeerId,
+        presented_fingerprint: [u8; SHA256_BYTES],
+        direction: DialDirection,
+        link: LinkKind,
+        endpoints: Vec<v2::EndpointAdvertisement>,
+        session: Option<Session>,
+        remote_incarnation: u64,
+        remote_dial_seq: u64,
+    ) -> (InstallDecision, Option<Session>) {
         let Some(entry) = self.peers.get_mut(&id) else {
             return (InstallDecision::Rejected, session);
         };
@@ -442,11 +481,32 @@ impl PeerTable {
         let mut replaced_gen = None;
 
         if let Some(existing) = entry.active_links.get(&slot_key) {
-            if existing.direction != direction {
-                let winner = simultaneous_dial_winner(self.local_id, id);
-                if direction != winner {
-                    return (InstallDecision::Rejected, session);
+            if remote_incarnation != 0 && existing.remote_incarnation != 0 {
+                if remote_incarnation == existing.remote_incarnation {
+                    if remote_dial_seq < existing.remote_dial_seq {
+                        return (InstallDecision::Rejected, session);
+                    }
+                    if remote_dial_seq == existing.remote_dial_seq
+                        && existing.direction != direction
+                    {
+                        let winner = simultaneous_dial_winner(self.local_id, id);
+                        if direction != winner {
+                            return (InstallDecision::Rejected, session);
+                        }
+                    }
                 }
+                // Different incarnation OR strictly newer dial_seq -> always replace zombie!
+            } else if existing.direction != direction {
+                // Legacy peer (incarnation == 0): only tie-break if we have an outbound dial
+                // in flight (`connecting`) or if the new session is Outbound losing to Inbound.
+                if entry.connecting || direction == DialDirection::Outbound {
+                    let winner = simultaneous_dial_winner(self.local_id, id);
+                    if direction != winner {
+                        return (InstallDecision::Rejected, session);
+                    }
+                }
+                // Otherwise an Inbound reconnect from a legacy peer when we aren't dialing
+                // replaces our stale Outbound zombie session.
             }
             replaced_gen = Some(existing.generation);
         }
@@ -460,6 +520,8 @@ impl PeerTable {
                 generation,
                 direction,
                 link,
+                remote_incarnation,
+                remote_dial_seq,
                 session,
             },
         ) {
@@ -510,6 +572,8 @@ impl PeerTable {
                     generation,
                     direction: DialDirection::Outbound,
                     link: LinkKind::Bluetooth,
+                    remote_incarnation: 0,
+                    remote_dial_seq: 0,
                     session: None,
                 },
             );
@@ -1354,6 +1418,7 @@ async fn run_actor(
             }
             ActorCmd::SessionDisconnected { peer, generation } => {
                 if table.mark_disconnected(peer, generation) {
+                    crate::session::bump_dial_seq();
                     let _ = state_tx.send(table.snapshots());
                     let _ = events_tx.send(PeerEvent::Disconnected { peer, generation });
                 }
@@ -1453,13 +1518,15 @@ mod tests {
 
         let mut table_a = PeerTable::new(a);
         table_a.add_trusted(trusted(0x22, 0xBB));
-        let (d1, _) = table_a.install_session(
+        let (d1, _) = table_a.install_session_with_epoch(
             b,
             [0xBB; 32],
             DialDirection::Outbound,
             LinkKind::LanWifi,
             vec![],
             None,
+            1,
+            1,
         );
         assert_eq!(
             d1,
@@ -1468,25 +1535,29 @@ mod tests {
                 replaced: None
             }
         );
-        let (d2, _) = table_a.install_session(
+        let (d2, _) = table_a.install_session_with_epoch(
             b,
             [0xBB; 32],
             DialDirection::Inbound,
             LinkKind::LanWifi,
             vec![],
             None,
+            1,
+            1,
         );
         assert_eq!(d2, InstallDecision::Rejected);
 
         let mut table_b = PeerTable::new(b);
         table_b.add_trusted(trusted(0x11, 0xAA));
-        let (d3, _) = table_b.install_session(
+        let (d3, _) = table_b.install_session_with_epoch(
             a,
             [0xAA; 32],
             DialDirection::Outbound,
             LinkKind::LanWifi,
             vec![],
             None,
+            2,
+            1,
         );
         assert_eq!(
             d3,
@@ -1495,13 +1566,15 @@ mod tests {
                 replaced: None
             }
         );
-        let (d4, _) = table_b.install_session(
+        let (d4, _) = table_b.install_session_with_epoch(
             a,
             [0xAA; 32],
             DialDirection::Inbound,
             LinkKind::LanWifi,
             vec![],
             None,
+            2,
+            1,
         );
         assert_eq!(
             d4,

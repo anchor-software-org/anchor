@@ -461,6 +461,22 @@ async fn files_transfer_end_to_end_over_in_band_quic_stream() {
     );
 
     // Phone must have verified SHA-256 and atomically published notes.txt.
+    let mut phone_rx = phone.core.files.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if phone_rx
+                .borrow()
+                .transfers
+                .iter()
+                .any(|t| t.file_name == "notes.txt" && t.state == OperationState::Completed)
+            {
+                return;
+            }
+            phone_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("phone should complete inbound file transfer");
     let dest_path = phone.core.files.state().shared_folder.join("notes.txt");
     assert_eq!(std::fs::read(&dest_path).unwrap(), payload);
     assert_eq!(

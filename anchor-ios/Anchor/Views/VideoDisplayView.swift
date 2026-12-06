@@ -3,7 +3,7 @@ import AVFoundation
 
 /// UIViewRepresentable wrapper for AVSampleBufferDisplayLayer.
 /// Reconnects the plugin's display layer on every update so it survives
-/// SwiftUI view recreation (screen switches, drawer open/close).
+/// SwiftUI view recreation (screen switches, sidebar toggles, rotation).
 struct VideoDisplayView: UIViewRepresentable {
     let videoPlugin: VideoPlugin
 
@@ -14,7 +14,6 @@ struct VideoDisplayView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: VideoLayerView, context: Context) {
-        // Reconnect if the plugin's layer got swapped or cleared.
         if videoPlugin.displayLayer !== uiView.displayLayer {
             videoPlugin.bindDisplayLayer(uiView.displayLayer)
         }
@@ -38,5 +37,49 @@ class VideoLayerView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         displayLayer.frame = bounds
+    }
+}
+
+/// Crisp waiting-for-stream view for Sideboat with tap-to-spin canonical `AnchorLogo`.
+struct SideboatWaitingView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    let isConnected: Bool
+    let onStartStream: () -> Void
+    let onGoToDevices: () -> Void
+
+    var body: some View {
+        let p = themeStore.palette
+        VStack(spacing: 16) {
+            AnchorSpinningLogo(size: 64)
+
+            VStack(spacing: 6) {
+                Text(isConnected ? "Waiting for display stream" : "Not connected to Desktop")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+
+                Text(
+                    isConnected
+                        ? "Start a display session on your desktop or tap Start below."
+                        : "Connect to a desktop in Devices to extend or mirror your display."
+                )
+                .font(.system(size: 12.5))
+                .foregroundStyle(p.textFaint)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 340)
+            }
+
+            if isConnected {
+                AnchorPrimaryButton(title: "Start Stream", systemImage: "play.fill") {
+                    onStartStream()
+                }
+            } else {
+                AnchorSecondaryButton(title: "Open Devices") {
+                    onGoToDevices()
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.bg)
     }
 }

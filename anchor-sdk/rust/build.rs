@@ -22,6 +22,11 @@ fn main() {
     );
     protos.sort();
 
+    println!("cargo:rerun-if-changed={}", proto_root.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        proto_root.join("capabilities").display()
+    );
     for proto in &protos {
         println!("cargo:rerun-if-changed={}", proto.display());
     }

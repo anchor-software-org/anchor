@@ -589,4 +589,175 @@ proptest! {
             prop_assert_eq!(store.saves.len(), expected_saves);
         }
     }
+
+    // ── 5. Two-Node Adversarial Reconnect / Crash / Zombie / Simultaneous Dial PBT ─
+
+    #[test]
+    fn two_node_reconnect_crash_zombie_and_simultaneous_dial_pbt(
+        a_byte in 1u8..=250u8,
+        b_delta in 1u8..=5u8,
+        ops in prop::collection::vec(0u8..8u8, 1..60),
+    ) {
+        let a_id = PeerId([a_byte; NODE_ID_BYTES]);
+        let b_id = PeerId([a_byte.wrapping_add(b_delta); NODE_ID_BYTES]);
+        prop_assume!(a_id != b_id);
+
+        let a_fp = [0xA1; SHA256_BYTES];
+        let b_fp = [0xB2; SHA256_BYTES];
+
+        let mut table_a = PeerTable::new(a_id);
+        let mut table_b = PeerTable::new(b_id);
+        table_a.add_trusted(TrustedPeer {
+            id: b_id,
+            display_name: "B".into(),
+            device_kind: 2,
+            certificate_fingerprint: b_fp,
+            server_name: "anchor.local".into(),
+        });
+        table_b.add_trusted(TrustedPeer {
+            id: a_id,
+            display_name: "A".into(),
+            device_kind: 1,
+            certificate_fingerprint: a_fp,
+            server_name: "anchor.local".into(),
+        });
+
+        let mut inc_a: u64 = 100;
+        let mut seq_a: u64 = 1;
+        let mut inc_b: u64 = 200;
+        let mut seq_b: u64 = 1;
+        let mut old_gens_a: Vec<SessionGen> = Vec::new();
+        let mut old_gens_b: Vec<SessionGen> = Vec::new();
+
+        for op in ops {
+            match op {
+                // 0: Simultaneous dial (same incarnation & dial_seq on both sides!)
+                0 => {
+                    let (dec_a_out, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    let (dec_b_out, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    let (dec_a_in, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    let (dec_b_in, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_a_out { old_gens_a.push(r); }
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_b_out { old_gens_b.push(r); }
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_a_in { old_gens_a.push(r); }
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_b_in { old_gens_b.push(r); }
+
+                    let a_in_won = matches!(dec_a_in, InstallDecision::Installed { .. });
+                    let b_in_won = matches!(dec_b_in, InstallDecision::Installed { .. });
+                    prop_assert!(a_in_won ^ b_in_won, "simultaneous dial must converge to 1 session");
+                }
+                // 1: B silently crashes (A keeps zombie), B restarts with new incarnation and dials A.
+                1 => {
+                    table_b = PeerTable::new(b_id);
+                    old_gens_b.clear();
+                    table_b.add_trusted(TrustedPeer {
+                        id: a_id,
+                        display_name: "A".into(),
+                        device_kind: 1,
+                        certificate_fingerprint: a_fp,
+                        server_name: "anchor.local".into(),
+                    });
+                    inc_b += 1;
+                    seq_b = 1;
+                    let (dec_a, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    let (dec_b, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    prop_assert!(matches!(dec_a, InstallDecision::Installed { .. }), "expected Installed");
+                    prop_assert!(matches!(dec_b, InstallDecision::Installed { .. }), "expected Installed");
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_a { old_gens_a.push(r); }
+                }
+                // 2: A silently crashes (B keeps zombie), A restarts with new incarnation and dials B.
+                2 => {
+                    table_a = PeerTable::new(a_id);
+                    old_gens_a.clear();
+                    table_a.add_trusted(TrustedPeer {
+                        id: b_id,
+                        display_name: "B".into(),
+                        device_kind: 2,
+                        certificate_fingerprint: b_fp,
+                        server_name: "anchor.local".into(),
+                    });
+                    inc_a += 1;
+                    seq_a = 1;
+                    let (dec_b, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    let (dec_a, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    prop_assert!(matches!(dec_b, InstallDecision::Installed { .. }), "expected Installed");
+                    prop_assert!(matches!(dec_a, InstallDecision::Installed { .. }), "expected Installed");
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_b { old_gens_b.push(r); }
+                }
+                // 3: Half-open Wi-Fi drop on B (B's socket drops, A keeps zombie!) -> B bumps dial_seq and dials A.
+                3 => {
+                    if let Some((old_b_gen, _)) = table_b.select_link(a_id, LinkPreference::QuicOnly) {
+                        table_b.mark_disconnected(a_id, old_b_gen);
+                    }
+                    seq_b += 1;
+                    let (dec_a, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    let (dec_b, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    prop_assert!(matches!(dec_a, InstallDecision::Installed { .. }), "expected Installed");
+                    prop_assert!(matches!(dec_b, InstallDecision::Installed { .. }), "expected Installed");
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_a { old_gens_a.push(r); }
+                }
+                // 4: Half-open Wi-Fi drop on A (A's socket drops, B keeps zombie!) -> A bumps dial_seq and dials B.
+                4 => {
+                    if let Some((old_a_gen, _)) = table_a.select_link(b_id, LinkPreference::QuicOnly) {
+                        table_a.mark_disconnected(b_id, old_a_gen);
+                    }
+                    seq_a += 1;
+                    let (dec_b, _) = table_b.install_session_with_epoch(
+                        a_id, a_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_a, seq_a,
+                    );
+                    let (dec_a, _) = table_a.install_session_with_epoch(
+                        b_id, b_fp, DialDirection::Outbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b,
+                    );
+                    prop_assert!(matches!(dec_b, InstallDecision::Installed { .. }), "expected Installed");
+                    prop_assert!(matches!(dec_a, InstallDecision::Installed { .. }), "expected Installed");
+                    if let InstallDecision::Installed { replaced: Some(r), .. } = dec_b { old_gens_b.push(r); }
+                }
+                // 5: Delayed stale handshake from old dial_seq arrives late -> MUST be rejected!
+                5 => {
+                    if seq_b > 1 && table_a.select_link(b_id, LinkPreference::QuicOnly).is_some() {
+                        let (dec, _) = table_a.install_session_with_epoch(
+                            b_id, b_fp, DialDirection::Inbound, LinkKind::LanWifi, vec![], None, inc_b, seq_b - 1,
+                        );
+                        prop_assert_eq!(dec, InstallDecision::Rejected);
+                    }
+                }
+                // 6: Stale disconnect callback fires out of order on A -> MUST NEVER evict live session!
+                6 => {
+                    if let Some(stale) = old_gens_a.pop() {
+                        let before = table_a.select_link(b_id, LinkPreference::QuicOnly);
+                        prop_assert!(!table_a.mark_disconnected(b_id, stale));
+                        prop_assert_eq!(table_a.select_link(b_id, LinkPreference::QuicOnly), before);
+                    }
+                }
+                // 7: Stale disconnect callback fires out of order on B -> MUST NEVER evict live session!
+                _ => {
+                    if let Some(stale) = old_gens_b.pop() {
+                        let before = table_b.select_link(a_id, LinkPreference::QuicOnly);
+                        prop_assert!(!table_b.mark_disconnected(a_id, stale));
+                        prop_assert_eq!(table_b.select_link(a_id, LinkPreference::QuicOnly), before);
+                    }
+                }
+            }
+        }
+    }
 }

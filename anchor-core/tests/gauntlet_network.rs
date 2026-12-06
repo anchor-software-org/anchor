@@ -207,6 +207,23 @@ async fn concurrent_multi_size_file_transfers_and_peer_failure_isolation() {
     assert_eq!(op_ids.len(), 4);
 
     // Every single file on Phone A must match byte-for-byte.
+    let mut a_files_rx = phone_a.core.files.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let done = a_files_rx
+                .borrow()
+                .transfers
+                .iter()
+                .filter(|t| t.state == OperationState::Completed)
+                .count();
+            if done >= 4 {
+                return;
+            }
+            a_files_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("phone A should complete all 4 inbound files");
     let dest_dir = phone_a.core.files.state().shared_folder;
     for (name, expected) in &sizes {
         assert_eq!(std::fs::read(dest_dir.join(name)).unwrap(), *expected);

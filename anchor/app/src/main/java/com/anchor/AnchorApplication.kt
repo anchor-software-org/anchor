@@ -10,13 +10,13 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.content.pm.PackageManager
 import android.util.Log
-import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
 import com.anchor.core.MessageBroker
 import com.anchor.data.ConnectionState
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.TrustedStore
+import com.anchor.plugin.CallsPlugin
 import com.anchor.plugin.CameraPlugin
 import com.anchor.plugin.ClipboardPlugin
 import com.anchor.plugin.CommandsPlugin
@@ -28,8 +28,6 @@ import com.anchor.plugin.NotificationPlugin
 import com.anchor.plugin.SmsPlugin
 import com.anchor.plugin.VideoPlugin
 import com.anchor.ui.theme.ThemeStore
-import org.anchor.sdk.AnchorCapability
-import org.anchor.sdk.AnchorSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,11 +46,6 @@ import java.io.File
  * the process is alive (kept alive by AnchorConnectionService).
  */
 class AnchorApplication : Application() {
-
-    /** Connects the clipboard provider to a negotiated SDK session. */
-    fun attachSdkClipboard(session: AnchorSession, capability: AnchorCapability, originNodeId: ByteArray) {
-        clipboardPlugin.attachSdkSession(session, capability, originNodeId, processScope)
-    }
 
     /** Process-level coroutine scope — survives ViewModel clearing. */
     val processScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -75,7 +68,6 @@ class AnchorApplication : Application() {
             trustedStore = trustedStore,
             deviceId = myDeviceId,
             deviceName = myDeviceName,
-            hasSmsPermissions = { hasSmsPermissions() },
             context = this,
             onSdkClipboardReady = { session, capability, originNodeId ->
                 clipboardPlugin.attachSdkSession(session, capability, originNodeId, processScope)
@@ -88,6 +80,9 @@ class AnchorApplication : Application() {
             },
             onSdkMediaReady = { session, capability ->
                 mediaPlugin.attachSdkSession(session, capability)
+            },
+            onSdkCallsReady = { session, capability ->
+                callsPlugin.attachSdkSession(session, capability)
             },
             onSdkScreenReady = { session, capability ->
                 videoPlugin.attachSdkSession(session, capability)
@@ -105,6 +100,9 @@ class AnchorApplication : Application() {
                 smsPlugin.handleSdkRecord(event)
                 commandsPlugin.handleSdkRecord(event)
                 cameraPlugin.handleSdkRecord(event)
+                if (event is org.anchor.sdk.AnchorSessionEvent.CapabilityRecord) {
+                    callsPlugin.handleSdkRecord(event)
+                }
             },
             onSdkStreamAccepted = { accepted ->
                 fileTransferPlugin.onSdkStreamAccepted(accepted)
@@ -123,6 +121,7 @@ class AnchorApplication : Application() {
     }
     val cameraPlugin: CameraPlugin by lazy { CameraPlugin(broker, this, networkPlugin) }
     val mediaPlugin by lazy { MediaPlugin(broker, this) }
+    val callsPlugin by lazy { CallsPlugin(this) }
     val commandsPlugin by lazy { CommandsPlugin(broker) }
     val fileTransferPlugin by lazy { FileTransferPlugin(broker, this) }
 
@@ -187,6 +186,7 @@ class AnchorApplication : Application() {
         inputPlugin.start(processScope)
         cameraPlugin.start(processScope)
         mediaPlugin.start(processScope)
+        callsPlugin.start(processScope)
         commandsPlugin.start(processScope)
         fileTransferPlugin.start(processScope)
 
@@ -330,6 +330,7 @@ class AnchorApplication : Application() {
     private fun clearPerDeviceCache() {
         _desktopBattery.value = null
         mediaPlugin.clearRemoteState()
+        callsPlugin.clearRemoteState()
         themeStore.clearRemoteCatalog()
     }
 

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anchor_sdk::{PeerId, PeersHandle};
+use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, calls};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Standard Bluetooth Hands-Free Profile UUIDs (HFP-HF & HFP-AG).
@@ -47,6 +47,7 @@ pub struct BluetoothAdapterStatus {
     pub available: bool,
     pub powered: bool,
     pub soft_blocked: bool,
+    pub address: Option<[u8; 6]>,
     pub name: String,
     pub discovering: bool,
 }
@@ -91,12 +92,16 @@ pub enum CallPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveCallInfo {
+    pub call_id: String,
     pub peer: PeerId,
     pub caller_name: String,
     pub caller_number: String,
     pub phase: CallPhase,
+    pub muted: bool,
     pub audio_on_pc: bool,
     pub started_at_unix_ms: u64,
+    pub can_answer: bool,
+    pub can_hangup: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +154,11 @@ pub struct BluetoothState {
     pub devices: Vec<BluetoothDeviceInfo>,
     /// Maps an Anchor `PeerId` to its paired Bluetooth MAC address.
     pub peer_bindings: HashMap<PeerId, [u8; 6]>,
+    /// Peer currently undergoing 1-click Bluetooth pairing, if any.
+    pub pairing_peer: Option<PeerId>,
+    /// Whether newly connected Bluetooth phones auto-route call/media audio to PC.
+    /// Defaults to `false` so connecting Bluetooth never hijacks phone audio unexpectedly.
+    pub auto_route_audio: bool,
     pub call_audio: CallAudioState,
     pub last_error: Option<String>,
 }
@@ -175,6 +185,19 @@ pub trait BluetoothBackend: Send + Sync + 'static {
     fn set_call_audio_route(&self, mac: [u8; 6], route_to_pc: bool) -> Result<(), String>;
     fn set_mic_muted(&self, muted: bool) -> Result<(), String>;
     fn set_call_volume(&self, volume: f32) -> Result<(), String>;
+    /// Power on adapter, enable discoverable/pairable for `timeout_secs`, and
+    /// register an auto-accept BlueZ Agent1. Returns `(adapter_mac, adapter_name)`.
+    fn begin_pairing(&self, _timeout_secs: u32) -> Result<([u8; 6], String), String> {
+        Err("Bluetooth pairing not supported by this backend".into())
+    }
+    /// Turn off discoverable/pairable mode and unregister any temporary pairing agent.
+    fn finish_pairing(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Remove a stale/broken bond from the local adapter.
+    fn remove_device(&self, _mac: [u8; 6]) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Default no-op backend for headless tests or systems without Bluetooth.
@@ -223,6 +246,21 @@ enum BtCmd {
     SetMicMuted(bool, oneshot::Sender<Result<(), String>>),
     SetCallVolume(f32, oneshot::Sender<Result<(), String>>),
     SetActiveCall(Option<ActiveCallInfo>, oneshot::Sender<()>),
+    SendCallCommand {
+        peer: PeerId,
+        call_id: String,
+        action: calls::CallCommandAction,
+        muted: bool,
+        audio_on_pc: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    StartPairing {
+        peer: PeerId,
+        timeout_secs: u32,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    CancelPairing(oneshot::Sender<()>),
+    SetAutoRouteAudio(bool, oneshot::Sender<()>),
 }
 
 /// Cheap-to-clone actor handle for Bluetooth links and HFP/A2DP call audio.
@@ -332,8 +370,167 @@ impl BluetoothHandle {
             // Initial probe on startup.
             do_refresh(&mut state, &peers, &backend, &state_tx).await;
 
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
+            let mut events_rx = peers.subscribe();
+            let mut open_call_caps: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
+
+            loop {
+                tokio::select! {
+                    ev = events_rx.recv() => {
+                        match ev {
+                            Ok(PeerEvent::SessionEvent {
+                                peer,
+                                generation,
+                                event: SessionEvent::CapabilityOpenRequested {
+                                    request_id,
+                                    capability_session_id,
+                                    endpoint_id,
+                                    capability_name,
+                                    capability_major,
+                                },
+                            }) if capability_name == calls::CAPABILITY_NAME
+                                && capability_major == calls::CAPABILITY_MAJOR =>
+                            {
+                                if let Ok(Some((cur_gen, session))) =
+                                    peers.session_for(peer, LinkPreference::Fastest).await
+                                    && cur_gen == generation
+                                    && session
+                                        .accept_capability_open(
+                                            request_id,
+                                            capability_session_id,
+                                            &endpoint_id,
+                                            &capability_name,
+                                            capability_major,
+                                        )
+                                        .await
+                                        .is_ok()
+                                {
+                                    open_call_caps.insert((peer, generation), capability_session_id);
+                                }
+                            }
+                            Ok(PeerEvent::SessionEvent {
+                                peer,
+                                generation,
+                                event: SessionEvent::CapabilityRecord {
+                                    capability_session_id,
+                                    type_url,
+                                    payload,
+                                },
+                            }) if type_url == calls::STATE_TYPE_URL => {
+                                open_call_caps.insert((peer, generation), capability_session_id);
+                                if let Ok(cs) = calls::decode_state(&payload) {
+                                    let phase = match calls::CallStatePhase::try_from(cs.phase) {
+                                        Ok(calls::CallStatePhase::Ringing) => Some(CallPhase::Ringing),
+                                        Ok(calls::CallStatePhase::Active) => Some(CallPhase::Active),
+                                        Ok(calls::CallStatePhase::Held) => Some(CallPhase::Held),
+                                        _ => None,
+                                    };
+                                    match phase {
+                                        Some(p) => {
+                                            state.call_audio.active_call = Some(ActiveCallInfo {
+                                                call_id: cs.call_id,
+                                                peer,
+                                                caller_name: cs.caller_name,
+                                                caller_number: cs.caller_number,
+                                                phase: p,
+                                                muted: cs.muted,
+                                                audio_on_pc: cs.audio_on_pc,
+                                                started_at_unix_ms: cs.started_at_unix_ms,
+                                                can_answer: cs.can_answer,
+                                                can_hangup: cs.can_hangup,
+                                            });
+                                        }
+                                        None => {
+                                            if state
+                                                .call_audio
+                                                .active_call
+                                                .as_ref()
+                                                .is_some_and(|c| c.peer == peer)
+                                            {
+                                                state.call_audio.active_call = None;
+                                            }
+                                        }
+                                    }
+                                    let _ = state_tx.send(state.clone());
+                                }
+                            }
+                            Ok(PeerEvent::SessionEvent {
+                                peer,
+                                generation,
+                                event: SessionEvent::CapabilityRecord {
+                                    capability_session_id,
+                                    type_url,
+                                    payload,
+                                },
+                            }) if type_url == calls::BT_PAIR_STATUS_TYPE_URL => {
+                                open_call_caps.insert((peer, generation), capability_session_id);
+                                if let Ok(st) = calls::decode_bt_pair_status(&payload) {
+                                    if !st.error.is_empty() {
+                                        state.last_error = Some(st.error);
+                                        state.pairing_peer = None;
+                                        let b = backend.clone();
+                                        let _ = tokio::task::spawn_blocking(move || b.finish_pairing()).await;
+                                        let _ = state_tx.send(state.clone());
+                                    } else if st.paired {
+                                        let prev_paired: std::collections::HashSet<[u8; 6]> = state
+                                            .devices
+                                            .iter()
+                                            .filter(|d| d.paired)
+                                            .map(|d| d.address)
+                                            .collect();
+                                        state.pairing_peer = None;
+                                        let b = backend.clone();
+                                        let _ = tokio::task::spawn_blocking(move || b.finish_pairing()).await;
+                                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                                        // Bind newly paired device (or name-matched device) to this peer and connect!
+                                        let target_name = st.device_name.trim().to_ascii_lowercase();
+                                        let newly_paired = state
+                                            .devices
+                                            .iter()
+                                            .find(|d| d.paired && !prev_paired.contains(&d.address))
+                                            .or_else(|| {
+                                                if target_name.is_empty() {
+                                                    None
+                                                } else {
+                                                    state.devices.iter().find(|d| {
+                                                        d.paired
+                                                            && d.name.trim().to_ascii_lowercase()
+                                                                == target_name
+                                                    })
+                                                }
+                                            })
+                                            .map(|d| d.address);
+                                        if let Some(mac) = newly_paired {
+                                            state.peer_bindings.insert(peer, mac);
+                                            let b2 = backend.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                b2.connect_device(mac)
+                                            })
+                                            .await;
+                                            do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(PeerEvent::Disconnected { peer, generation }) => {
+                                if open_call_caps.remove(&(peer, generation)).is_some() {
+                                    if state
+                                        .call_audio
+                                        .active_call
+                                        .as_ref()
+                                        .is_some_and(|c| c.peer == peer)
+                                    {
+                                        state.call_audio.active_call = None;
+                                        let _ = state_tx.send(state.clone());
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            _ => {}
+                        }
+                    }
+                    maybe_cmd = cmd_rx.recv() => {
+                        let Some(cmd) = maybe_cmd else { break };
+                        match cmd {
                     BtCmd::Refresh(reply) => {
                         state.last_error = None;
                         do_refresh(&mut state, &peers, &backend, &state_tx).await;
@@ -448,6 +645,149 @@ impl BluetoothHandle {
                         do_refresh(&mut state, &peers, &backend, &state_tx).await;
                         let _ = reply.send(());
                     }
+                    BtCmd::SendCallCommand {
+                        peer,
+                        call_id,
+                        action,
+                        muted,
+                        audio_on_pc,
+                        reply,
+                    } => {
+                        let send_res = async {
+                            let Some((cur_gen, session)) =
+                                peers.session_for(peer, LinkPreference::Fastest).await.ok().flatten()
+                            else {
+                                return Err("peer not connected".to_string());
+                            };
+                            let cid = match open_call_caps.get(&(peer, cur_gen)).copied() {
+                                Some(c) => c,
+                                None => {
+                                    crate::wire::ensure_capability_open(
+                                        &peers,
+                                        peer,
+                                        cur_gen,
+                                        &session,
+                                        calls::CAPABILITY_NAME,
+                                        calls::CAPABILITY_MAJOR,
+                                        &mut open_call_caps,
+                                    )
+                                    .await?
+                                }
+                            };
+                            let payload = calls::encode_command(calls::CallCommand {
+                                call_id,
+                                action: action as i32,
+                                muted,
+                                audio_on_pc,
+                            });
+                            session
+                                .send_record(cid, calls::COMMAND_TYPE_URL, payload)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                        .await;
+                        state.last_error = send_res.as_ref().err().cloned();
+                        let _ = state_tx.send(state.clone());
+                        let _ = reply.send(send_res);
+                    }
+                    BtCmd::StartPairing {
+                        peer,
+                        timeout_secs,
+                        reply,
+                    } => {
+                        let b = backend.clone();
+                        let begin_res =
+                            tokio::task::spawn_blocking(move || b.begin_pairing(timeout_secs))
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string()));
+                        let res = match begin_res {
+                            Err(e) => Err(e),
+                            Ok((adapter_mac, adapter_name)) => {
+                                state.pairing_peer = Some(peer);
+                                let _ = state_tx.send(state.clone());
+                                let send_res = async {
+                                    let Some((cur_gen, session)) = peers
+                                        .session_for(peer, LinkPreference::Fastest)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    else {
+                                        return Err("peer not connected over Anchor".to_string());
+                                    };
+                                    let cid = match open_call_caps.get(&(peer, cur_gen)).copied() {
+                                        Some(c) => c,
+                                        None => {
+                                            crate::wire::ensure_capability_open(
+                                                &peers,
+                                                peer,
+                                                cur_gen,
+                                                &session,
+                                                calls::CAPABILITY_NAME,
+                                                calls::CAPABILITY_MAJOR,
+                                                &mut open_call_caps,
+                                            )
+                                            .await?
+                                        }
+                                    };
+                                    let payload =
+                                        calls::encode_bt_pair_offer(calls::BluetoothPairOffer {
+                                            adapter_mac: format_mac(adapter_mac),
+                                            adapter_name,
+                                            timeout_secs,
+                                        });
+                                    session
+                                        .send_record(cid, calls::BT_PAIR_OFFER_TYPE_URL, payload)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                }
+                                .await;
+                                if send_res.is_err() {
+                                    state.pairing_peer = None;
+                                    let b2 = backend.clone();
+                                    let _ = tokio::task::spawn_blocking(move || b2.finish_pairing())
+                                        .await;
+                                }
+                                send_res
+                            }
+                        };
+                        state.last_error = res.as_ref().err().cloned();
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(res);
+                    }
+                    BtCmd::CancelPairing(reply) => {
+                        state.pairing_peer = None;
+                        let b = backend.clone();
+                        let _ = tokio::task::spawn_blocking(move || b.finish_pairing()).await;
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(());
+                    }
+                    BtCmd::SetAutoRouteAudio(enabled, reply) => {
+                        state.auto_route_audio = enabled;
+                        // Immediately apply to any currently connected bound device so toggling
+                        // Off releases PC audio right away and toggling On enables audio-gateway.
+                        let connected_macs: Vec<[u8; 6]> = state
+                            .peer_bindings
+                            .values()
+                            .copied()
+                            .filter(|mac| {
+                                state
+                                    .devices
+                                    .iter()
+                                    .any(|d| d.address == *mac && d.connected)
+                            })
+                            .collect();
+                        for mac in connected_macs {
+                            let b = backend.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                b.set_call_audio_route(mac, enabled)
+                            })
+                            .await;
+                        }
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        let _ = reply.send(());
+                    }
+                }
+                    }
                 }
             }
         });
@@ -552,4 +892,108 @@ impl BluetoothHandle {
         let _ = self.cmd_tx.send(BtCmd::SetActiveCall(call, tx)).await;
         let _ = rx.await;
     }
+
+    pub async fn send_call_command(
+        &self,
+        peer: PeerId,
+        call_id: impl Into<String>,
+        action: calls::CallCommandAction,
+        muted: bool,
+        audio_on_pc: bool,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SendCallCommand {
+                peer,
+                call_id: call_id.into(),
+                action,
+                muted,
+                audio_on_pc,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn start_bluetooth_pairing(
+        &self,
+        peer: PeerId,
+        timeout_secs: u32,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::StartPairing {
+                peer,
+                timeout_secs,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    pub async fn cancel_bluetooth_pairing(&self) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(BtCmd::CancelPairing(tx)).await;
+        let _ = rx.await;
+    }
+
+    pub async fn set_auto_route_audio(&self, enabled: bool) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(BtCmd::SetAutoRouteAudio(enabled, tx)).await;
+        let _ = rx.await;
+    }
+}
+
+/// Load persisted `PeerId -> Bluetooth MAC` bindings from disk (line format: `<hex64>=AA:BB:CC:DD:EE:FF`).
+pub fn load_peer_bindings(path: &std::path::Path) -> HashMap<PeerId, [u8; 6]> {
+    let mut map = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for line in text.lines() {
+        let Some((id_hex, mac_str)) = line.trim().split_once('=') else {
+            continue;
+        };
+        if id_hex.len() != 64 {
+            continue;
+        }
+        let mut id = [0u8; 32];
+        let mut ok = true;
+        for i in 0..32 {
+            match u8::from_str_radix(&id_hex[i * 2..i * 2 + 2], 16) {
+                Ok(b) => id[i] = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && let Some(mac) = parse_mac(mac_str) {
+            map.insert(PeerId(id), mac);
+        }
+    }
+    map
+}
+
+/// Persist `PeerId -> Bluetooth MAC` bindings atomically.
+pub fn save_peer_bindings(
+    path: &std::path::Path,
+    bindings: &HashMap<PeerId, [u8; 6]>,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lines: Vec<String> = bindings
+        .iter()
+        .map(|(pid, mac)| {
+            let hex: String = pid.0.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{hex}={}", format_mac(*mac))
+        })
+        .collect();
+    lines.sort();
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, lines.join("\n"))?;
+    std::fs::rename(tmp, path)
 }

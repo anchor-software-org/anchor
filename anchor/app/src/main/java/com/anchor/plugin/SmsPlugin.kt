@@ -35,10 +35,6 @@ private const val TAG = "anchor"
 private fun String.sanitizeForJson(): String =
     this.map { if (it.code < 0x20) ' ' else it }.joinToString("")
 
-// Android message type constants (Telephony.TextBasedSmsColumns.MESSAGE_TYPE_*)
-private const val MSG_TYPE_INBOX = 1
-private const val MSG_TYPE_SENT = 2
-
 private const val PACKET_SMS_MESSAGES = "anchor.sms.messages"
 private const val PACKET_REQUEST_CONVERSATIONS = "anchor.sms.request_conversations"
 private const val PACKET_REQUEST_CONVERSATION = "anchor.sms.request_conversation"

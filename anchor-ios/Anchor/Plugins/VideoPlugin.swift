@@ -352,6 +352,22 @@ class VideoPlugin: Plugin, ObservableObject {
         broker.send(AnchorEvent(target: .device, message: .json(#"{"plugin_id":"wayland","command":"request_keyframe"}"#)))
     }
 
+    func startStream() {
+        let outputID = selectedOutputID
+        broker.send(AnchorEvent(
+            target: .device,
+            message: .json(#"{"plugin_id":"wayland","command":"start_stream","output_id":"\#(outputID)"}"#)
+        ))
+    }
+
+    func stopStream() {
+        broker.send(AnchorEvent(
+            target: .device,
+            message: .json(#"{"plugin_id":"wayland","command":"stop_stream"}"#)
+        ))
+        stop()
+    }
+
     // MARK: - Feed frame (called from NetworkPlugin's H264 read thread)
 
     func feedFrame(_ data: Data, frameId: UInt64, sourcePresentationTimeUs: UInt64? = nil) {

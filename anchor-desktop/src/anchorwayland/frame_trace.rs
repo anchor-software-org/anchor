@@ -57,7 +57,6 @@ macro_rules! event {
         }
     };
 }
-pub(crate) use event;
 
 /// Emit an opt-in JSON event. Callers provide an object containing stage data;
 /// the common run/build/time fields are added here so every event is joinable.

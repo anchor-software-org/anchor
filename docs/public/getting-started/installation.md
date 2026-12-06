@@ -1,26 +1,23 @@
 # Installation
 
-Anchor has an Android app and a Linux desktop app. Install the Linux desktop
-app on the computer you want to connect to your phone.
+Anchor has a Linux desktop app and an Android app. Install the desktop app on the Linux computer you want to connect to your phone.
 
-## Linux
+## Linux desktop
 
 ### AppImage
 
-Download the AppImage for your CPU from the [Downloads](/downloads) page.
-Anchor provides builds for x86-64 and ARM64.
+Download the AppImage for your CPU from the [Downloads](/downloads) page. Anchor provides builds for x86-64 and ARM64.
 
-Make the file executable and start it:
+Make the file executable and run it:
 
 ```bash
 chmod +x Anchor-x86_64.AppImage
 ./Anchor-x86_64.AppImage
 ```
 
-Replace `x86_64` with `aarch64` when using the ARM64 build.
+If you use an ARM64 system, replace `x86_64` with `aarch64`.
 
-Most desktop Linux systems can run the AppImage as-is. If it reports a missing
-`libfuse.so.2`, install FUSE 2:
+Most Linux desktop systems run the AppImage without extra steps. If the app reports a missing `libfuse.so.2` file, install FUSE 2:
 
 ```bash
 # Ubuntu or Debian
@@ -30,38 +27,30 @@ sudo apt install libfuse2
 sudo pacman -S fuse2
 ```
 
-If FUSE is unavailable, run the AppImage without mounting it:
+If FUSE is not available, run the AppImage without mounting it:
 
 ```bash
 ./Anchor-x86_64.AppImage --appimage-extract-and-run
 ```
 
-Anchor uses the host's GTK, WebKitGTK, Wayland, and graphics libraries. On a
-minimal installation, install the desktop libraries provided by your
-distribution. A normal desktop installation already includes them.
+Anchor v2 uses a native GPUI desktop interface on Wayland. A standard Wayland desktop installation includes the required graphics and Wayland libraries.
 
 ### Build from source
 
-Source builds use [devenv](https://devenv.sh/) and Nix. Install both, then run:
+Source builds use [devenv](https://devenv.sh/) and Nix. Install both tools, then run these commands from the repository root:
 
 ```bash
-cd anchor-desktop
 devenv shell
-dev
+cargo run -p anchor-desktop
 ```
 
-The `dev` command starts the desktop app and its frontend development server.
+## Android
+
+Install the Anchor Android app on a phone or tablet running Android 11 or newer. Connect the phone to the same Wi-Fi network as your Linux desktop, or connect it with a USB cable and enable **USB tethering**.
 
 ## Phone as a webcam
 
-The webcam feature needs the `v4l2loopback` kernel module. Install the package
-for your distribution, then load it:
-
-```bash
-sudo modprobe v4l2loopback
-```
-
-Examples:
+The webcam feature requires the `v4l2loopback` kernel module. Install the package for your distribution:
 
 ```bash
 # Ubuntu or Debian
@@ -74,11 +63,14 @@ sudo dnf install akmod-v4l2loopback kernel-devel-$(uname -r)
 yay -S v4l2loopback-dkms
 ```
 
-Anchor can load the module from **Settings → Camera**. The feature creates
-`/dev/video42`. If the module does not load, make sure it was built for the
-running kernel. Secure Boot may also require you to sign the module.
+After you install the package, load the module:
+
+```bash
+sudo modprobe v4l2loopback
+```
+
+Anchor can also load the module from **Settings -> Camera**. The feature creates `/dev/video42`. If the module does not load, check that it was built for your running kernel. If your system uses Secure Boot, you may need to sign the module.
 
 ## Next step
 
-After installing both apps, follow [Compatibility](/docs/compatibility) before
-pairing your devices.
+After you install both apps, read [Compatibility](/docs/compatibility) before you pair your devices.

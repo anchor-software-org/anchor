@@ -158,22 +158,6 @@ class CommandsPlugin(
         })
     }
 
-    /** Request the desktop kill a running execution. */
-    fun killCommand(execId: String) {
-        sdkCapability?.let { capability ->
-            scope?.launch(Dispatchers.IO) {
-                runCatching { capability.sendRecord(CommandsProtocol.KILL_TYPE_URL, CommandsProtocol.encodeKill(execId)) }
-                    .onFailure { Log.w(TAG, "SDK command kill failed: ${it.message}") }
-            }
-            return
-        }
-        send(JSONObject().apply {
-            put("plugin_id", pluginId)
-            put("type", "kill_command")
-            put("exec_id", execId)
-        })
-    }
-
     /** Clear the transient result (e.g. after showing a snackbar). */
     fun clearLastResult() {
         _lastResult.value = null

@@ -3,36 +3,39 @@ import MediaPlayer
 import AnchorSDK
 
 struct MediaView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var mediaPlugin: MediaPlugin
     @State private var scrubPosition: Double?
     @State private var localScrubPosition: Double?
 
+    private var isRegular: Bool { horizontalSizeClass == .regular }
+
     var body: some View {
+        let p = themeStore.palette
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 20) {
                 section(title: "Desktop") { desktopCard }
-                section(title: "This iPad · Apple Music") { localCard }
+                section(title: "This Device · Apple Music") { localCard }
             }
-            .frame(maxWidth: 720)
-            .padding(20)
-            .frame(maxWidth: .infinity)
+            .padding(isRegular ? 24 : 16)
+            .frame(maxWidth: 820, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.charcoalBlack)
+        .background(p.bg)
     }
 
     private func section<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.anchorGray)
+        VStack(alignment: .leading, spacing: 8) {
+            AnchorSectionHeader(title)
             content()
         }
     }
 
     @ViewBuilder private var desktopCard: some View {
         if !mediaPlugin.isAvailable {
-            unavailable("This desktop did not advertise media controls.")
+            unavailable("Connect to a desktop with media controls enabled.")
         } else if let state = mediaPlugin.state {
             playbackCard(
                 title: state.title,
@@ -46,7 +49,7 @@ struct MediaView: View {
                 send: mediaPlugin.send
             )
         } else {
-            unavailable("Start playback on the desktop to see it here.")
+            unavailable("Start playback on your desktop to control it here.")
         }
     }
 
@@ -70,7 +73,7 @@ struct MediaView: View {
                     send: mediaPlugin.sendLocal
                 )
             } else {
-                unavailable("Nothing is playing in Apple Music on this iPad.")
+                unavailable("Nothing is playing in Apple Music on this device.")
             }
         @unknown default:
             unavailable("Apple Music playback is unavailable.")
@@ -78,59 +81,68 @@ struct MediaView: View {
     }
 
     private var permissionCard: some View {
-        HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Show local playback")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color.offWhite)
-                Text("Allow access to playback from Apple Music on this iPad.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.anchorGray)
+        let p = themeStore.palette
+        return AnchorCard(padding: 16) {
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Show local playback")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Allow access to playback from Apple Music on this device.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textFaint)
+                }
+                Spacer(minLength: 8)
+                AnchorPrimaryButton(title: "Allow") {
+                    mediaPlugin.requestLocalMediaAccess()
+                }
             }
-            Spacer()
-            Button("Allow") { mediaPlugin.requestLocalMediaAccess() }
-                .buttonStyle(.bordered)
-                .tint(.offWhite)
         }
-        .padding(18)
-        .background(Color.darkGray.opacity(0.45))
     }
 
     private func unavailable(_ message: String) -> some View {
-        HStack(spacing: 14) {
-            Image("MaterialMusicNote")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 30, height: 30)
-                .foregroundStyle(Color.anchorGray.opacity(0.6))
-            Text(message)
-                .font(.system(size: 14))
-                .foregroundStyle(Color.anchorGray)
-            Spacer()
+        let p = themeStore.palette
+        return AnchorCard(padding: 16) {
+            HStack(spacing: 12) {
+                Image("MaterialMusicNote")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 22, height: 22)
+                    .foregroundStyle(p.textFaint)
+                Text(message)
+                    .font(.system(size: 13))
+                    .foregroundStyle(p.textFaint)
+                Spacer(minLength: 0)
+            }
         }
-        .padding(22)
-        .background(Color.darkGray.opacity(0.35))
     }
 
     private func artwork(_ image: UIImage?) -> some View {
-        Group {
+        let p = themeStore.palette
+        return Group {
             if let image {
-                Image(uiImage: image).resizable().scaledToFill()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
             } else {
                 ZStack {
-                    Color.white.opacity(0.06)
+                    p.bg
                     Image("MaterialMusicNote")
                         .renderingMode(.template)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 34, height: 34)
-                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .foregroundStyle(p.textFaint)
                 }
             }
         }
-        .frame(width: 88, height: 88)
+        .frame(width: 64, height: 64)
         .clipped()
+        .clipShape(Rectangle())
+        .overlay {
+            Rectangle().stroke(p.border, lineWidth: 1)
+        }
         .accessibilityHidden(true)
     }
 
@@ -145,71 +157,104 @@ struct MediaView: View {
         scrubPosition: Binding<Double?>,
         send: @escaping (AnchorMediaCommand) -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 14) {
-                artwork(image)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title.isEmpty ? "Unknown title" : title)
-                        .font(.system(size: 17, weight: .semibold)).lineLimit(2)
-                    Text([artist, album].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Spacer(minLength: 0)
-            }
+        let p = themeStore.palette
+        let subtitle = [artist, album].filter { !$0.isEmpty }.joined(separator: " · ")
 
-            VStack(alignment: .leading, spacing: 5) {
-                TimelineView(.periodic(from: .now, by: 0.5)) { context in
-                let current = scrubPosition.wrappedValue ?? Double(currentPosition(context.date))
-                VStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { current },
-                            set: { scrubPosition.wrappedValue = $0 }
-                        ),
-                        in: 0...Double(max(1, duration)),
-                        onEditingChanged: { editing in
-                            if !editing, let value = scrubPosition.wrappedValue {
-                                send(.seek(positionMilliseconds: UInt64(value)))
-                                scrubPosition.wrappedValue = nil
+        return AnchorCard(isConnected: playing, padding: 16) {
+            VStack(alignment: .leading, spacing: 14) {
+                if isRegular {
+                    HStack(alignment: .center, spacing: 14) {
+                        artwork(image)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(title.isEmpty ? "Unknown title" : title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(p.textFaint)
+                                    .lineLimit(1)
                             }
                         }
-                    )
-                    .tint(.offWhite)
-                    .disabled(duration == 0)
-                    .accessibilityLabel("Playback position")
-                    HStack {
-                        Text(formatTime(UInt64(current)))
-                        Spacer()
-                        Text(formatTime(duration))
+                        Spacer(minLength: 12)
+                        transportButtons(playing: playing, send: send)
                     }
-                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else {
+                    HStack(alignment: .center, spacing: 12) {
+                        artwork(image)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(title.isEmpty ? "Unknown title" : title)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(2)
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.textFaint)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
                 }
-            }
-            }
 
-            HStack(spacing: 14) {
-                mediaButton("backward.end.fill", label: "Previous") { send(.previous) }
-                mediaButton(playing ? "pause.fill" : "play.fill", label: playing ? "Pause" : "Play") {
-                    send(playing ? .pause : .play)
+                if duration > 0 {
+                    TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                        let current = scrubPosition.wrappedValue ?? Double(currentPosition(context.date))
+                        VStack(spacing: 4) {
+                            Slider(
+                                value: Binding(
+                                    get: { current },
+                                    set: { scrubPosition.wrappedValue = $0 }
+                                ),
+                                in: 0...Double(max(1, duration)),
+                                onEditingChanged: { editing in
+                                    if !editing, let value = scrubPosition.wrappedValue {
+                                        send(.seek(positionMilliseconds: UInt64(value)))
+                                        scrubPosition.wrappedValue = nil
+                                    }
+                                }
+                            )
+                            .tint(p.accent)
+                            .accessibilityLabel("Playback position")
+
+                            HStack {
+                                Text(formatTime(UInt64(current)))
+                                Spacer()
+                                Text(formatTime(duration))
+                            }
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(p.textFaint)
+                        }
+                    }
                 }
-                mediaButton("forward.end.fill", label: "Next") { send(.next) }
+
+                if !isRegular {
+                    transportButtons(playing: playing, send: send)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding(16)
-        .background(Color.darkGray.opacity(0.5))
     }
 
-    private func mediaButton(_ icon: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .semibold))
-                .frame(width: 48, height: 48)
-                .background(Color.white.opacity(0.08))
-                .foregroundStyle(Color.offWhite)
-                .clipShape(Circle())
+    private func transportButtons(
+        playing: Bool,
+        send: @escaping (AnchorMediaCommand) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            AnchorSecondaryButton(title: "Prev", fullWidth: !isRegular) {
+                send(.previous)
+            }
+            AnchorPrimaryButton(
+                title: playing ? "Pause" : "Play",
+                fullWidth: !isRegular
+            ) {
+                send(playing ? .pause : .play)
+            }
+            AnchorSecondaryButton(title: "Next", fullWidth: !isRegular) {
+                send(.next)
+            }
         }
-        .accessibilityLabel(label)
     }
 
     private func formatTime(_ milliseconds: UInt64) -> String {

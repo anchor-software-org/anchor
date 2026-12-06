@@ -27,7 +27,7 @@ public actor AnchorSession {
         sentPreface = false
     }
 
-    /// Send one serialized `anchor.v1.ControlEnvelope` on the ordered stream.
+    /// Send one serialized `anchor.v2.ControlEnvelope` on the ordered stream.
     /// The caller is responsible for setting request/reply correlation fields
     /// in the protobuf envelope; framing and size limits are enforced here.
     public func sendEnvelope(_ protobuf: Data) async throws {

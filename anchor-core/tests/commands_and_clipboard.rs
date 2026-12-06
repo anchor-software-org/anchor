@@ -231,3 +231,57 @@ async fn commands_and_clipboard_auto_send_between_two_machines_over_quic() {
     assert!(created.is_virtual);
     assert_eq!((created.width, created.height), (1080, 2340));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervised_command_can_be_tracked_and_killed_cleanly() {
+    let m = TestMachine::start(0x61, "Workstation");
+    m.core
+        .commands
+        .upsert(SavedCommand {
+            id: "cmd-sleep".into(),
+            name: "Long Sleep".into(),
+            command: "sleep 30".into(),
+            description: String::new(),
+            detach: false,
+        })
+        .await;
+
+    let run_id = m
+        .core
+        .commands
+        .run_local("cmd-sleep")
+        .await
+        .expect("start supervised sleep");
+
+    let mut rx = m.core.commands.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if rx
+                .borrow()
+                .running
+                .iter()
+                .any(|r| r.run_id == run_id && r.command_id == "cmd-sleep" && r.pid > 0)
+            {
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("supervised command should appear in running list");
+
+    assert!(m.core.commands.kill_running(run_id).await);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !rx.borrow().running.iter().any(|r| r.run_id == run_id) {
+                return;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("killed command should exit and clear from running list");
+
+    m.core.shutdown().await;
+}

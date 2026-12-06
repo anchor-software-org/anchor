@@ -8,10 +8,32 @@
 use std::{
     net::SocketAddr,
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+fn process_incarnation() -> u64 {
+    static INCARNATION: OnceLock<u64> = OnceLock::new();
+    *INCARNATION.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        let v = h.finish();
+        if v == 0 { 1 } else { v }
+    })
+}
+
+static DIAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn current_dial_seq() -> u64 {
+    DIAL_SEQ.load(Ordering::Relaxed)
+}
+
+pub fn bump_dial_seq() -> u64 {
+    DIAL_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 use bytes::{Buf, Bytes, BytesMut};
 use prost::Message;
@@ -110,6 +132,8 @@ impl SessionIdentity {
                     device_kind: self.device_kind,
                 }),
                 endpoints: self.endpoints.clone(),
+                incarnation: process_incarnation(),
+                dial_seq: current_dial_seq(),
             })),
         }
     }
@@ -122,6 +146,8 @@ pub struct SessionPeer {
     pub display_name: String,
     pub device_kind: i32,
     pub endpoints: Vec<v2::EndpointAdvertisement>,
+    pub incarnation: u64,
+    pub dial_seq: u64,
 }
 
 impl SessionPeer {
@@ -231,6 +257,13 @@ pub enum AcceptedSession {
 pub struct ReliableStream {
     pub send: ReliableSendStream,
     pub recv: ReliableRecvStream,
+}
+
+impl ReliableStream {
+    /// Returns the underlying QUIC bidirectional stream ID (`FileContentStart.quic_stream_id`).
+    pub fn stream_id(&self) -> u64 {
+        u64::from(self.send.inner.id())
+    }
 }
 
 pub struct ReliableSendStream {
@@ -1243,6 +1276,8 @@ fn parse_session_hello(hello: v2::SessionHello) -> Result<SessionPeer, SessionEr
         display_name: display.display_name,
         device_kind: display.device_kind,
         endpoints: hello.endpoints,
+        incarnation: hello.incarnation,
+        dial_seq: hello.dial_seq,
     })
 }
 

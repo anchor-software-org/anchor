@@ -21,7 +21,8 @@ use anchor_sdk::{EndpointConfig, EndpointError, PeerEvent, PeersHandle};
 pub use bluetooth::{
     ActiveCallInfo, BluetoothAdapterStatus, BluetoothBackend, BluetoothDeviceInfo, BluetoothHandle,
     BluetoothState, CallAudioProbe, CallAudioState, CallPhase, NoopBluetoothBackend,
-    UUID_A2DP_SINK, UUID_A2DP_SOURCE, UUID_HFP_AG, UUID_HFP_HF, format_mac, parse_mac,
+    UUID_A2DP_SINK, UUID_A2DP_SOURCE, UUID_HFP_AG, UUID_HFP_HF, format_mac, load_peer_bindings,
+    parse_mac, save_peer_bindings,
 };
 pub use clipboard::{ClipboardError, ClipboardHandle, ClipboardItem, ClipboardState};
 pub use display::{
@@ -35,9 +36,9 @@ pub use services::{
     CameraHandle, CameraState, CommandError, CommandsHandle, CommandsState, DesktopSettings,
     EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState, MediaTarget, MediaTrack,
     NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog,
-    SavedCommand, SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle, SmsState,
-    SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle,
-    ThemesState, WireDirection, WireTraceEntry,
+    RunningCommand, SavedCommand, SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle,
+    SmsState, SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState,
+    ThemesHandle, ThemesState,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -129,8 +130,6 @@ impl AnchorCore {
         let log_system = system.clone();
         let cap_peers = peers.clone();
         tokio::spawn(async move {
-            let mut cap_names: std::collections::HashMap<(anchor_sdk::PeerId, u64), String> =
-                std::collections::HashMap::new();
             loop {
                 match log_events.recv().await {
                     Ok(PeerEvent::Connected {
@@ -142,31 +141,12 @@ impl AnchorCore {
                             "peer {:02x}{:02x}… connected ({link:?}, gen={})",
                             peer.0[0], peer.0[1], generation.0
                         ));
-                        log_system.push_wire_trace(
-                            peer,
-                            WireDirection::In,
-                            "session",
-                            "session",
-                            "Connected",
-                            0,
-                            format!("{link:?} gen={}", generation.0),
-                        );
                     }
                     Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        cap_names.retain(|(p, _), _| *p != peer);
                         log_system.push_log(format!(
                             "peer {:02x}{:02x}… disconnected (gen={})",
                             peer.0[0], peer.0[1], generation.0
                         ));
-                        log_system.push_wire_trace(
-                            peer,
-                            WireDirection::In,
-                            "session",
-                            "session",
-                            "Disconnected",
-                            0,
-                            format!("gen={}", generation.0),
-                        );
                     }
                     Ok(PeerEvent::Revoked { peer }) => {
                         log_system.push_log(format!("peer {:02x}{:02x}… unpaired", peer.0[0], peer.0[1]));
@@ -186,20 +166,10 @@ impl AnchorCore {
                                 capability_major,
                             },
                     }) => {
-                        cap_names.insert((peer, capability_session_id), capability_name.clone());
                         log_system.push_log(format!(
                             "peer {:02x}{:02x}… opened {capability_name}@{capability_major} (session={capability_session_id})",
                             peer.0[0], peer.0[1]
                         ));
-                        log_system.push_wire_trace(
-                            peer,
-                            WireDirection::In,
-                            "control",
-                            capability_name.clone(),
-                            "CapabilityOpen",
-                            0,
-                            format!("session={capability_session_id} @{capability_major}"),
-                        );
                         let is_cam = capability_name == anchor_sdk::camera::CAPABILITY_NAME
                             && capability_major == anchor_sdk::camera::CAPABILITY_MAJOR;
                         if is_cam
@@ -223,31 +193,11 @@ impl AnchorCore {
                         peer,
                         event:
                             anchor_sdk::SessionEvent::CapabilityRecord {
-                                capability_session_id,
-                                type_url,
-                                payload,
+                                type_url, payload, ..
                             },
                         ..
                     }) => {
                         let short_type = type_url.rsplit('.').next().unwrap_or(&type_url);
-                        let cap_label = cap_names
-                            .get(&(peer, capability_session_id))
-                            .cloned()
-                            .unwrap_or_else(|| format!("cap#{capability_session_id}"));
-                        // Skip noisy high-rate pointer motion records from the packet viewer.
-                        if short_type != "InputPointerRelative"
-                            && short_type != "InputPointerAbsolute"
-                        {
-                            log_system.push_wire_trace(
-                                peer,
-                                WireDirection::In,
-                                "control",
-                                cap_label,
-                                short_type,
-                                payload.len(),
-                                format!("session={capability_session_id}"),
-                            );
-                        }
                         log_system.push_log(format!(
                             "peer {:02x}{:02x}… record {short_type} ({} B)",
                             peer.0[0],
@@ -261,30 +211,16 @@ impl AnchorCore {
                         event:
                             anchor_sdk::SessionEvent::DatagramFlowOpenRequested {
                                 request_id,
-                                capability_session_id,
                                 flow_id,
                                 payload_type_url,
                                 ..
                             },
                     }) => {
                         let short = payload_type_url.rsplit('.').next().unwrap_or(&payload_type_url);
-                        let cap_label = cap_names
-                            .get(&(peer, capability_session_id))
-                            .cloned()
-                            .unwrap_or_else(|| format!("cap#{capability_session_id}"));
                         log_system.push_log(format!(
                             "peer {:02x}{:02x}… opened datagram flow={flow_id} ({short})",
                             peer.0[0], peer.0[1]
                         ));
-                        log_system.push_wire_trace(
-                            peer,
-                            WireDirection::In,
-                            "datagram",
-                            cap_label,
-                            "DatagramFlowOpen",
-                            0,
-                            format!("flow={flow_id} {short} (per-frame video hidden)"),
-                        );
                         if let Ok(Some((cur_gen, session))) = cap_peers
                             .session_for(peer, anchor_sdk::LinkPreference::Fastest)
                             .await
@@ -304,15 +240,6 @@ impl AnchorCore {
                             && cur_gen == generation
                         {
                             let _ = session.pong(request_id, nonce).await;
-                            log_system.push_wire_trace(
-                                peer,
-                                WireDirection::Out,
-                                "control",
-                                "session",
-                                "Pong",
-                                8,
-                                format!("nonce={nonce}"),
-                            );
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

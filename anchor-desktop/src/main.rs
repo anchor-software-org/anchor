@@ -7,14 +7,10 @@ use std::{
     },
 };
 
-use anchor_core::{
-    AnchorCore, CoreConfig, EnvironmentCapabilities, NotificationItem, OperationId,
-    VirtualOutputBackend,
-};
+use anchor_core::{AnchorCore, CoreConfig, EnvironmentCapabilities, VirtualOutputBackend};
 use anchor_sdk::{
-    EndpointConfig, EndpointIdentity, LinkKind, PeerEndpoint, PeerId, PeersHandle,
-    SessionIdentity, TrustedPeer, camera, clipboard, commands, device, files, input, media,
-    notifications, screen, sms, v2,
+    EndpointConfig, EndpointIdentity, SessionIdentity, TrustedPeer, calls, camera, clipboard,
+    commands, device, files, input, media, notifications, screen, sms, v2,
 };
 use gpui::{
     AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -119,16 +115,14 @@ fn main() {
         .join("Anchor");
 
     let (identity, node_id) = load_or_create_identity(&config_dir);
-    let local_fp = identity.certificate_fingerprint().expect("local fp");
     let local_cert_der = identity.certificate_der().expect("local cert der");
     let display_name = hostname_or_default();
     let compositor = std::env::var("XDG_CURRENT_DESKTOP")
         .or_else(|_| std::env::var("SWAYSOCK").map(|_| "sway".to_string()))
         .unwrap_or_else(|_| "wayland".to_string());
 
-    let is_demo = std::env::var_os("ANCHOR_DEMO").is_some();
     let has_sway = std::env::var_os("SWAYSOCK").is_some();
-    let output_backend: Box<dyn anchor_core::OutputBackend> = if has_sway && !is_demo {
+    let output_backend: Box<dyn anchor_core::OutputBackend> = if has_sway {
         Box::new(SwayOutputBackend)
     } else {
         Box::new(VirtualOutputBackend::default())
@@ -157,6 +151,7 @@ fn main() {
                                 notifications::advertisement(),
                                 sms::advertisement(),
                                 media::advertisement(),
+                                calls::advertisement(),
                                 commands::advertisement(),
                             ],
                         }],
@@ -177,15 +172,34 @@ fn main() {
         .expect("start AnchorCore")
     };
 
-    // Periodically refresh BlueZ + PipeWire HFP/A2DP call audio state in the background.
+    // Load persisted Bluetooth peer bindings and auto-save on change, plus
+    // periodically refresh BlueZ + PipeWire HFP/A2DP call audio state.
     {
         let bt = core.bluetooth.clone();
+        let bindings_path = config_dir.join("bluetooth_bindings.txt");
+        let saved_bindings = anchor_core::load_peer_bindings(&bindings_path);
         rt.spawn(async move {
+            for (peer, mac) in saved_bindings {
+                bt.bind_peer(peer, mac).await;
+            }
+            let mut bt_watch = bt.watch();
+            let mut last_saved = bt_watch.borrow().peer_bindings.clone();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                bt.refresh().await;
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        bt.refresh().await;
+                    }
+                    res = bt_watch.changed() => {
+                        if res.is_err() { break; }
+                        let current = bt_watch.borrow().peer_bindings.clone();
+                        if current != last_saved {
+                            let _ = anchor_core::save_peer_bindings(&bindings_path, &current);
+                            last_saved = current;
+                        }
+                    }
+                }
             }
         });
     }
@@ -202,7 +216,7 @@ fn main() {
             }
         });
     }
-    if !is_demo {
+    {
         let save_peers = core.peers.clone();
         let save_path = trust_path.clone();
         let mut watch_rx = core.peers.watch();
@@ -350,13 +364,6 @@ fn main() {
         rt_handle.clone(),
     );
 
-    if is_demo {
-        let demo_core = core.clone();
-        rt.spawn(async move {
-            spawn_demo_peers(demo_core, PeerId(node_id), local_fp).await;
-        });
-    }
-
     // Bidirectional Linux desktop notifications (Phone -> notify-rust, Desktop dbus-monitor -> Phone).
     desktop_notifications::spawn(core.clone(), rt_handle.clone());
 
@@ -479,11 +486,10 @@ fn show_main_window(window: &mut gpui::Window, hidden: &AtomicBool) {
 }
 
 fn load_bundled_fonts(cx: &gpui::App) {
-    let Ok(dir) = std::env::var("ANCHOR_FONT_DIR") else {
-        return;
-    };
     let mut fonts = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(dir) = std::env::var("ANCHOR_FONT_DIR")
+        && let Ok(entries) = fs::read_dir(&dir)
+    {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -495,127 +501,34 @@ fn load_bundled_fonts(cx: &gpui::App) {
             }
         }
     }
+
+    // Load NotoColorEmoji so GPUI's Linux text_system (`postscript_name == "NotoColorEmoji"`)
+    // renders full-color emojis across Messages, Notifications, Media, and Clipboard.
+    let emoji_candidates: Vec<PathBuf> = std::env::var("ANCHOR_EMOJI_FONT")
+        .ok()
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            [
+                "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+                "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+                "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+                "/run/current-system/sw/share/fonts/noto/NotoColorEmoji.ttf",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        )
+        .collect();
+    for path in emoji_candidates {
+        if let Ok(bytes) = fs::read(&path) {
+            fonts.push(std::borrow::Cow::Owned(bytes));
+            break;
+        }
+    }
+
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
     }
-}
-
-async fn spawn_demo_peers(core: AnchorCore, host_id: PeerId, host_fp: [u8; 32]) {
-    let specs: Vec<(u8, &str, v2::DeviceKind, LinkKind, Vec<v2::CapabilityAdvertisement>)> = vec![
-        (
-            0xA1,
-            "Pixel 9 Pro",
-            v2::DeviceKind::Phone,
-            LinkKind::UsbTether,
-            vec![
-                screen::advertisement(),
-                camera::advertisement(),
-                sms::advertisement(),
-                notifications::advertisement(),
-                files::advertisement(),
-                clipboard::advertisement(),
-                media::advertisement(),
-            ],
-        ),
-        (
-            0xB2,
-            "iPad Pro 11\"",
-            v2::DeviceKind::Tablet,
-            LinkKind::LanWifi,
-            vec![
-                screen::advertisement(),
-                files::advertisement(),
-                clipboard::advertisement(),
-            ],
-        ),
-        (
-            0xC3,
-            "Linux Workstation",
-            v2::DeviceKind::Desktop,
-            LinkKind::LanWifi,
-            vec![
-                screen::advertisement(),
-                files::advertisement(),
-                clipboard::advertisement(),
-                commands::advertisement(),
-            ],
-        ),
-    ];
-
-    let mut handles = Vec::new();
-    for (byte, name, kind, link, caps) in specs {
-        let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
-        let identity =
-            EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
-        let fp = identity.certificate_fingerprint().unwrap();
-        let peer_id = PeerId([byte; 32]);
-        let peer_handle = PeersHandle::start(EndpointConfig {
-            bind_address: "127.0.0.1:0".parse().unwrap(),
-            identity,
-            session_identity: SessionIdentity {
-                node_id: peer_id.0,
-                display_name: name.into(),
-                device_kind: kind as i32,
-                endpoints: vec![v2::EndpointAdvertisement {
-                    endpoint_id: "io.anchor.demo".into(),
-                    capabilities: caps,
-                }],
-            },
-        })
-        .unwrap();
-
-        peer_handle
-            .add_trusted_peer(TrustedPeer {
-                id: host_id,
-                display_name: "Host".into(),
-                device_kind: v2::DeviceKind::Desktop as i32,
-                certificate_fingerprint: host_fp,
-                server_name: "anchor.local".into(),
-            })
-            .await
-            .unwrap();
-
-        core.peers
-            .add_trusted_peer(TrustedPeer {
-                id: peer_id,
-                display_name: name.into(),
-                device_kind: kind as i32,
-                certificate_fingerprint: fp,
-                server_name: "anchor.local".into(),
-            })
-            .await
-            .unwrap();
-        core.peers
-            .record_address(peer_id, PeerEndpoint::Udp(peer_handle.local_addr()), link)
-            .await
-            .unwrap();
-        let _ = core.peers.connect(peer_id).await;
-        handles.push(peer_handle);
-    }
-
-    // Seed sample notifications and clipboard entries for visual inspection.
-    core.notifications.push(NotificationItem {
-        id: 1,
-        source_peer: PeerId([0xA1; 32]),
-        app_id: "org.thoughtcrime.securesms".into(),
-        app_name: "Signal".into(),
-        title: "Alex".into(),
-        body: "Are we still on for 7?".into(),
-        timestamp_ms: 0,
-        app_icon_png: vec![],
-    });
-    let _ = core
-        .clipboard
-        .receive_from_peer(
-            PeerId([0xB2; 32]),
-            OperationId(1),
-            "cargo test --manifest-path anchor-core/Cargo.toml",
-        )
-        .await;
-
-    // Keep demo peer handles alive for the lifetime of the app.
-    std::future::pending::<()>().await;
-    drop(handles);
 }
 
 fn hostname_or_default() -> String {

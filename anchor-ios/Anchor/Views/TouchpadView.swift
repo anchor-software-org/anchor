@@ -25,6 +25,7 @@ enum TouchpadCoordinateMapper {
 }
 
 struct TouchpadView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let inputPlugin: InputPlugin
     @ObservedObject var videoPlugin: VideoPlugin
     let sensitivity: Float
@@ -42,6 +43,7 @@ struct TouchpadView: View {
     }
 
     var body: some View {
+        let p = themeStore.palette
         VStack(spacing: 0) {
             configurationBar
 
@@ -49,17 +51,18 @@ struct TouchpadView: View {
                 inputPlugin: inputPlugin,
                 sensitivity: sensitivity,
                 mode: pointerMode,
-                selectedOutputName: videoPlugin.selectedOutputName
+                selectedOutputName: videoPlugin.selectedOutputName,
+                surfaceColor: UIColor(p.bg)
             )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay {
-                    ZStack {
-                        Rectangle().frame(width: 24, height: 1)
-                        Rectangle().frame(width: 1, height: 24)
-                    }
-                    .foregroundStyle(Color.anchorGray.opacity(0.45))
-                    .allowsHitTesting(false)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                ZStack {
+                    Rectangle().frame(width: 24, height: 1)
+                    Rectangle().frame(width: 1, height: 24)
                 }
+                .foregroundStyle(p.border)
+                .allowsHitTesting(false)
+            }
 
             controlStrip
 
@@ -67,45 +70,48 @@ struct TouchpadView: View {
                 keyboardPanel
             }
         }
-        .background(Color.charcoalBlack)
+        .background(p.bg)
     }
 
     private var configurationBar: some View {
-        HStack(spacing: 8) {
-            modeButton(.relative)
-            modeButton(.absolute)
+        let p = themeStore.palette
+        return HStack(spacing: 8) {
+            AnchorToggleChip(
+                title: TouchpadPointerMode.relative.label,
+                isActive: pointerMode == .relative
+            ) {
+                pointerModeValue = TouchpadPointerMode.relative.rawValue
+            }
+            AnchorToggleChip(
+                title: TouchpadPointerMode.absolute.label,
+                isActive: pointerMode == .absolute
+            ) {
+                pointerModeValue = TouchpadPointerMode.absolute.rawValue
+            }
 
             if pointerMode == .absolute {
-                Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1, height: 24)
+                Rectangle()
+                    .fill(p.border)
+                    .frame(width: 1, height: 22)
                     .padding(.horizontal, 4)
                 outputPicker
             }
             Spacer()
         }
-        .padding(.horizontal, 12)
-        .frame(height: 52)
-        .background(Color.charcoalBlack)
+        .padding(.horizontal, 14)
+        .frame(height: 50)
+        .background(p.surface)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-        }
-    }
-
-    private func modeButton(_ mode: TouchpadPointerMode) -> some View {
-        Button { pointerModeValue = mode.rawValue } label: {
-            Text(mode.label)
-                .font(.system(size: 12, weight: pointerMode == mode ? .semibold : .regular))
-                .foregroundStyle(pointerMode == mode ? Color.offWhite : Color.anchorGray)
-                .frame(width: 78, height: 34)
-                .background(pointerMode == mode ? Color.darkGray : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+            Rectangle().fill(p.border).frame(height: 1)
         }
     }
 
     @ViewBuilder private var outputPicker: some View {
+        let p = themeStore.palette
         if videoPlugin.availableOutputs.isEmpty {
             Label("Current display", systemImage: "display")
                 .font(.system(size: 12))
-                .foregroundStyle(Color.anchorGray)
+                .foregroundStyle(p.textFaint)
         } else {
             Menu {
                 ForEach(videoPlugin.availableOutputs) { output in
@@ -123,14 +129,17 @@ struct TouchpadView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "display")
                     Text(selectedOutputName).lineLimit(1)
-                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
                 }
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.offWhite)
+                .foregroundStyle(p.textPrimary)
                 .padding(.horizontal, 10)
-                .frame(height: 34)
-                .background(Color.darkGray.opacity(0.8))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .frame(height: 32)
+                .background(p.bg)
+                .overlay {
+                    Rectangle().stroke(p.border, lineWidth: 1)
+                }
             }
         }
     }
@@ -142,54 +151,52 @@ struct TouchpadView: View {
     }
 
     private var controlStrip: some View {
-        HStack(spacing: 8) {
+        let p = themeStore.palette
+        return HStack(spacing: 8) {
             ModifierKey(label: "Ctrl", symbol: "⌃", active: ctrlActive) { ctrlActive.toggle() }
             ModifierKey(label: "Alt", symbol: "⌥", active: altActive) { altActive.toggle() }
             ModifierKey(label: "Super", symbol: "⌘", active: superActive) { superActive.toggle() }
 
             Spacer()
 
-            Button {
+            AnchorSecondaryButton(
+                title: showKeyboard ? "Hide keyboard" : "Keyboard",
+                systemImage: "keyboard"
+            ) {
                 showKeyboard.toggle()
                 textFieldFocused = showKeyboard
-            } label: {
-                Label(showKeyboard ? "Hide keyboard" : "Show keyboard", systemImage: "keyboard")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.offWhite)
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
-                    .background(Color.darkGray.opacity(0.75))
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(Color(hex: 0x292929))
+        .background(p.surface)
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            Rectangle().fill(p.border).frame(height: 1)
         }
     }
 
     private var keyboardPanel: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                ForEach(["Esc", "Tab", "Del", "Home", "End", "PgUp", "PgDn"], id: \.self) { key in
-                    QuickKey(label: key) { sendWithModifiers(keyName(for: key)) }
+        let p = themeStore.palette
+        return VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(["Esc", "Tab", "Del", "Home", "End", "PgUp", "PgDn"], id: \.self) { key in
+                        QuickKey(label: key) { sendWithModifiers(keyName(for: key)) }
+                    }
                 }
-                Spacer(minLength: 0)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 TextField("Type on the desktop", text: $textBuffer)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 15))
-                    .foregroundStyle(Color.offWhite)
+                    .font(.system(size: 14))
+                    .foregroundStyle(p.textPrimary)
                     .focused($textFieldFocused)
-                    .padding(.horizontal, 12)
-                    .frame(height: 42)
-                    .background(Color(hex: 0x1B1B1B))
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(p.bg)
                     .overlay {
-                        RoundedRectangle(cornerRadius: 4).stroke(Color.white.opacity(0.10), lineWidth: 1)
+                        Rectangle().stroke(p.border, lineWidth: 1)
                     }
                     .onSubmit {
                         sendWithModifiers("Return")
@@ -199,16 +206,16 @@ struct TouchpadView: View {
                         handleTextChange(oldValue: oldValue, newValue: newValue)
                     }
 
-                QuickKey(label: "Enter", width: 72) {
+                AnchorPrimaryButton(title: "Enter") {
                     sendWithModifiers("Return")
                     textBuffer = ""
                 }
             }
         }
         .padding(12)
-        .background(Color(hex: 0x242424))
+        .background(p.surface)
         .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            Rectangle().fill(p.border).frame(height: 1)
         }
     }
 
@@ -272,6 +279,7 @@ struct TouchpadGestureArea: UIViewRepresentable {
     let sensitivity: Float
     let mode: TouchpadPointerMode
     let selectedOutputName: String?
+    var surfaceColor: UIColor = UIColor(red: 0.18, green: 0.20, blue: 0.25, alpha: 1)
 
     func makeUIView(context: Context) -> TouchpadUIView {
         let view = TouchpadUIView()
@@ -280,13 +288,14 @@ struct TouchpadGestureArea: UIViewRepresentable {
         view.mode = mode
         view.selectedOutputName = selectedOutputName
         view.isMultipleTouchEnabled = true
-        view.backgroundColor = UIColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
+        view.backgroundColor = surfaceColor
         return view
     }
 
     func updateUIView(_ uiView: TouchpadUIView, context: Context) {
         uiView.sensitivity = sensitivity
         uiView.selectedOutputName = selectedOutputName
+        uiView.backgroundColor = surfaceColor
         uiView.updateMode(mode)
     }
 }
@@ -458,57 +467,67 @@ final class TouchpadUIView: UIView {
 }
 
 struct ModifierKey: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let label: String
     let symbol: String
     let active: Bool
     let action: () -> Void
 
     var body: some View {
+        let p = themeStore.palette
         Button(action: action) {
             HStack(spacing: 5) {
-                Text(symbol).font(.system(size: 14))
-                Text(label).font(.system(size: 12, weight: .medium))
+                Text(symbol).font(.system(size: 13))
+                Text(label).font(.system(size: 12, weight: active ? .semibold : .medium))
             }
-            .foregroundStyle(active ? Color.offWhite : Color.mediumGray)
+            .foregroundStyle(active ? p.textPrimary : p.textFaint)
             .padding(.horizontal, 11)
-            .frame(height: 40)
-            .background(active ? Color.white.opacity(0.14) : Color.darkGray.opacity(0.55))
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .frame(height: 34)
+            .background(active ? p.surfaceHigh : p.bg)
+            .clipShape(Rectangle())
             .overlay {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(active ? Color.white.opacity(0.45) : Color.clear, lineWidth: 1)
+                Rectangle()
+                    .stroke(active ? p.accent : p.border, lineWidth: 1)
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
 struct QuickKey: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let label: String
     var width: CGFloat = 54
     let action: () -> Void
 
     var body: some View {
+        let p = themeStore.palette
         Button(action: action) {
             Text(label)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.offWhite)
-                .frame(width: width, height: 36)
-                .background(Color.darkGray.opacity(0.75))
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(p.textSecondary)
+                .frame(width: width, height: 32)
+                .background(p.bg)
+                .clipShape(Rectangle())
+                .overlay {
+                    Rectangle().stroke(p.border, lineWidth: 1)
+                }
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
 #if DEBUG
 struct TouchpadView_Previews: PreviewProvider {
     static var previews: some View {
-        ScreenWithTopBar(title: "Remote Input", onMenu: {}) {
-            TouchpadView(
-                inputPlugin: InputPlugin(broker: MessageBroker()),
-                videoPlugin: VideoPlugin(broker: MessageBroker()),
-                sensitivity: 1.6
-            )
-        }
+        TouchpadView(
+            inputPlugin: InputPlugin(broker: MessageBroker()),
+            videoPlugin: VideoPlugin(broker: MessageBroker()),
+            sensitivity: 1.6
+        )
+        .environmentObject(ThemeStore.shared)
         .preferredColorScheme(.dark)
     }
 }

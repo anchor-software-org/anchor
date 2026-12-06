@@ -6,18 +6,95 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anchor_core::{
     BluetoothAdapterStatus, BluetoothBackend, BluetoothDeviceInfo, CallAudioProbe, format_mac,
     parse_mac,
 };
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 const BLUEZ_DEST: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
+const AGENT_MANAGER_IFACE: &str = "org.bluez.AgentManager1";
+const ANCHOR_AGENT_PATH: &str = "/org/anchor/bt_agent";
 
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
+
+static AGENT_CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+
+struct AnchorBluezAgent;
+
+#[zbus::interface(name = "org.bluez.Agent1")]
+impl AnchorBluezAgent {
+    fn release(&self) {}
+
+    fn request_confirmation(&self, device: OwnedObjectPath, passkey: u32) {
+        log::info!(
+            "[bluetooth] auto-confirming pairing for {} (passkey {:06})",
+            device.as_str(),
+            passkey
+        );
+        // Mark device Trusted so future connects require zero prompts.
+        if let Ok(conn) = zbus::blocking::Connection::system() {
+            let _ = conn.call_method(
+                Some(BLUEZ_DEST),
+                device.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(DEVICE_IFACE, "Trusted", Value::from(true)),
+            );
+        }
+    }
+
+    fn request_authorization(&self, device: OwnedObjectPath) {
+        log::info!("[bluetooth] authorizing {}", device.as_str());
+    }
+
+    fn authorize_service(&self, device: OwnedObjectPath, uuid: &str) {
+        log::info!("[bluetooth] authorizing service {uuid} for {}", device.as_str());
+    }
+
+    fn cancel(&self) {}
+}
+
+fn ensure_agent_registered() -> Result<(), String> {
+    if AGENT_CONN.get().is_none() {
+        let conn = zbus::blocking::connection::Builder::system()
+            .map_err(|e| format!("system D-Bus builder failed: {e}"))?
+            .serve_at(ANCHOR_AGENT_PATH, AnchorBluezAgent)
+            .map_err(|e| format!("serve BlueZ Agent1 failed: {e}"))?
+            .build()
+            .map_err(|e| format!("connect system D-Bus for Agent1 failed: {e}"))?;
+        let _ = AGENT_CONN.set(conn);
+    }
+    let Some(conn) = AGENT_CONN.get() else {
+        return Err("BlueZ agent connection unavailable".into());
+    };
+    let path = ObjectPath::try_from(ANCHOR_AGENT_PATH).map_err(|e| e.to_string())?;
+    let reg = conn.call_method(
+        Some(BLUEZ_DEST),
+        "/org/bluez",
+        Some(AGENT_MANAGER_IFACE),
+        "RegisterAgent",
+        &(&path, "DisplayYesNo"),
+    );
+    if let Err(e) = reg {
+        let msg = e.to_string();
+        if !msg.contains("AlreadyExists") {
+            return Err(format!("BlueZ RegisterAgent failed: {msg}"));
+        }
+    }
+    let _ = conn.call_method(
+        Some(BLUEZ_DEST),
+        "/org/bluez",
+        Some(AGENT_MANAGER_IFACE),
+        "RequestDefaultAgent",
+        &(&path,),
+    );
+    Ok(())
+}
 
 /// Real Linux BlueZ + PipeWire backend.
 #[derive(Default)]
@@ -106,6 +183,21 @@ pub fn parse_rfkill_soft_blocked(output: &str) -> bool {
         }
     }
     false
+}
+
+/// Parse `pactl list cards` output to find the `Active Profile:` of `bluez_card.<MAC>`.
+pub fn parse_pipewire_card_active_profile(cards_output: &str, mac: [u8; 6]) -> Option<String> {
+    let target = bluez_card_name(mac);
+    let mut in_card = false;
+    for line in cards_output.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = trimmed.strip_prefix("Name:") {
+            in_card = name.trim().eq_ignore_ascii_case(&target);
+        } else if in_card && let Some(profile) = trimmed.strip_prefix("Active Profile:") {
+            return Some(profile.trim().to_string());
+        }
+    }
+    None
 }
 
 /// Parse `pactl list sources short` + `pactl list sinks short` for active HFP/A2DP nodes.
@@ -214,6 +306,7 @@ impl BluetoothBackend for LinuxBluetoothBackend {
             available: true,
             powered: get_bool(props, "Powered"),
             soft_blocked,
+            address: get_string(props, "Address").and_then(|s| parse_mac(&s)),
             name: get_string(props, "Alias")
                 .or_else(|| get_string(props, "Name"))
                 .unwrap_or_else(|| "Bluetooth".into()),
@@ -318,8 +411,31 @@ impl BluetoothBackend for LinuxBluetoothBackend {
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
 
-        let (hfp_active, a2dp_active, active_device_mac) =
+        let (mut hfp_active, mut a2dp_active, active_device_mac) =
             parse_pipewire_bluez_nodes(&sources, &sinks, mac);
+
+        // Phone cards in PipeWire expose `Active Profile: audio-gateway` (A2DP Source + HFP AG)
+        // which spawns dynamic `bluez_input`/`bluez_output` nodes only while audio is flowing.
+        if let Some(target_mac) = active_device_mac.or(mac) {
+            let cards = Command::new("pactl")
+                .args(["list", "cards"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            if let Some(profile) = parse_pipewire_card_active_profile(&cards, target_mac) {
+                let p = profile.to_ascii_lowercase();
+                if p == "audio-gateway" {
+                    hfp_active = true;
+                    a2dp_active = true;
+                } else if p.contains("headset") || p.contains("hfp") {
+                    hfp_active = true;
+                } else if p.contains("a2dp") {
+                    a2dp_active = true;
+                }
+            }
+        }
 
         let (_, mic_muted) = Command::new("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
@@ -348,22 +464,23 @@ impl BluetoothBackend for LinuxBluetoothBackend {
 
     fn set_call_audio_route(&self, mac: [u8; 6], route_to_pc: bool) -> Result<(), String> {
         let card = bluez_card_name(mac);
-        let profile = if route_to_pc {
-            "headset-head-unit"
+        let candidates: &[&str] = if route_to_pc {
+            &["audio-gateway", "headset-head-unit"]
         } else {
-            "a2dp-sink"
+            &["off", "a2dp-sink"]
         };
-        let out = Command::new("pactl")
-            .args(["set-card-profile", &card, profile])
-            .output()
-            .map_err(|e| format!("failed to run pactl: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "pactl set-card-profile {card} {profile} failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let mut last_err = String::new();
+        for profile in candidates {
+            let out = Command::new("pactl")
+                .args(["set-card-profile", &card, profile])
+                .output()
+                .map_err(|e| format!("failed to run pactl: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         }
-        Ok(())
+        Err(format!("pactl set-card-profile {card} failed: {last_err}"))
     }
 
     fn set_mic_muted(&self, muted: bool) -> Result<(), String> {
@@ -388,6 +505,93 @@ impl BluetoothBackend for LinuxBluetoothBackend {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         Ok(())
+    }
+
+    fn begin_pairing(&self, timeout_secs: u32) -> Result<([u8; 6], String), String> {
+        // Best-effort unblock if soft-blocked.
+        let _ = Command::new("rfkill")
+            .args(["unblock", "bluetooth"])
+            .status();
+        let objects = Self::get_managed_objects()?;
+        let adapter_path = Self::first_adapter_path(&objects)
+            .ok_or_else(|| "no Bluetooth adapter found".to_string())?;
+        let props = objects
+            .iter()
+            .find(|(p, _)| p.as_str() == adapter_path)
+            .and_then(|(_, ifaces)| ifaces.get(ADAPTER_IFACE))
+            .ok_or_else(|| "Bluetooth adapter properties missing".to_string())?;
+        let mac = get_string(props, "Address")
+            .and_then(|s| parse_mac(&s))
+            .ok_or_else(|| "Bluetooth adapter MAC unavailable".to_string())?;
+        let name = get_string(props, "Alias")
+            .or_else(|| get_string(props, "Name"))
+            .unwrap_or_else(|| "Anchor Desktop".into());
+
+        let conn = zbus::blocking::Connection::system()
+            .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
+        let set_prop = |prop: &str, val: Value<'_>| -> Result<(), String> {
+            conn.call_method(
+                Some(BLUEZ_DEST),
+                adapter_path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(ADAPTER_IFACE, prop, val),
+            )
+            .map(|_| ())
+            .map_err(|e| format!("set Adapter1.{prop} failed: {e}"))
+        };
+
+        set_prop("Powered", Value::from(true))?;
+        set_prop("PairableTimeout", Value::from(timeout_secs))?;
+        set_prop("DiscoverableTimeout", Value::from(timeout_secs))?;
+        set_prop("Pairable", Value::from(true))?;
+        set_prop("Discoverable", Value::from(true))?;
+
+        if let Err(e) = ensure_agent_registered() {
+            log::warn!("[bluetooth] agent registration fallback: {e}");
+        }
+        Ok((mac, name))
+    }
+
+    fn finish_pairing(&self) -> Result<(), String> {
+        let objects = Self::get_managed_objects()?;
+        let Some(adapter_path) = Self::first_adapter_path(&objects) else {
+            return Ok(());
+        };
+        let conn = zbus::blocking::Connection::system()
+            .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
+        for prop in ["Discoverable", "Pairable"] {
+            let _ = conn.call_method(
+                Some(BLUEZ_DEST),
+                adapter_path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Set",
+                &(ADAPTER_IFACE, prop, Value::from(false)),
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_device(&self, mac: [u8; 6]) -> Result<(), String> {
+        let objects = Self::get_managed_objects()?;
+        let Some(adapter_path) = Self::first_adapter_path(&objects) else {
+            return Ok(());
+        };
+        let Some(dev_path) = Self::find_device_path(&objects, mac) else {
+            return Ok(());
+        };
+        let conn = zbus::blocking::Connection::system()
+            .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
+        let obj_path = ObjectPath::try_from(dev_path.as_str()).map_err(|e| e.to_string())?;
+        conn.call_method(
+            Some(BLUEZ_DEST),
+            adapter_path.as_str(),
+            Some(ADAPTER_IFACE),
+            "RemoveDevice",
+            &(&obj_path,),
+        )
+        .map(|_| ())
+        .map_err(|e| format!("BlueZ RemoveDevice failed: {e}"))
     }
 }
 
@@ -427,6 +631,28 @@ mod tests {
         let (hfp2, a2dp2, _) = parse_pipewire_bluez_nodes(sources, sinks, Some(other));
         assert!(!hfp2);
         assert!(!a2dp2);
+    }
+
+    #[test]
+    fn parse_pipewire_card_active_profile_reads_phone_audio_gateway() {
+        let mac = [0x5C, 0xDC, 0x49, 0x41, 0xA1, 0x89];
+        let sample = "\
+Card #3406
+\tName: bluez_card.5C_DC_49_41_A1_89
+\tDriver: module-bluez5-device.c
+\tProfiles:
+\t\toff: Off
+\t\taudio-gateway: Audio Gateway (A2DP Source & HSP/HFP AG)
+\tActive Profile: audio-gateway
+";
+        assert_eq!(
+            parse_pipewire_card_active_profile(sample, mac).as_deref(),
+            Some("audio-gateway")
+        );
+        assert_eq!(
+            parse_pipewire_card_active_profile(sample, [0x11; 6]),
+            None
+        );
     }
 
     #[test]

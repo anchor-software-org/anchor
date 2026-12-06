@@ -9,6 +9,7 @@ use sha2::Digest;
 use thiserror::Error;
 
 pub mod additional;
+pub mod calls;
 pub mod camera;
 pub mod clipboard;
 pub mod commands;

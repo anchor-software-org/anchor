@@ -1,10 +1,6 @@
 package com.anchor
 
-import android.app.Activity
 import android.content.Context
-import android.content.pm.ActivityInfo
-import android.graphics.Matrix
-import android.graphics.RectF
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -40,8 +36,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
-import android.view.Surface as AndroidSurface
-import android.view.TextureView
 import com.anchor.R
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -70,7 +64,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.MutableState
@@ -86,8 +79,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.TransformOrigin
@@ -107,7 +98,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.anchor.data.ConnectionState
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.PairedDeviceDisplay
-import com.anchor.data.PairingState
 import com.anchor.presentation.MainViewModel
 import com.anchor.ui.AnchorCheckbox
 import com.anchor.ui.AnchorDangerButton
@@ -122,7 +112,6 @@ import com.anchor.ui.anchorPanel
 import com.anchor.ui.rememberHaptics
 import com.anchor.ui.theme.*
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -533,24 +522,8 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     onBack = { currentScreen = Screen.Main },
                     onMenuClick = { scope.launch { drawerState.open() } }
                 )
-                else -> PlaceholderScreen(
-                    title = currentScreen.name,
-                    onBack = { currentScreen = Screen.Main },
-                    onMenuClick = { scope.launch { drawerState.open() } }
-                )
             }
         }
-    }
-
-    // Pairing dialog overlay
-    val currentPairing by viewModel.pairingState.collectAsState()
-    val pairing = currentPairing
-    if (pairing is PairingState.Requested) {
-        PairingDialog(
-            pairingState = pairing,
-            onAccept = { viewModel.respondToPairing(true) },
-            onReject = { viewModel.respondToPairing(false) }
-        )
     }
 }
 
@@ -710,18 +683,6 @@ private fun DrawerContentLayout(
 }
 
 @Composable
-fun SectionLabel(text: String) {
-    Text(
-        text = text,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Normal,
-        color = NordMuted,
-        letterSpacing = 1.sp,
-        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 6.dp)
-    )
-}
-
-@Composable
 fun DrawerItem(
     iconRes: Int,
     label: String,
@@ -787,7 +748,6 @@ fun MainContent(viewModel: MainViewModel, onMenuClick: () -> Unit, onSideboat: (
     val selectedDisplayIndex by viewModel.videoPlugin.selectedDisplayIndex.collectAsState()
     val deviceList by viewModel.deviceList.collectAsState()
     val isConnected = connectionState.status == ConnectionStatus.CONNECTED
-    val context = LocalContext.current
 
     Column(modifier = Modifier.fillMaxSize().background(NordDark0)) {
         // Top bar
@@ -1001,13 +961,6 @@ private fun StreamControls(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ActionButton(text: String, color: Color, onClick: () -> Unit) {
-    AnchorTextButton(onClick = onClick, contentColor = color) {
-        Text(text, fontSize = 12.5.sp, fontWeight = FontWeight.Normal)
     }
 }
 
@@ -3045,8 +2998,6 @@ fun RemoteInputScreen(viewModel: MainViewModel, onBack: () -> Unit = {}, onMenuC
 fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -> Unit) {
     val isStreaming by viewModel.cameraPlugin.isStreaming.collectAsState()
     val isSwitching by viewModel.cameraPlugin.isSwitching.collectAsState()
-    val sensorOrientation by viewModel.cameraPlugin.sensorOrientation.collectAsState()
-    val selectedFacing by viewModel.cameraPlugin.selectedFacing.collectAsState()
     val fps by viewModel.cameraPlugin.fps.collectAsState()
     val streamFps by viewModel.cameraPlugin.streamFps.collectAsState()
     val streamBitrate by viewModel.cameraPlugin.streamBitrate.collectAsState()
@@ -3062,7 +3013,6 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> cameraPermissionGranted = granted }
-    val isFront = selectedFacing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
 
     var settingsExpanded by remember { mutableStateOf(false) }
 
@@ -3318,80 +3268,6 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
             }
         }
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun PlaceholderScreen(title: String, onBack: () -> Unit = {}, onMenuClick: () -> Unit = {}) {
-    Scaffold(
-        containerColor = NordDark0,
-        topBar = {
-            Column {
-                TopAppBar(
-                    title = { Text(title, color = NordLight2, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-                    navigationIcon = {
-                        IconButton(onClick = onMenuClick) {
-                            Icon(painter = painterResource(R.drawable.ic_menu), contentDescription = "Menu", tint = NordLight1, modifier = Modifier.size(20.dp))
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = onBack) {
-                            Icon(painter = painterResource(R.drawable.ic_arrow_back), contentDescription = "Back", tint = NordLight1, modifier = Modifier.size(20.dp))
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = NordDark0)
-                )
-                HorizontalDivider(thickness = 1.dp, color = NordDark2)
-            }
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Icon(painter = painterResource(R.drawable.ic_sliders), contentDescription = null, tint = NordMuted, modifier = Modifier.size(40.dp))
-            Spacer(Modifier.height(16.dp))
-            Text("Coming Soon", style = MaterialTheme.typography.titleMedium, color = NordLight2)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "This feature is under development.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = NordMuted
-            )
-        }
-    }
-}
-
-// ─── Pairing dialog (keep) ──────────────────────────────────────────────
-
-@Composable
-fun PairingDialog(pairingState: PairingState.Requested, onAccept: () -> Unit, onReject: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = { onReject() },
-        shape = RectangleShape,
-        containerColor = NordDark1,
-        titleContentColor = NordLight2,
-        textContentColor = NordLight0,
-        title = { Text("Pairing Request", fontWeight = FontWeight.SemiBold) },
-        text = {
-            Column {
-                Text("A new desktop wants to pair with this device.", color = NordLight0)
-                Spacer(Modifier.height(12.dp))
-                Text("Name: ${pairingState.deviceName}", style = MaterialTheme.typography.bodyLarge, color = NordLight2)
-                Text("Type: ${pairingState.deviceType}", color = NordLight0)
-                Spacer(Modifier.height(8.dp))
-                Text("Certificate Fingerprint:", style = MaterialTheme.typography.labelMedium, color = NordMuted)
-                Text(pairingState.fingerprint, style = MaterialTheme.typography.bodySmall, fontFamily = AnchorMono, color = NordLight2)
-                Spacer(Modifier.height(8.dp))
-                Text("Verify this fingerprint matches what is shown on the desktop.", style = MaterialTheme.typography.bodySmall, color = NordMuted)
-            }
-        },
-        confirmButton = { AnchorPrimaryButton(onClick = onAccept) { Text("Accept", fontWeight = FontWeight.Normal) } },
-        dismissButton = { AnchorQuietButton(onClick = onReject) { Text("Reject", fontWeight = FontWeight.Normal) } }
-    )
 }
 
 // ─── Utility (keep) ─────────────────────────────────────────────────────

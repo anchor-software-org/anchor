@@ -59,7 +59,6 @@ class VideoPlugin(
 
     private var consecutiveInitFailures = 0
     private var initGivenUp = false
-    private var lastTriedSize = 0 to 0
 
     private val _isReceiving = MutableStateFlow(false)
     val isReceiving = _isReceiving.asStateFlow()
@@ -234,7 +233,6 @@ class VideoPlugin(
     private fun initCodec(surface: Surface, width: Int, height: Int): Boolean {
         releaseCodec()
         Log.i(TAG, "initCodec ${width}x${height}")
-        lastTriedSize = width to height
 
         val candidates = decoderCandidates(width, height)
         if (candidates.isEmpty()) {
@@ -662,10 +660,6 @@ class VideoPlugin(
             }
         } catch (_: Exception) {
         }
-    }
-
-    fun feedFrame(data: ByteArray) {
-        acceptFrame(QueuedFrame(data, System.nanoTime()))
     }
 
     private fun feedFrame(frame: ScreenFrameAssembler.CompletedFrame) {
