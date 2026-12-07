@@ -104,28 +104,12 @@ engine if needed. It writes the AppImage under
 
 ### How the desktop build is wired
 
-The desktop is a Tauri app: a Rust binary hosting a WebKitGTK webview whose UI
-lives in `frontend/` (Svelte + Vite, built with **pnpm** — not npm). The
-coupling is in `anchor-desktop/tauri.conf.json`:
+The desktop app (`anchor-desktop/`) is a pure native Rust binary built with
+**GPUI** (Vulkan + Wayland, no Node/pnpm/WebKitGTK required). Embedded icons
+and assets are compiled straight into the binary:
 
-- `cargo tauri dev` runs `beforeDevCommand` (`pnpm run dev`) to start the Vite
-  dev server on port 1420 and points the webview at it.
-- `cargo tauri build` runs `beforeBuildCommand` (`pnpm run build`) and embeds
-  the resulting `frontend/dist` into the binary.
-
-Entering the devenv shell runs `pnpm install` automatically
-(`languages.javascript.pnpm.install.enable` in `devenv.nix`). Outside devenv,
-run `pnpm --dir frontend install` yourself first.
-
-`frontend/dist` is not checked in, and `cargo run`/`cargo build` do **not**
-invoke the Tauri hooks — Tauri embeds `frontend/dist` at compile time, so a
-bare `cargo run --release` on a fresh checkout fails or produces a blank
-window. Either use `dev`/`cargo tauri build`, or build the frontend first:
-
-```sh
-pnpm --dir frontend install
-pnpm --dir frontend build
-```
+- `dev` (or `cargo run --bin anchor`) builds and launches the GPUI desktop app.
+- `cargo build --release --bin anchor` builds the release binary directly.
 
 The Sideboat baselines also need a host `ffmpeg`; `--headed` needs `ffplay`.
 VA-API benchmarks additionally need a usable DRM render device and driver.

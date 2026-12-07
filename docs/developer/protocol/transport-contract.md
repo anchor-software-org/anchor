@@ -4,7 +4,7 @@ This page defines the transport rules used by the Anchor SDKs.
 
 ## Connection and security
 
-Anchor sessions use QUIC over UDP with TLS 1.3 and the `anchor/1` ALPN. There
+Anchor sessions use QUIC over UDP with TLS 1.3 and the `anchor/2` ALPN. There
 is no TCP or raw-UDP fallback.
 
 The platform pairing store decides which peer certificates are trusted. A
