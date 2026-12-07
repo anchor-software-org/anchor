@@ -143,7 +143,8 @@ public final class AnchorNetworkFrameworkQuicTransport: AnchorNetworkQuicTranspo
                          verification: PeerVerification) async throws {
         let quicOptions = NWProtocolQUIC.Options(alpn: [AnchorV2.alpn])
         quicOptions.direction = .bidirectional
-        quicOptions.maxDatagramFrameSize = AnchorVideoFrameHeader.datagramBytes
+        quicOptions.idleTimeout = 120_000
+        quicOptions.maxDatagramFrameSize = 65535
         sec_protocol_options_set_tls_server_name(quicOptions.securityProtocolOptions, serverName)
         guard let identity = sec_identity_create(clientIdentity) else {
             throw AnchorNetworkTransportError.connectionFailed("could not load client identity")

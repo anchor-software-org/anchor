@@ -279,7 +279,12 @@ struct MainTabView: View {
         case .commands:
             CommandsView(commandsPlugin: viewModel.commandsPlugin)
         case .themes:
-            ThemesView(isConnected: isConnected)
+            ThemesView(
+                isConnected: isConnected,
+                onSyncToDesktop: { applyOnDesktop in
+                    viewModel.syncThemesToDesktop(applyOnDesktop: applyOnDesktop)
+                }
+            )
         case .settings:
             SettingsView(viewModel: viewModel)
         }

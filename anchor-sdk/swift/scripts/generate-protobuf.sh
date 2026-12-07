@@ -12,10 +12,10 @@ mkdir -p "$OUT"
 PROTOS=()
 while IFS= read -r proto; do
   PROTOS+=("$proto")
-done < <(find "$ROOT/anchor-sdk/protocol/anchor/v1" -type f -name '*.proto' | sort)
+done < <(find "$ROOT/anchor-sdk/protocol/anchor/v2" -type f -name '*.proto' | sort)
 
 if [[ ${#PROTOS[@]} -eq 0 ]]; then
-  echo "No Protocol v1 schemas found" >&2
+  echo "No Protocol v2 schemas found" >&2
   exit 1
 fi
 

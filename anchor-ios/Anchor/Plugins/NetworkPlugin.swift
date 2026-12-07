@@ -477,15 +477,19 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         guard approval.transcriptHash == transcriptHash else {
             throw AnchorNetworkTransportError.connectionFailed("pairing transcript mismatch")
         }
-        guard !approval.approverDeviceID.isEmpty,
+        guard !peerCertificate.isEmpty,
               approval.approverCertificateDer == peerCertificate else {
             throw AnchorNetworkTransportError.certificatePinMismatch
         }
 
+        let peerDeviceId = SHA256.hash(data: peerCertificate)
+            .map { String(format: "%02x", $0) }
+            .joined()
+
         let desktopName = "Anchor Desktop"
         let pem = certificatePEM(peerCertificate)
         trustedStore.addDevice(
-            approval.approverDeviceID,
+            peerDeviceId,
             name: desktopName,
             certificatePem: pem,
             ip: ip
@@ -493,8 +497,8 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         await session.close()
         quicSession = nil
         quicTransport = nil
-        NSLog("[anchor] Protocol v1 pairing approved for \(approval.approverDeviceID)")
-        return trustedStore.devices[approval.approverDeviceID]!
+        NSLog("[anchor] Protocol v1 pairing approved for \(peerDeviceId)")
+        return trustedStore.devices[peerDeviceId]!
     }
 
     private func establishV1(ip: String, port: UInt16, identity: SecIdentity,
@@ -894,13 +898,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
                     throw AnchorNetworkTransportError.connectionClosed
                 case .capabilityRecord(let record):
                     try await routeV1Record(record)
-                case .streamOpen(let open):
-                    try await acceptV1FileStream(open, requestID: envelope.requestID, session: session)
-                case .streamOpened(let opened):
-                    await fileCoordinator.recordOpened(
-                        responseTo: envelope.responseTo,
-                        streamID: opened.quicStreamID
-                    )
                 default:
                     NSLog("[anchor] Protocol v1 control record: \(String(describing: envelope.body))")
                 }
@@ -976,19 +973,45 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
             broker.send(AnchorEvent(target: .service("media"), message: .media(.state(state))))
             return
         }
+        if capabilitySessions[Self.deviceCapability] == record.capabilitySessionID {
+            if record.typeURL == AnchorV1.TypeURL.themeCatalog {
+                let catalog = try ANCHDeviceThemeCatalog(serializedBytes: record.payload)
+                let entries = catalog.themes
+                DispatchQueue.main.async {
+                    var imported = 0
+                    for entry in entries where !entry.json.isEmpty {
+                        if (try? ThemeStore.shared.importJson(entry.json)) != nil {
+                            imported += 1
+                        }
+                    }
+                    NSLog("[anchor] Synced \(imported)/\(entries.count) desktop theme(s)")
+                }
+            } else if record.typeURL != AnchorV1.TypeURL.deviceState {
+                NSLog("[anchor] Ignoring unknown device record \(record.typeURL)")
+            }
+            return
+        }
         if capabilitySessions[Self.notificationsCapability] == record.capabilitySessionID {
-            guard record.typeURL == AnchorV1.TypeURL.notificationPosted else {
+            if record.typeURL == AnchorV1.TypeURL.notificationPosted {
+                guard let notification = try Self.decodeDesktopNotification(record.payload) else {
+                    NSLog("[anchor] Ignoring incomplete desktop notification")
+                    return
+                }
+                broker.send(AnchorEvent(
+                    target: .service("notifications"),
+                    message: .notification(.posted(notification))
+                ))
+            } else if record.typeURL == AnchorV1.TypeURL.notificationDismissed {
+                let dismissed = try ANCHNotificationsNotificationDismissed(serializedBytes: record.payload)
+                if !dismissed.notificationID.isEmpty {
+                    broker.send(AnchorEvent(
+                        target: .service("notifications"),
+                        message: .notification(.dismissed(id: dismissed.notificationID))
+                    ))
+                }
+            } else {
                 NSLog("[anchor] Ignoring unsupported notification record \(record.typeURL)")
-                return
             }
-            guard let notification = try Self.decodeDesktopNotification(record.payload) else {
-                NSLog("[anchor] Ignoring incomplete desktop notification")
-                return
-            }
-            broker.send(AnchorEvent(
-                target: .service("notifications"),
-                message: .notification(.posted(notification))
-            ))
             return
         }
         if capabilitySessions[Self.commandsCapability] == record.capabilitySessionID {
@@ -1523,22 +1546,37 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func acceptV1FileStream(
-        _ open: ANCHStreamOpen,
-        requestID: UInt64,
-        session: AnchorSession
-    ) async throws {
-        guard requestID != 0,
-              capabilitySessions[Self.filesCapability] == open.capabilitySessionID,
-              open.payloadTypeURL == AnchorV1.TypeURL.fileContent else {
-            throw AnchorNetworkTransportError.connectionFailed("invalid files stream binding")
+    func sendThemeCatalog(themes: [AnchorThemeConfig], activeThemeID: String) -> Bool {
+        guard quicConnected,
+              let session = quicSession,
+              let capabilityID = capabilitySessions[Self.deviceCapability] else {
+            return false
         }
-        var opened = ANCHStreamOpened()
-        opened.quicStreamID = open.quicStreamID
-        var response = ANCHControlEnvelope()
-        response.responseTo = requestID
-        response.streamOpened = opened
-        try await session.sendEnvelope(try response.serializedData())
+        var catalog = ANCHDeviceThemeCatalog()
+        catalog.activeThemeID = activeThemeID
+        catalog.themes = themes.compactMap { theme in
+            guard let json = try? ThemeSchema.toJsonCompact(theme) else { return nil }
+            var entry = ANCHDeviceThemeEntry()
+            entry.id = theme.id
+            entry.name = theme.name
+            entry.json = json
+            return entry
+        }
+        guard let payload = try? catalog.serializedData() else { return false }
+        Task {
+            do {
+                try await sendV1Record(
+                    capabilityID,
+                    type: AnchorV1.TypeURL.themeCatalog,
+                    payload: payload,
+                    session: session
+                )
+                NSLog("[anchor] Sent theme catalog (\(catalog.themes.count) theme(s), active=\(activeThemeID))")
+            } catch {
+                NSLog("[anchor] Failed to send theme catalog: \(error)")
+            }
+        }
+        return true
     }
 
     private func sendV1File(_ url: URL) async {
@@ -1600,19 +1638,11 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
             try await fileCoordinator.waitForDecision(transferID: transferID)
 
             let stream = try await transport.openReliableStream()
-            let requestID = nextRequestId
-            nextRequestId += 1
-            let open = try AnchorStreamBindingCodec.openEnvelope(
-                requestID: requestID,
-                streamID: stream.streamIdentifier,
+            let streamHeader = try AnchorStreamBindingCodec.encodeHeader(
                 capabilitySessionID: capabilityID,
                 payloadTypeURL: AnchorV1.TypeURL.fileContent
             )
-            try await session.sendEnvelope(try open.serializedData())
-            try await fileCoordinator.waitForOpened(
-                requestID: requestID,
-                streamID: stream.streamIdentifier
-            )
+            try await stream.send(streamHeader)
             try await sendV1Record(
                 capabilityID,
                 type: AnchorV1.TypeURL.fileContentStart,
