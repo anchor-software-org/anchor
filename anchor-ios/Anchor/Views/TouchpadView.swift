@@ -109,7 +109,11 @@ struct TouchpadView: View {
     @ViewBuilder private var outputPicker: some View {
         let p = themeStore.palette
         if videoPlugin.availableOutputs.isEmpty {
-            Label("Current display", systemImage: AnchorIcons.monitor)
+            Label {
+                Text("Current display")
+            } icon: {
+                AnchorIcons.symbol(AnchorIcons.monitor, size: 13)
+            }
                 .font(.system(size: 12))
                 .foregroundStyle(p.textFaint)
         } else {
