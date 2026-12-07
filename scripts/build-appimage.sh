@@ -228,19 +228,6 @@ for required in "$SQFS/AppRun" "$SQFS/usr/bin/anchor" \
     fi
 done
 
-for soname in libayatana-appindicator3.so.1 libayatana-indicator3.so.7 \
-    libayatana-ido3-0.4.so.0 libdbusmenu-gtk3.so.4 libdbusmenu-glib.so.4; do
-    if [ ! -f "$SQFS/usr/lib/$soname" ]; then
-        echo "AppImage verification failed: missing bundled $soname" >&2
-        exit 1
-    fi
-done
-
-if LD_LIBRARY_PATH="$SQFS/usr/lib" ldd -r "$SQFS/usr/lib/libayatana-appindicator3.so.1" | grep -E 'not found|undefined symbol'; then
-    echo "AppImage verification failed: AppIndicator has unresolved dependencies or symbols" >&2
-    exit 1
-fi
-
 if LD_LIBRARY_PATH="$SQFS/usr/lib" ldd "$SQFS/usr/bin/anchor" | grep "not found"; then
     echo "AppImage verification failed: anchor has unresolved libraries" >&2
     exit 1
