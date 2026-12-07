@@ -1,8 +1,6 @@
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG NODE_VERSION=22.18.0
-ARG PNPM_VERSION=10.15.0
 ARG RUST_VERSION=1.98.0
 
 RUN apt-get update \
@@ -16,54 +14,36 @@ RUN apt-get update \
         git \
         imagemagick \
         libasound2 \
-        libayatana-appindicator3-dev \
         libavcodec-dev \
         libavdevice-dev \
         libavfilter-dev \
         libavformat-dev \
         libavutil-dev \
-        libblas3 \
         libclang-dev \
         libdbus-1-dev \
         libdrm-dev \
+        libfontconfig1-dev \
+        libfreetype-dev \
         libfuse2 \
         libgbm-dev \
-        libgtk-3-dev \
         libjack-jackd2-0 \
-        liblapack3 \
         libssl-dev \
         libswresample-dev \
         libswscale-dev \
         libva-dev \
+        libvulkan-dev \
         libwayland-dev \
-        libwebkit2gtk-4.1-dev \
         libx264-dev \
-        libxdo-dev \
+        libxcb1-dev \
         libxkbcommon-dev \
+        libxkbcommon-x11-dev \
+        lld \
         llvm-dev \
         nasm \
-        perl \
         pkg-config \
         protobuf-compiler \
         xz-utils \
-        yasm \
     && rm -rf /var/lib/apt/lists/*
-
-RUN set -eux; \
-    case "$(dpkg --print-architecture)" in \
-        amd64) node_arch=x64 ;; \
-        arm64) node_arch=arm64 ;; \
-        *) echo "Unsupported Node.js architecture" >&2; exit 1 ;; \
-    esac; \
-    node_archive="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/${node_archive}"; \
-    curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt"; \
-    grep "  ${node_archive}$" SHASUMS256.txt | sha256sum --check --strict; \
-    tar -xJf "${node_archive}" -C /usr/local --strip-components=1; \
-    rm "${node_archive}" SHASUMS256.txt; \
-    npm install --global "pnpm@${PNPM_VERSION}"; \
-    node --version; \
-    pnpm --version
 
 ENV RUSTUP_HOME=/opt/rustup
 ENV CARGO_HOME=/opt/cargo

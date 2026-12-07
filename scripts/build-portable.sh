@@ -6,13 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 DESKTOP_DIR="$PROJECT_DIR/anchor-desktop"
-FRONTEND_DIR="$DESKTOP_DIR/frontend"
 BUNDLE_DIR="$DESKTOP_DIR/target/portable-bundle"
-
-echo "==> Building Tauri frontend..."
-cd "$FRONTEND_DIR"
-pnpm install --frozen-lockfile
-pnpm run build
 
 echo "==> Building Anchor (release)..."
 cd "$DESKTOP_DIR"
