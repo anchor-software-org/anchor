@@ -136,30 +136,9 @@ fi
 # SONAME used by this build so the AppImage does not depend on the host's x264
 # ABI version.
 X264_PATH="$(ldd "$APPDIR/usr/bin/anchor" | awk '$1 ~ /^libx264\.so/ { print $3; exit }')"
-if [ -z "$X264_PATH" ]; then
-    echo "Unable to resolve libx264 for AppImage packaging"
-    exit 1
+if [ -n "$X264_PATH" ]; then
+    cp -L "$X264_PATH" "$APPDIR/usr/lib/$(basename "$X264_PATH")"
 fi
-cp -L "$X264_PATH" "$APPDIR/usr/lib/$(basename "$X264_PATH")"
-
-# The tray library is opened with dlopen, so it does not appear in ldd's
-# output for anchor. Bundle its non-desktop dependencies as well, while
-# continuing to use the host GTK/GLib stack.
-INDICATOR_LIBS=(
-    libayatana-appindicator3.so.1
-    libayatana-indicator3.so.7
-    libayatana-ido3-0.4.so.0
-    libdbusmenu-gtk3.so.4
-    libdbusmenu-glib.so.4
-)
-for soname in "${INDICATOR_LIBS[@]}"; do
-    library_path="$(ldconfig -p | awk -v name="$soname" '$1 == name && !found { print $NF; found = 1 }')"
-    if [ -z "$library_path" ] || [ ! -f "$library_path" ]; then
-        echo "Unable to resolve $soname for AppImage packaging" >&2
-        exit 1
-    fi
-    cp -L "$library_path" "$APPDIR/usr/lib/$soname"
-done
 
 # Desktop entry
 cat > "$APPDIR/usr/share/applications/anchor.desktop" << 'EOF'
