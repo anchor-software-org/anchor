@@ -56,9 +56,11 @@ enum AnchorIcons {
 
     static let logoAssetName = "AnchorLogo"
 
-    /// Renders the single canonical tilted Anchor logo asset (`AnchorLogo`).
+    /// Renders the single canonical tilted Anchor logo vector (`AnchorLogo`)
+    /// as a template so it scales cleanly and tints live with the active theme.
     static func logo(size: CGFloat) -> some View {
         Image(logoAssetName)
+            .renderingMode(.template)
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
