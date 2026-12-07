@@ -1,7 +1,7 @@
 name: Verification Artifacts
 
-# Build verification artifacts on every pull request and main push:
-#   - the Linux Tauri desktop binary (`anchor`, release build)
+# Build verification artifacts on main, tags, or PRs labeled `build-artifacts`:
+#   - the Linux GPUI desktop binary (`anchor`, release build)
 #   - the Android debug APK, plus a minified release pairing-provider check
 # These are CI outputs only. This workflow does not sign or distribute a
 # release, and it must not receive Play credentials.

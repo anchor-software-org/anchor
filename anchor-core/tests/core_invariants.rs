@@ -300,6 +300,24 @@ async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unkno
     // Hold a key + mouse button, send an SMS, and start a remote command.
     laptop.core.input.key_down(phone.id, session_gen, 42).await;
     laptop.core.input.button_down(phone.id, session_gen, 1).await;
+    let mut input_rx = laptop.core.input.watch();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let s = input_rx.borrow().clone();
+            if s.held_keys_by_peer
+                .get(&phone.id)
+                .is_some_and(|k| k.contains(&42))
+                && s.held_buttons_by_peer
+                    .get(&phone.id)
+                    .is_some_and(|b| b.contains(&1))
+            {
+                return;
+            }
+            input_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
     let sms_op = laptop.core.sms.send(phone.id, 99, "on my way").await.unwrap();
     let cmd_op = laptop
         .core
@@ -312,7 +330,6 @@ async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unkno
     laptop.core.peers.disconnect(phone.id).await.unwrap();
 
     // Input must auto-release held keys/buttons.
-    let mut input_rx = laptop.core.input.watch();
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let s = input_rx.borrow().clone();
