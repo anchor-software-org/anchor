@@ -76,9 +76,6 @@ struct FrameSequenceTracker {
 }
 
 class VideoPlugin: Plugin, ObservableObject {
-    private static let frameArrivalGapWarnNs: UInt64 = 40_000_000
-    private static let queueWaitWarnNs: UInt64 = 40_000_000
-
     let pluginId = "video"
 
     struct PreviewState {
@@ -397,7 +394,6 @@ class VideoPlugin: Plugin, ObservableObject {
         )
 
         var shouldScheduleDecode = false
-        var arrivalGapMs: Double?
         var pendingDepth = 0
         pendingFramesLock.lock()
         if let sourceAgeMs {
@@ -408,7 +404,6 @@ class VideoPlugin: Plugin, ObservableObject {
         if lastFrameArrivalNs != 0 {
             let gapNs = frame.recvNs - lastFrameArrivalNs
             let gapMs = Double(gapNs) / 1_000_000.0
-            arrivalGapMs = gapMs
             if gapMs > maxFrameArrivalGapMsThisSecond {
                 maxFrameArrivalGapMsThisSecond = gapMs
             }
@@ -424,16 +419,6 @@ class VideoPlugin: Plugin, ObservableObject {
             shouldScheduleDecode = true
         }
         pendingFramesLock.unlock()
-
-        if let arrivalGapMs, UInt64(arrivalGapMs * 1_000_000.0) >= Self.frameArrivalGapWarnNs {
-            NSLog(
-                "[anchor] [video] frame_arrival_gap_ms=%.1f frame=%llu queued=%d size=%d",
-                arrivalGapMs,
-                frameId,
-                pendingDepth,
-                data.count
-            )
-        }
 
         if shouldScheduleDecode {
             decodeQueue.async { [weak self] in
@@ -463,7 +448,6 @@ class VideoPlugin: Plugin, ObservableObject {
             endRendererBackpressure()
 
             let nextFrame: QueuedFrame?
-            let queuedAfterDequeue: Int
             pendingFramesLock.lock()
             if pendingFrames.isEmpty {
                 decodeLoopScheduled = false
@@ -472,7 +456,6 @@ class VideoPlugin: Plugin, ObservableObject {
                 return
             }
             nextFrame = pendingFrames.popFirst()
-            queuedAfterDequeue = pendingFrames.count
             pendingFramesLock.unlock()
 
             guard let nextFrame else { continue }
@@ -482,14 +465,6 @@ class VideoPlugin: Plugin, ObservableObject {
                 queueWaitMaxMs = queueWaitMs
             }
             queueWaitSamples += 1
-            if UInt64(queueWaitMs * 1_000_000.0) >= Self.queueWaitWarnNs {
-                NSLog(
-                    "[anchor] [video] queue_wait_ms=%.1f frame=%llu queued=%d",
-                    queueWaitMs,
-                    nextFrame.frameId,
-                    queuedAfterDequeue
-                )
-            }
             processNALUnits(
                 in: nextFrame.data,
                 frameId: nextFrame.frameId,
