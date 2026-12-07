@@ -1,63 +1,60 @@
 # Sync your clipboard
 
-Anchor can sync text and PNG images between a Linux desktop and an Android phone.
+Anchor syncs text and PNG images between your Linux desktop and your Android phone.
 
-Desktop clipboard changes are shared automatically. Android cannot read the clipboard in the background, so sending content from the phone requires a tap.
+Desktop clipboard changes sync to your phone automatically. Android blocks background clipboard reads, so you must tap a button in Anchor to send the phone clipboard to your desktop.
+
+![Clipboard sync history with auto-send toggle and per-device targeting](../assets/gallery/desktop-clipboard.png)
 
 ## Before you start
 
-- Install Anchor on both devices and [pair them](/docs/installation).
+- Install Anchor on both devices and pair them. See [Installation](/docs/installation).
 - Keep both devices connected.
 - Run the desktop app in a supported Wayland session. See [Compatibility](/docs/compatibility).
 
-## Desktop to phone
+## Send from desktop to phone
 
-1. Open the **Clipboard** section in Anchor on your desktop.
+1. Open **Clipboard** in Anchor on your desktop.
 2. Copy text or a PNG image in any desktop app.
-3. Anchor adds the item to its clipboard history and sends it to the phone.
-4. Paste the item in another app on your phone.
+3. Anchor adds the item to its clipboard history and sends it to your phone.
+4. Paste the item on your phone.
 
-Desktop sharing is enabled by default. If it is disabled in your desktop settings, changes are kept locally and are not sent.
+Desktop auto-send is enabled by default. If you turn it off in desktop settings, Anchor keeps copied items locally until you send them manually.
 
-## Phone to desktop
+## Send from phone to desktop
 
-1. Open **Clipboard Sync** in the Android app.
-2. Copy the text you want to send.
-3. Return to Anchor while it is still in the foreground.
-4. Tap **Send to Desktop**.
-5. Paste the text on your desktop.
+1. Copy the text you want to send on your phone.
+2. Open **Clipboard Sync** in the Android app while the app is in the foreground.
+3. Tap **Send to Desktop**.
+4. Paste the text on your Linux desktop.
 
 Android sends text from the current clipboard. It does not send images to the desktop.
 
-## Clipboard history
+## Use clipboard history
 
-Anchor keeps recent clipboard items in the Clipboard screen on each device. The history holds up to 50 items by default.
+Anchor stores up to 50 recent clipboard items on each device by default.
 
-- On the desktop, select **Copy** on a text item to copy it locally, or select **Send again** to send it to the phone.
-- On the phone, tap a history item to copy it to the phone's clipboard.
-- Select **Clear all** on the desktop or the trash button on the phone to clear that device's history.
+- On Linux, click **Copy** on an item to copy it locally, or click **Send again** to send it to a specific device.
+- On Android, tap a history item to copy it to the phone clipboard.
+- Click **Clear all** on Linux or tap the trash icon on Android to clear that device's history.
 
-Anchor supports text and PNG images. Items larger than the configured size limit are skipped; the desktop limit is 1 MB by default.
+Items larger than the size limit are skipped. The default desktop limit is 1 MB.
 
 ## Troubleshooting
 
 ### Nothing arrives on the phone
 
-- Check that the devices are connected.
-- Check that desktop clipboard sharing is enabled.
-- Confirm that the desktop is running in a supported Wayland session.
-- Check the desktop Clipboard section for the new item. Unsupported clipboard formats are not sent.
+- Check that both devices are connected.
+- Check that desktop clipboard auto-send is enabled.
+- Confirm that your desktop runs a supported Wayland session.
+- Check the desktop **Clipboard** view to verify that Anchor captured the item. Unsupported formats are not sent.
 
 ### Send to Desktop does nothing
 
-Copy the text, switch directly to Anchor, and tap **Send to Desktop**. Android only lets Anchor read the clipboard while the app is in the foreground.
+Copy the text, switch directly to Anchor, and tap **Send to Desktop**. Android allows Anchor to read the clipboard only while the app is in the foreground.
 
-Anchor skips an item when it is identical to the last item already sent.
+Anchor also skips an item if it matches the last item already sent.
 
 ### An image does not arrive
 
-Only PNG images are supported. Images over the configured size limit are skipped.
-
-### An item appears only once
-
-Anchor prevents recently synced content from being sent back and forth between devices. This is expected.
+Only PNG images are supported. Images larger than the configured size limit are skipped.

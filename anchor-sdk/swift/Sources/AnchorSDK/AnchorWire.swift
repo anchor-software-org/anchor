@@ -17,10 +17,10 @@ public enum AnchorWireError: Error, Equatable {
     case frameTooLarge
 }
 
-public enum AnchorV1 {
-    public static let alpn = "anchor/1"
+public enum AnchorV2 {
+    public static let alpn = "anchor/2"
     public static let controlMagic = Data([0x41, 0x4e, 0x43, 0x52]) // ANCR
-    public static let controlMajor: UInt8 = 1
+    public static let controlMajor: UInt8 = 2
     public static let controlMinor: UInt8 = 0
     public static let maxControlRecordBytes = 1024 * 1024
 
@@ -40,48 +40,52 @@ public enum AnchorV1 {
     /// Canonical protobuf type URLs. Keeping these in one catalog prevents a
     /// Swift host from silently drifting from the Rust/Kotlin advertisements.
     public enum TypeURL {
-        public static let clipboardPublish = "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardPublish"
-        public static let clipboardClear = "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardClear"
-        public static let deviceState = "type.googleapis.com/anchor.v1.capabilities.device.DeviceState"
-        public static let notificationPosted = "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationPosted"
-        public static let notificationDismissed = "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationDismissed"
-        public static let notificationInvokeAction = "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationInvokeAction"
-        public static let inputKey = "type.googleapis.com/anchor.v1.capabilities.input.InputKey"
-        public static let inputText = "type.googleapis.com/anchor.v1.capabilities.input.InputText"
-        public static let inputPointerAbsolute = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerAbsolute"
-        public static let inputPointerRelative = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerRelative"
-        public static let inputPointerButton = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerButton"
-        public static let inputScroll = "type.googleapis.com/anchor.v1.capabilities.input.InputScroll"
-        public static let mediaState = "type.googleapis.com/anchor.v1.capabilities.media.MediaState"
-        public static let mediaCommand = "type.googleapis.com/anchor.v1.capabilities.media.MediaCommand"
-        public static let screenFrame = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenFrame"
-        public static let screenStart = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStart"
-        public static let screenStop = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStop"
-        public static let screenSelectOutput = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenSelectOutput"
-        public static let screenRequestKeyframe = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenRequestKeyframe"
-        public static let screenOutputList = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenOutputList"
-        public static let screenStatus = "type.googleapis.com/anchor.v1.capabilities.screen.ScreenStatus"
-        public static let cameraFrame = "type.googleapis.com/anchor.v1.capabilities.camera.CameraFrame"
-        public static let cameraStart = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStart"
-        public static let cameraStop = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStop"
-        public static let cameraStatus = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStatus"
-        public static let cameraCodecConfig = "type.googleapis.com/anchor.v1.capabilities.camera.CameraCodecConfig"
-        public static let cameraKeyframeNeeded = "type.googleapis.com/anchor.v1.capabilities.camera.CameraKeyframeNeeded"
-        public static let cameraControl = "type.googleapis.com/anchor.v1.capabilities.camera.CameraControl"
-        public static let fileOffer = "type.googleapis.com/anchor.v1.capabilities.files.FileOffer"
-        public static let fileDecision = "type.googleapis.com/anchor.v1.capabilities.files.FileDecision"
-        public static let fileContentStart = "type.googleapis.com/anchor.v1.capabilities.files.FileContentStart"
-        public static let fileContent = "type.googleapis.com/anchor.v1.capabilities.files.FileContent"
-        public static let fileComplete = "type.googleapis.com/anchor.v1.capabilities.files.FileComplete"
-        public static let smsMessage = "type.googleapis.com/anchor.v1.capabilities.sms.SmsMessage"
-        public static let smsSend = "type.googleapis.com/anchor.v1.capabilities.sms.SmsSend"
-        public static let smsSendResult = "type.googleapis.com/anchor.v1.capabilities.sms.SmsSendResult"
-        public static let commandRun = "type.googleapis.com/anchor.v1.capabilities.commands.CommandRun"
-        public static let commandList = "type.googleapis.com/anchor.v1.capabilities.commands.CommandList"
-        public static let commandKill = "type.googleapis.com/anchor.v1.capabilities.commands.CommandKill"
-        public static let commandResult = "type.googleapis.com/anchor.v1.capabilities.commands.CommandResult"
+        public static let clipboardPublish = "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPublish"
+        public static let clipboardClear = "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear"
+        public static let deviceState = "type.googleapis.com/anchor.v2.capabilities.device.DeviceState"
+        public static let themeCatalog = "type.googleapis.com/anchor.v2.capabilities.device.ThemeCatalog"
+        public static let notificationPosted = "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationPosted"
+        public static let notificationDismissed = "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationDismissed"
+        public static let notificationInvokeAction = "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationInvokeAction"
+        public static let inputKey = "type.googleapis.com/anchor.v2.capabilities.input.InputKey"
+        public static let inputText = "type.googleapis.com/anchor.v2.capabilities.input.InputText"
+        public static let inputPointerAbsolute = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerAbsolute"
+        public static let inputPointerRelative = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerRelative"
+        public static let inputPointerButton = "type.googleapis.com/anchor.v2.capabilities.input.InputPointerButton"
+        public static let inputScroll = "type.googleapis.com/anchor.v2.capabilities.input.InputScroll"
+        public static let mediaState = "type.googleapis.com/anchor.v2.capabilities.media.MediaState"
+        public static let mediaCommand = "type.googleapis.com/anchor.v2.capabilities.media.MediaCommand"
+        public static let screenFrame = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenFrame"
+        public static let screenStart = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStart"
+        public static let screenStop = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStop"
+        public static let screenSelectOutput = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenSelectOutput"
+        public static let screenRequestKeyframe = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenRequestKeyframe"
+        public static let screenOutputList = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenOutputList"
+        public static let screenStatus = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStatus"
+        public static let cameraFrame = "type.googleapis.com/anchor.v2.capabilities.camera.CameraFrame"
+        public static let cameraStart = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStart"
+        public static let cameraStop = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStop"
+        public static let cameraStatus = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStatus"
+        public static let cameraCodecConfig = "type.googleapis.com/anchor.v2.capabilities.camera.CameraCodecConfig"
+        public static let cameraKeyframeNeeded = "type.googleapis.com/anchor.v2.capabilities.camera.CameraKeyframeNeeded"
+        public static let cameraControl = "type.googleapis.com/anchor.v2.capabilities.camera.CameraControl"
+        public static let fileOffer = "type.googleapis.com/anchor.v2.capabilities.files.FileOffer"
+        public static let fileDecision = "type.googleapis.com/anchor.v2.capabilities.files.FileDecision"
+        public static let fileContentStart = "type.googleapis.com/anchor.v2.capabilities.files.FileContentStart"
+        public static let fileContent = "type.googleapis.com/anchor.v2.capabilities.files.FileContent"
+        public static let fileComplete = "type.googleapis.com/anchor.v2.capabilities.files.FileComplete"
+        public static let smsMessage = "type.googleapis.com/anchor.v2.capabilities.sms.SmsMessage"
+        public static let smsSend = "type.googleapis.com/anchor.v2.capabilities.sms.SmsSend"
+        public static let smsSendResult = "type.googleapis.com/anchor.v2.capabilities.sms.SmsSendResult"
+        public static let commandRun = "type.googleapis.com/anchor.v2.capabilities.commands.CommandRun"
+        public static let commandList = "type.googleapis.com/anchor.v2.capabilities.commands.CommandList"
+        public static let commandKill = "type.googleapis.com/anchor.v2.capabilities.commands.CommandKill"
+        public static let commandResult = "type.googleapis.com/anchor.v2.capabilities.commands.CommandResult"
     }
 }
+
+/// Backward-compatible alias for callers migrating from `AnchorV1` to `AnchorV2`.
+public typealias AnchorV1 = AnchorV2
 
 /// Length-delimited protobuf envelope accumulator for Anchor's one control
 /// stream. Feed arbitrary QUIC stream chunks; `nextPayload()` returns complete

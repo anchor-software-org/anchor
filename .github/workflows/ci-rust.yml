@@ -1,91 +1,116 @@
-name: Rust CI
+name: Rust & SDK CI
 
 on:
   pull_request:
+  push:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
-
-defaults:
-  run:
-    working-directory: anchor-desktop
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  sdk-conformance:
-    name: SDK source conformance
+  sdk-rust:
+    name: anchor-sdk (Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
-      - name: Install protocol compiler
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anchor-sdk/rust
+
+      - name: Test anchor-sdk
+        run: cargo test --manifest-path anchor-sdk/rust/Cargo.toml --locked --lib --tests
+
+  core-rust:
+    name: anchor-core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anchor-core
+
+      - name: Test anchor-core
+        run: cargo test --manifest-path anchor-core/Cargo.toml
+
+  desktop-rust:
+    name: anchor-desktop (GPUI)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update apt index
+        run: sudo apt-get update
+
+      - name: Install system deps
+        uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: >-
+            protobuf-compiler
+            pkg-config
+            cmake
+            lld
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            libwayland-dev
+            libxcb1-dev
+            libxkbcommon-dev
+            libxkbcommon-x11-dev
+            libdrm-dev
+            libgbm-dev
+            libva-dev
+            libclang-dev
+            libdbus-1-dev
+            libssl-dev
+            libavcodec-dev
+            libavfilter-dev
+            libavformat-dev
+            libavutil-dev
+            libswscale-dev
+            llvm-dev
+          version: 1.0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: anchor-desktop
+
+      - name: Test anchor-desktop
+        run: cargo test --manifest-path anchor-desktop/Cargo.toml --lib --bins
+
+  sdk-kotlin:
+    name: anchor-sdk (Kotlin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: gradle/actions/setup-gradle@v4
 
-      - name: Verify SDK source checkout
-        working-directory: .
-        run: bash scripts/ci/sdk-conformance.sh
-
-  ci:
-    name: fmt + clippy + test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install system deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            protobuf-compiler \
-            pkg-config \
-            cmake \
-            nasm \
-            libx264-dev \
-            libva-dev \
-            libgtk-3-dev \
-            libwayland-dev \
-            libdrm-dev \
-            libgbm-dev \
-            libxkbcommon-dev \
-            libclang-dev \
-            libdbus-1-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
-            llvm-dev
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: anchor-desktop/frontend/pnpm-lock.yaml
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            anchor-desktop
-
-      # The job's step list lives in the script so local runs match exactly;
-      # it also fetches the pinned prebuilt FFmpeg (PR CI doesn't ship the
-      # binary, so vendoring FFmpeg from source would dominate runtime).
-      - name: fmt + clippy + test
-        working-directory: .
-        run: bash scripts/ci/check.sh
+      - name: Test Kotlin SDK
+        working-directory: anchor
+        run: ./gradlew :anchorSdk:testDebugUnitTest --no-daemon

@@ -4,16 +4,27 @@
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
-    <!-- Back rectangle -->
+    <!-- Clipboard body -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="@android:color/white"
-        android:strokeWidth="1.8"
-        android:pathData="M9,7 L20,7 L20,21 L9,21 Z"/>
-    <!-- Front rectangle -->
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M9,4.5 L5.5,4.5 L5.5,20.5 L18.5,20.5 L18.5,4.5 L15,4.5" />
+    <!-- Top clip -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="@android:color/white"
-        android:strokeWidth="1.8"
-        android:pathData="M4,3 L15,3 L15,17 L4,17 Z"/>
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M9,3 L15,3 L15,6.5 L9,6.5 Z" />
+    <!-- Content lines -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#ECEFF4"
+        android:strokeWidth="1.5"
+        android:strokeLineCap="square"
+        android:pathData="M9,11.5 L15,11.5 M9,15.5 L13.5,15.5" />
 </vector>

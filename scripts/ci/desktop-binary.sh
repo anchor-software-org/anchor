@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 # Mirrors the "Desktop binary (Linux)" job in
-# .github/workflows/verification-artifacts.yml. Builds the release binary the
-# same way the release does: vendored FFmpeg from source, so this is slow on a
-# cold target dir.
+# .github/workflows/verification-artifacts.yml. Builds the native GPUI release
+# binary and verifies it is a valid ELF with a resolvable library closure.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 desktop="$repo_root/anchor-desktop"
-
-cd "$desktop/frontend"
-pnpm install --frozen-lockfile
-pnpm run build
 
 cd "$desktop"
 cargo build --release --locked --bin anchor

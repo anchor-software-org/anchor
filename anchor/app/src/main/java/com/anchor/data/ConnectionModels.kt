@@ -1,16 +1,5 @@
 package com.anchor.data
 
-import kotlinx.serialization.Serializable
-
-@Serializable
-data class ConnectionProfile(
-    val id: String = "",
-    val name: String = "",
-    val ip: String = "",
-    val port: Int = 0,
-    val wired: Boolean = false
-)
-
 /**
  * A row in the discovery screen's device list: either a previously-paired
  * device (possibly offline) and/or a device currently seen on mDNS.

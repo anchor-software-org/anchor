@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// Negotiates a QUIC datagram flow for an open capability session.
+message DatagramFlowOpen {
+  uint64 capability_session_id = 1;
+  uint64 flow_id = 2;
+  string payload_type_url = 3;
+}
+
+message DatagramFlowOpened {
+  uint64 flow_id = 1;
+}
+
+message DatagramFlowClose {
+  uint64 flow_id = 1;
+}

@@ -10,13 +10,13 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.content.pm.PackageManager
 import android.util.Log
-import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
 import com.anchor.core.MessageBroker
 import com.anchor.data.ConnectionState
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.TrustedStore
+import com.anchor.plugin.CallsPlugin
 import com.anchor.plugin.CameraPlugin
 import com.anchor.plugin.ClipboardPlugin
 import com.anchor.plugin.CommandsPlugin
@@ -27,8 +27,7 @@ import com.anchor.plugin.NetworkPlugin
 import com.anchor.plugin.NotificationPlugin
 import com.anchor.plugin.SmsPlugin
 import com.anchor.plugin.VideoPlugin
-import org.anchor.sdk.AnchorCapability
-import org.anchor.sdk.AnchorSession
+import com.anchor.ui.theme.ThemeStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,16 +47,12 @@ import java.io.File
  */
 class AnchorApplication : Application() {
 
-    /** Connects the clipboard provider to a negotiated SDK session. */
-    fun attachSdkClipboard(session: AnchorSession, capability: AnchorCapability, originNodeId: ByteArray) {
-        clipboardPlugin.attachSdkSession(session, capability, originNodeId, processScope)
-    }
-
     /** Process-level coroutine scope — survives ViewModel clearing. */
     val processScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     val broker = MessageBroker()
     val trustedStore by lazy { TrustedStore(this) }
+    val themeStore by lazy { ThemeStore(this) }
     val myDeviceId by lazy { getOrCreateDeviceId() }
     val myDeviceName: String = android.os.Build.MODEL
 
@@ -73,7 +68,6 @@ class AnchorApplication : Application() {
             trustedStore = trustedStore,
             deviceId = myDeviceId,
             deviceName = myDeviceName,
-            hasSmsPermissions = { hasSmsPermissions() },
             context = this,
             onSdkClipboardReady = { session, capability, originNodeId ->
                 clipboardPlugin.attachSdkSession(session, capability, originNodeId, processScope)
@@ -86,6 +80,9 @@ class AnchorApplication : Application() {
             },
             onSdkMediaReady = { session, capability ->
                 mediaPlugin.attachSdkSession(session, capability)
+            },
+            onSdkCallsReady = { session, capability ->
+                callsPlugin.attachSdkSession(session, capability)
             },
             onSdkScreenReady = { session, capability ->
                 videoPlugin.attachSdkSession(session, capability)
@@ -103,14 +100,28 @@ class AnchorApplication : Application() {
                 smsPlugin.handleSdkRecord(event)
                 commandsPlugin.handleSdkRecord(event)
                 cameraPlugin.handleSdkRecord(event)
+                if (event is org.anchor.sdk.AnchorSessionEvent.CapabilityRecord) {
+                    callsPlugin.handleSdkRecord(event)
+                }
             },
-            onSdkStreamOpen = { session, event ->
-                fileTransferPlugin.acceptSdkStream(session, event)
+            onSdkStreamAccepted = { accepted ->
+                fileTransferPlugin.onSdkStreamAccepted(accepted)
+            },
+            onSdkThemeCatalog = { catalog ->
+                themeStore.onRemoteCatalogReceived(catalog.themes, catalog.activeThemeId)
+                if (catalog.activeThemeId.isNotBlank()) {
+                    val remote = themeStore.desktopThemes.value.firstOrNull { it.id == catalog.activeThemeId }
+                    if (remote != null) {
+                        themeStore.upsertTheme(remote)
+                    }
+                    themeStore.applyTheme(catalog.activeThemeId)
+                }
             },
         )
     }
     val cameraPlugin: CameraPlugin by lazy { CameraPlugin(broker, this, networkPlugin) }
     val mediaPlugin by lazy { MediaPlugin(broker, this) }
+    val callsPlugin by lazy { CallsPlugin(this) }
     val commandsPlugin by lazy { CommandsPlugin(broker) }
     val fileTransferPlugin by lazy { FileTransferPlugin(broker, this) }
 
@@ -175,6 +186,7 @@ class AnchorApplication : Application() {
         inputPlugin.start(processScope)
         cameraPlugin.start(processScope)
         mediaPlugin.start(processScope)
+        callsPlugin.start(processScope)
         commandsPlugin.start(processScope)
         fileTransferPlugin.start(processScope)
 
@@ -279,8 +291,10 @@ class AnchorApplication : Application() {
                         )
                         AnchorConnectionService.start(this, host)
                         acquireWifiLock()
-                        // Send battery immediately on connect
+                        // Send battery and theme catalog immediately on connect
                         triggerBatteryBroadcast()
+                        val (themeItems, _) = themeStore.buildOutboundCatalog()
+                        networkPlugin.sendThemeCatalog(themeItems, "")
                     }
                     "connecting" -> {
                         // Starting a (possibly new) connection — drop any
@@ -316,6 +330,8 @@ class AnchorApplication : Application() {
     private fun clearPerDeviceCache() {
         _desktopBattery.value = null
         mediaPlugin.clearRemoteState()
+        callsPlugin.clearRemoteState()
+        themeStore.clearRemoteCatalog()
     }
 
     private fun getOrCreateDeviceId(): String {

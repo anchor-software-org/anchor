@@ -1,0 +1,22 @@
+[package]
+name = "anchor-core"
+version = "2.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Layer 3 actor-backed AnchorCore and typed feature handles over Anchor v2"
+
+[dependencies]
+anchor-sdk = { path = "../anchor-sdk/rust" }
+bytes = "1"
+prost = "0.14.4"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1.48", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+proptest = "1.6"
+rcgen = "0.14.7"
+tempfile = "3"

@@ -1,13 +1,13 @@
 //! Wire helpers for the `org.anchor.media@1` capability.
 
-use crate::v1::{self, CapabilityAdvertisement, EndpointAdvertisement};
+use crate::v2::{self, CapabilityAdvertisement, EndpointAdvertisement};
 use prost::Message;
 
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.media";
 pub const CAPABILITY_MAJOR: u32 = 1;
-pub const STATE_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.media.MediaState";
-pub const COMMAND_TYPE_URL: &str = "type.googleapis.com/anchor.v1.capabilities.media.MediaCommand";
+pub const STATE_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.media.MediaState";
+pub const COMMAND_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.media.MediaCommand";
 pub const MAX_ARTWORK_JPEG_BYTES: usize = 256 * 1024;
 
 pub fn advertisement() -> CapabilityAdvertisement {
@@ -24,8 +24,8 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
         capabilities: vec![advertisement()],
     }
 }
-pub type MediaState = v1::capabilities::media::MediaState;
-pub type MediaCommand = v1::capabilities::media::MediaCommand;
+pub type MediaState = v2::capabilities::media::MediaState;
+pub type MediaCommand = v2::capabilities::media::MediaCommand;
 
 pub fn encode_state(state: MediaState) -> Vec<u8> {
     state.encode_to_vec()

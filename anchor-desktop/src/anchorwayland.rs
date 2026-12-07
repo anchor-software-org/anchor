@@ -6,4 +6,3 @@ pub mod vaapi_encoder;
 pub mod wayland_dispatch;
 pub mod wayland_mem;
 pub mod wayland_objects;
-pub mod wayland_plugin;

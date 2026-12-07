@@ -147,16 +147,11 @@ class FileTransferPlugin(
         sdkExpectedHashes.clear()
     }
 
-    /** A single SDK event reader calls this for a peer-opened stream. */
-    suspend fun acceptSdkStream(session: AnchorSession, event: AnchorSessionEvent.StreamOpenRequested) {
-        val capability = sdkCapability
-        if (capability == null || capability.sessionId != event.capabilitySessionId) {
-            // Keep the control protocol moving for streams belonging to another
-            // capability; their provider may consume them independently.
-            session.sendStreamOpened(event.requestId, event.quicStreamId)
-            return
-        }
-        sdkStreams[event.quicStreamId] = session.acceptStream(event.requestId, event.quicStreamId)
+    /** Receives a peer-opened v2 in-band stream already validated by `AnchorSession.acceptStream()`. */
+    fun onSdkStreamAccepted(accepted: org.anchor.sdk.AcceptedAnchorStream) {
+        val capability = sdkCapability ?: return
+        if (capability.sessionId != accepted.capabilitySessionId) return
+        sdkStreams[accepted.stream.streamId] = accepted.stream
     }
 
     /** Handles typed file metadata and consumes a previously accepted stream. */
@@ -196,8 +191,20 @@ class FileTransferPlugin(
                     if (start != null && start.transferId.size == 16) {
                         val transferId = FileTransferProtocol.toHex(start.transferId)
                         val stream = sdkStreams.remove(start.quicStreamId)
-                        if (stream != null) receiveSdkStream(transferId, stream)
-                            else Log.w(TAG, "SDK file content has no accepted stream: $transferId")
+                        if (stream != null) {
+                            // Launch on its own IO coroutine so draining a large file never
+                            // blocks the control-stream reader or Ping/Pong heartbeats!
+                            val bg = scope
+                            if (bg != null) {
+                                sdkStreamJobs[transferId] = bg.launch(Dispatchers.IO) {
+                                    receiveSdkStream(transferId, stream)
+                                }
+                            } else {
+                                receiveSdkStream(transferId, stream)
+                            }
+                        } else {
+                            Log.w(TAG, "SDK file content has no accepted stream: $transferId")
+                        }
                     }
                 }
                 FilesProtocol.COMPLETE_TYPE_URL -> {
@@ -205,12 +212,19 @@ class FileTransferPlugin(
                     if (complete != null && complete.transferId.size == 16 && complete.sha256.size == 32) {
                         val transferId = FileTransferProtocol.toHex(complete.transferId)
                         val offered = sdkExpectedHashes.remove(transferId)
-                        if (offered == null || offered.contentEquals(complete.sha256)) {
-                            finishIncoming(transferId, JSONObject().put("sha256", FileTransferProtocol.toHex(complete.sha256)))
-                        } else {
-                            Log.w(TAG, "SDK file hash differs from its offer: $transferId")
-                            discardIncoming(transferId)
+                        // Finalize in background after the stream reader finishes draining EOF so
+                        // control-stream heartbeats are never blocked even on huge files.
+                        val bg = scope
+                        val finalize: suspend () -> Unit = {
+                            sdkStreamJobs.remove(transferId)?.join()
+                            if (offered == null || offered.contentEquals(complete.sha256)) {
+                                finishIncoming(transferId, JSONObject().put("sha256", FileTransferProtocol.toHex(complete.sha256)))
+                            } else {
+                                Log.w(TAG, "SDK file hash differs from its offer: $transferId")
+                                discardIncoming(transferId)
+                            }
                         }
+                        if (bg != null) bg.launch(Dispatchers.IO) { finalize() } else finalize()
                     }
                 }
             }
@@ -218,6 +232,7 @@ class FileTransferPlugin(
     }
 
     private val sdkExpectedHashes = HashMap<String, ByteArray>()
+    private val sdkStreamJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     private suspend fun receiveSdkStream(transferId: String, stream: AnchorStream) {
         try {

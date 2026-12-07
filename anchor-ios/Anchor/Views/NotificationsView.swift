@@ -2,57 +2,62 @@ import SwiftUI
 import UserNotifications
 
 struct NotificationsView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var notificationPlugin: NotificationPlugin
 
+    private var isRegular: Bool { horizontalSizeClass == .regular }
+
     var body: some View {
+        let p = themeStore.palette
         VStack(spacing: 0) {
+            if !notificationPlugin.notifications.isEmpty {
+                HStack {
+                    Text("Notifications (\(notificationPlugin.notifications.count))")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Spacer()
+                    AnchorSecondaryButton(title: "Clear") {
+                        notificationPlugin.clearHistory()
+                    }
+                }
+                .padding(.horizontal, isRegular ? 24 : 16)
+                .padding(.vertical, 12)
+                .background(p.bg)
+
+                AnchorDivider()
+            }
+
             permissionNotice
 
             if notificationPlugin.notifications.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image("MaterialNotifications")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 42, height: 42)
-                        .foregroundStyle(Color.anchorGray.opacity(0.55))
+                    AnchorIcons.symbol(AnchorIcons.bell, size: 28)
+                        .foregroundStyle(p.textFaint)
                     Text("No desktop notifications yet")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.offWhite)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
                     Text("New desktop notifications will appear here.")
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.anchorGray)
+                        .foregroundStyle(p.textFaint)
                 }
+                .padding(24)
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 1) {
+                    LazyVStack(spacing: 0) {
                         ForEach(notificationPlugin.notifications) { notification in
                             NotificationRow(notification: notification)
                         }
                     }
+                    .padding(.horizontal, isRegular ? 24 : 16)
                     .padding(.vertical, 8)
                 }
             }
         }
-        .background(Color.charcoalBlack)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !notificationPlugin.notifications.isEmpty {
-                HStack {
-                    Spacer()
-                    Button("Clear") { notificationPlugin.clearHistory() }
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.anchorGray)
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 44)
-                .background(Color.charcoalBlack)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-                }
-            }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.bg)
         .onAppear { notificationPlugin.refreshAuthorizationStatus() }
     }
 
@@ -67,7 +72,7 @@ struct NotificationsView: View {
             )
         case .denied:
             notice(
-                text: "Alerts are off. Notifications will still appear in this list.",
+                text: "Alerts are off. Notifications still appear in this list.",
                 button: "Settings",
                 action: notificationPlugin.openSystemSettings
             )
@@ -77,63 +82,61 @@ struct NotificationsView: View {
     }
 
     private func notice(text: String, button: String, action: @escaping () -> Void) -> some View {
-        HStack(spacing: 12) {
+        let p = themeStore.palette
+        return HStack(spacing: 12) {
             Text(text)
                 .font(.system(size: 12))
-                .foregroundStyle(Color.anchorGray)
+                .foregroundStyle(p.textMuted)
             Spacer(minLength: 8)
-            Button(button, action: action)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.offWhite)
+            AnchorSecondaryButton(title: button, action: action)
         }
-        .padding(.horizontal, 16)
-        .frame(minHeight: 48)
-        .background(Color.darkGray.opacity(0.35))
+        .padding(.horizontal, isRegular ? 24 : 16)
+        .padding(.vertical, 10)
+        .background(p.surface)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+            Rectangle().fill(p.border).frame(height: 1)
         }
     }
 }
 
 private struct NotificationRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let notification: DesktopNotification
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image("MaterialNotifications")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 17, height: 17)
-                .foregroundStyle(Color.anchorGray)
-                .frame(width: 24, height: 24)
+        let p = themeStore.palette
+        let headerText: String = {
+            if notification.title.isEmpty {
+                return notification.applicationName
+            }
+            if notification.applicationName.isEmpty {
+                return notification.title
+            }
+            return "\(notification.applicationName) — \(notification.title)"
+        }()
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(notification.applicationName)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color.anchorGray)
-                        .lineLimit(1)
-                    Spacer()
-                    Text(notification.postedAt, style: .time)
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color.mediumGray)
-                }
-                if !notification.title.isEmpty {
-                    Text(notification.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Color.offWhite)
-                }
-                if !notification.body.isEmpty {
-                    Text(notification.body)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.offWhite.opacity(0.78))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(headerText)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(notification.postedAt, style: .time)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(p.textFaint)
+            }
+            if !notification.body.isEmpty {
+                Text(notification.body)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(p.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(Color.darkGray.opacity(0.24))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
     }
 }

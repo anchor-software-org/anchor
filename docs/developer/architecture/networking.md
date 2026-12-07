@@ -43,7 +43,7 @@ Each device has a self-signed certificate and a device ID. Pairing approves a
 peer and stores its certificate fingerprint. Later connections accept only the
 pinned certificate.
 
-QUIC uses TLS 1.3 and the `anchor/1` ALPN. The session is not ready for
+QUIC uses TLS 1.3 and the `anchor/2` ALPN. The session is not ready for
 capability traffic until both peers complete the Protocol v1 control
 handshake:
 

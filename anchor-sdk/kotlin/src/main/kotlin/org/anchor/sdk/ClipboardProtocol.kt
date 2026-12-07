@@ -1,11 +1,11 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.NodeId
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.clipboard.ClipboardClear
-import org.anchor.sdk.v1.capabilities.clipboard.ClipboardPublish
+import org.anchor.sdk.v2.NodeId
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.clipboard.ClipboardClear
+import org.anchor.sdk.v2.capabilities.clipboard.ClipboardPublish
 
 /** Canonical v1 clipboard capability names and protobuf helpers. */
 object ClipboardProtocol {
@@ -13,9 +13,9 @@ object ClipboardProtocol {
     const val CAPABILITY_NAME = "org.anchor.clipboard"
     const val CAPABILITY_MAJOR = 1
     const val PUBLISH_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardPublish"
+        "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPublish"
     const val CLEAR_TYPE_URL =
-        "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardClear"
+        "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME)

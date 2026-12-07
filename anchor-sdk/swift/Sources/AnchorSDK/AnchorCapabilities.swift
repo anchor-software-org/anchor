@@ -1,6 +1,6 @@
 import Foundation
 
-/// The advertisement shape shared by every v1 endpoint. The protobuf
+/// The advertisement shape shared by every Anchor v2 endpoint. The protobuf
 /// `CapabilityAdvertisement` is generated from the canonical schema; this
 /// value type is convenient for transport/session implementations that need to
 /// validate a record before decoding it.
@@ -20,49 +20,49 @@ public struct AnchorCapabilityDescriptor: Equatable {
     public func accepts(typeURL: String) -> Bool { recordTypeURLs.contains(typeURL) }
 }
 
-public enum AnchorV1Capabilities {
+public enum AnchorV2Capabilities {
     public static let all: [AnchorCapabilityDescriptor] = [
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.clipboard, recordTypeURLs: [
-            AnchorV1.TypeURL.clipboardPublish, AnchorV1.TypeURL.clipboardClear,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.clipboard, recordTypeURLs: [
+            AnchorV2.TypeURL.clipboardPublish, AnchorV2.TypeURL.clipboardClear,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.device, recordTypeURLs: [
-            AnchorV1.TypeURL.deviceState,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.device, recordTypeURLs: [
+            AnchorV2.TypeURL.deviceState, AnchorV2.TypeURL.themeCatalog,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.notifications, recordTypeURLs: [
-            AnchorV1.TypeURL.notificationPosted,
-            AnchorV1.TypeURL.notificationDismissed, AnchorV1.TypeURL.notificationInvokeAction,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.notifications, recordTypeURLs: [
+            AnchorV2.TypeURL.notificationPosted,
+            AnchorV2.TypeURL.notificationDismissed, AnchorV2.TypeURL.notificationInvokeAction,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.input, recordTypeURLs: [
-            AnchorV1.TypeURL.inputKey, AnchorV1.TypeURL.inputText,
-            AnchorV1.TypeURL.inputPointerAbsolute, AnchorV1.TypeURL.inputPointerRelative,
-            AnchorV1.TypeURL.inputPointerButton, AnchorV1.TypeURL.inputScroll,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.input, recordTypeURLs: [
+            AnchorV2.TypeURL.inputKey, AnchorV2.TypeURL.inputText,
+            AnchorV2.TypeURL.inputPointerAbsolute, AnchorV2.TypeURL.inputPointerRelative,
+            AnchorV2.TypeURL.inputPointerButton, AnchorV2.TypeURL.inputScroll,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.media, recordTypeURLs: [
-            AnchorV1.TypeURL.mediaState, AnchorV1.TypeURL.mediaCommand,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.media, recordTypeURLs: [
+            AnchorV2.TypeURL.mediaState, AnchorV2.TypeURL.mediaCommand,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.screen, recordTypeURLs: [
-            AnchorV1.TypeURL.screenStart, AnchorV1.TypeURL.screenStop,
-            AnchorV1.TypeURL.screenSelectOutput, AnchorV1.TypeURL.screenRequestKeyframe,
-            AnchorV1.TypeURL.screenOutputList, AnchorV1.TypeURL.screenStatus,
-            AnchorV1.TypeURL.screenFrame,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.screen, recordTypeURLs: [
+            AnchorV2.TypeURL.screenStart, AnchorV2.TypeURL.screenStop,
+            AnchorV2.TypeURL.screenSelectOutput, AnchorV2.TypeURL.screenRequestKeyframe,
+            AnchorV2.TypeURL.screenOutputList, AnchorV2.TypeURL.screenStatus,
+            AnchorV2.TypeURL.screenFrame,
         ], supportsDatagrams: true),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.camera, recordTypeURLs: [
-            AnchorV1.TypeURL.cameraStart, AnchorV1.TypeURL.cameraStop,
-            AnchorV1.TypeURL.cameraStatus, AnchorV1.TypeURL.cameraCodecConfig,
-            AnchorV1.TypeURL.cameraKeyframeNeeded, AnchorV1.TypeURL.cameraControl,
-            AnchorV1.TypeURL.cameraFrame,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.camera, recordTypeURLs: [
+            AnchorV2.TypeURL.cameraStart, AnchorV2.TypeURL.cameraStop,
+            AnchorV2.TypeURL.cameraStatus, AnchorV2.TypeURL.cameraCodecConfig,
+            AnchorV2.TypeURL.cameraKeyframeNeeded, AnchorV2.TypeURL.cameraControl,
+            AnchorV2.TypeURL.cameraFrame,
         ], supportsDatagrams: true),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.files, recordTypeURLs: [
-            AnchorV1.TypeURL.fileOffer, AnchorV1.TypeURL.fileDecision,
-            AnchorV1.TypeURL.fileContentStart, AnchorV1.TypeURL.fileContent,
-            AnchorV1.TypeURL.fileComplete,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.files, recordTypeURLs: [
+            AnchorV2.TypeURL.fileOffer, AnchorV2.TypeURL.fileDecision,
+            AnchorV2.TypeURL.fileContentStart, AnchorV2.TypeURL.fileContent,
+            AnchorV2.TypeURL.fileComplete,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.sms, recordTypeURLs: [
-            AnchorV1.TypeURL.smsMessage, AnchorV1.TypeURL.smsSend, AnchorV1.TypeURL.smsSendResult,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.sms, recordTypeURLs: [
+            AnchorV2.TypeURL.smsMessage, AnchorV2.TypeURL.smsSend, AnchorV2.TypeURL.smsSendResult,
         ]),
-        AnchorCapabilityDescriptor(name: AnchorV1.Capability.commands, recordTypeURLs: [
-            AnchorV1.TypeURL.commandRun, AnchorV1.TypeURL.commandList,
-            AnchorV1.TypeURL.commandKill, AnchorV1.TypeURL.commandResult,
+        AnchorCapabilityDescriptor(name: AnchorV2.Capability.commands, recordTypeURLs: [
+            AnchorV2.TypeURL.commandRun, AnchorV2.TypeURL.commandList,
+            AnchorV2.TypeURL.commandKill, AnchorV2.TypeURL.commandResult,
         ]),
     ]
 
@@ -70,3 +70,6 @@ public enum AnchorV1Capabilities {
         all.first { $0.name == name && $0.major == major }
     }
 }
+
+/// Backward-compatible alias for callers migrating from `AnchorV1Capabilities`.
+public typealias AnchorV1Capabilities = AnchorV2Capabilities

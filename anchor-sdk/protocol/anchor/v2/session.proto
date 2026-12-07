@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package anchor.v2;
+
+import "anchor/v2/capability.proto";
+import "anchor/v2/common.proto";
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2";
+option swift_prefix = "ANCH";
+
+// First message on a normal (post-pairing) session control stream.
+// Both peers send SessionHello symmetrically, regardless of who dialed.
+message SessionHello {
+  ProtocolVersion protocol_version = 1;
+  NodeId node_id = 2;
+  PeerDisplayInfo display = 3;
+  repeated EndpointAdvertisement endpoints = 4;
+  // Random non-zero per-process boot identifier (0 = legacy peer).
+  uint64 incarnation = 5;
+  // Monotonically increasing reconnect epoch within `incarnation`.
+  // Distinguishes a genuine simultaneous dial (same incarnation & dial_seq)
+  // from a reconnect after a silent drop/zombie session (higher dial_seq).
+  uint64 dial_seq = 6;
+}
+
+// Sent after accepting the peer's SessionHello. Capabilities may be opened
+// once both peers have exchanged SessionHello and SessionReady.
+message SessionReady {
+  ProtocolVersion protocol_version = 1;
+}
+
+message Ping {
+  uint64 nonce = 1;
+}
+
+message Pong {
+  uint64 nonce = 1;
+}
+
+message SessionClose {
+  ErrorCode reason = 1;
+}

@@ -31,6 +31,44 @@ class AnchorNotificationListener : NotificationListenerService() {
          *  Parameters: (packageName, appName, title, body, iconBase64OrNull) */
         var onNotificationPostedCallback: ((String, String, String, String, String?) -> Unit)? = null
 
+        @Volatile
+        private var activeInstance: AnchorNotificationListener? = null
+
+        /**
+         * Invoke an active call notification's Answer or Hang-up / Decline PendingIntent.
+         * Covers VoIP apps (WhatsApp, Discord, Signal, Meet, Messenger) that Android's
+         * `TelecomManager.endCall()` cannot terminate directly.
+         */
+        fun invokeCallNotificationAction(answer: Boolean): Boolean {
+            val svc = activeInstance ?: return false
+            val keywords = if (answer) {
+                listOf("answer", "accept", "join", "pick up")
+            } else {
+                listOf("hang up", "hangup", "end call", "end", "decline", "reject", "leave", "disconnect")
+            }
+            val list = runCatching { svc.activeNotifications }.getOrNull() ?: return false
+            for (sbn in list) {
+                val notif = sbn.notification ?: continue
+                val isCall = notif.category == Notification.CATEGORY_CALL || sbn.isOngoing
+                if (!isCall) continue
+                val actions = notif.actions ?: continue
+                for (act in actions) {
+                    val label = act.title?.toString()?.trim()?.lowercase() ?: continue
+                    if (keywords.any { kw -> label == kw || label.contains(kw) }) {
+                        val ok = runCatching {
+                            act.actionIntent?.send()
+                            true
+                        }.getOrDefault(false)
+                        if (ok) {
+                            Log.i(TAG, "Invoked call notification action '${act.title}' for ${sbn.packageName}")
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
         fun isNotificationAccessEnabled(context: Context): Boolean {
             val flat = Settings.Secure.getString(
                 context.contentResolver,
@@ -55,6 +93,7 @@ class AnchorNotificationListener : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeInstance = this
         Log.i(
             TAG,
             "Foghorn listener connected; accessEnabled=${isNotificationAccessEnabled(applicationContext)} callbackSet=${onNotificationPostedCallback != null}"

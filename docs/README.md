@@ -4,6 +4,7 @@ This directory contains documentation for Anchor users, contributors, and mainta
 
 ## Public documentation
 
+- `public/gallery.md`
 - `public/getting-started/installation.md`
 - `public/getting-started/compatibility.md`
 - `public/reference/feature-comparison.md`

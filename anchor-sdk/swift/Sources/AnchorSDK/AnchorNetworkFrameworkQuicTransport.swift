@@ -141,7 +141,7 @@ public final class AnchorNetworkFrameworkQuicTransport: AnchorNetworkQuicTranspo
 
     private func connect(host: String, port: UInt16, serverName: String,
                          verification: PeerVerification) async throws {
-        let quicOptions = NWProtocolQUIC.Options(alpn: [AnchorV1.alpn])
+        let quicOptions = NWProtocolQUIC.Options(alpn: [AnchorV2.alpn])
         quicOptions.direction = .bidirectional
         quicOptions.maxDatagramFrameSize = AnchorVideoFrameHeader.datagramBytes
         sec_protocol_options_set_tls_server_name(quicOptions.securityProtocolOptions, serverName)

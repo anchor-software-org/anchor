@@ -3,14 +3,9 @@ name: AppImage Build
 on:
   push:
     branches: [main]
+    tags: ["v*", "build-*"]
   pull_request:
-    paths:
-      - "anchor-desktop/**"
-      - "assets/**"
-      - "scripts/build-appimage.sh"
-      - "scripts/build-appimage-container.sh"
-      - "scripts/appimage-builder/**"
-      - ".github/workflows/appimage.yml"
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 env:
@@ -19,6 +14,7 @@ env:
 jobs:
   appimage:
     name: Build AppImage (${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-artifacts')
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -38,7 +34,7 @@ jobs:
         run: sudo apt-get update
 
       - name: Install system build deps
-        uses: awalsh128/cache-apt-pkgs-action@v1
+        uses: awalsh128/cache-apt-pkgs-action@v2
         with:
           packages: >-
             protobuf-compiler
@@ -52,6 +48,7 @@ jobs:
             libdrm-dev
             libgbm-dev
             libxkbcommon-dev
+            libxkbcommon-x11-dev
             libavcodec-dev
             libavformat-dev
             libavutil-dev
@@ -59,12 +56,13 @@ jobs:
             libswscale-dev
             libswresample-dev
             libavdevice-dev
+            libvulkan-dev
+            libfontconfig1-dev
+            libfreetype-dev
+            libxcb1-dev
             libclang-dev
             libdbus-1-dev
             libssl-dev
-            libayatana-appindicator3-dev
-            libwebkit2gtk-4.1-dev
-            libxdo-dev
             llvm-dev
             libfuse2
             file
@@ -73,7 +71,7 @@ jobs:
             adb
           # Bump this when the package set changes; otherwise the action can
           # restore an older architecture-specific cache without new libraries.
-          version: 1.4
+          version: 2.1
 
       # The apt cache action can restore an older cache that predates a newly
       # added package. Install protoc explicitly so every architecture has the
@@ -85,19 +83,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: anchor-desktop/frontend/pnpm-lock.yaml
-
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
+            anchor-sdk/rust
+            anchor-core
             anchor-desktop
           cache-on-failure: true
           shared-key: appimage-ubuntu-22.04-${{ matrix.arch }}

@@ -5,10 +5,12 @@ import UserNotifications
 @main
 struct AnchorApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @StateObject private var themeStore = ThemeStore.shared
 
     var body: some Scene {
         WindowGroup {
             MainTabView()
+                .environmentObject(themeStore)
                 .preferredColorScheme(.dark)
         }
     }

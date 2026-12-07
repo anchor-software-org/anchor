@@ -1,14 +1,16 @@
 name: Verification Artifacts
 
-# Build verification artifacts on every pull request and main push:
-#   - the Linux Tauri desktop binary (`anchor`, release build)
+# Build verification artifacts on main, tags, or PRs labeled `build-artifacts`:
+#   - the Linux GPUI desktop binary (`anchor`, release build)
 #   - the Android debug APK, plus a minified release pairing-provider check
 # These are CI outputs only. This workflow does not sign or distribute a
 # release, and it must not receive Play credentials.
 on:
-  pull_request:
   push:
     branches: [main]
+    tags: ["v*", "build-*"]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 env:
@@ -17,6 +19,7 @@ env:
 jobs:
   desktop:
     name: Desktop binary (Linux)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-artifacts')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,10 +35,15 @@ jobs:
             libx264-dev \
             libva-dev \
             libgtk-3-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
             libwayland-dev \
+            libxcb1-dev \
             libdrm-dev \
             libgbm-dev \
             libxkbcommon-dev \
+            libxkbcommon-x11-dev \
             libavcodec-dev \
             libavformat-dev \
             libavutil-dev \
@@ -46,20 +54,7 @@ jobs:
             libclang-dev \
             libdbus-1-dev \
             libssl-dev \
-            libayatana-appindicator3-dev \
-            libwebkit2gtk-4.1-dev \
-            libxdo-dev \
             llvm-dev
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: anchor-desktop/frontend/pnpm-lock.yaml
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -69,7 +64,7 @@ jobs:
           native_key=$(
             {
               cat /etc/os-release
-              pkg-config --modversion x264 libva libdrm gbm wayland-client gtk+-3.0 webkit2gtk-4.1
+              pkg-config --modversion x264 libva libdrm gbm wayland-client xkbcommon xkbcommon-x11
             } | sha256sum | cut -d ' ' -f 1
           )
           echo "key=$native_key" >> "$GITHUB_OUTPUT"
@@ -79,9 +74,11 @@ jobs:
           # FFmpeg's cached objects link to the installed native-library ABIs.
           key: native-${{ steps.native-deps.outputs.key }}
           workspaces: |
+            anchor-sdk/rust
+            anchor-core
             anchor-desktop
 
-      - name: Build Tauri release
+      - name: Build GPUI release
         working-directory: .
         run: bash scripts/ci/desktop-binary.sh
 
@@ -95,6 +92,7 @@ jobs:
 
   android:
     name: Android APK
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'build-artifacts')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

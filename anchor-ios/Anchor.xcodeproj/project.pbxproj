@@ -35,6 +35,9 @@
 		AA0001150000001500000015 /* CommandsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001160000001600000016 /* CommandsView.swift */; };
 		AA0001170000001700000017 /* FilesPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001180000001800000018 /* FilesPlugin.swift */; };
 		AA0001190000001900000019 /* FilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001200000002000000020 /* FilesView.swift */; };
+		AA0001210000002100000021 /* ThemeStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001220000002200000022 /* ThemeStore.swift */; };
+		AA0001230000002300000023 /* ThemesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001240000002400000024 /* ThemesView.swift */; };
+		AA0001250000002500000025 /* AnchorIcons.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0001260000002600000026 /* AnchorIcons.swift */; };
 		FE1C89EBE8BBFF8D916399AC /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C32A8D51FBF9C10FB8E041C8 /* Assets.xcassets */; };
 		FF3DA49C17174A36EDC4842C /* InputPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11C6E55F38CA127A8E61055 /* InputPlugin.swift */; };
 		A10000000000000000000001 /* AnchorSDK in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000002 /* AnchorSDK */; };
@@ -79,6 +82,9 @@
 		AA0001160000001600000016 /* CommandsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommandsView.swift; sourceTree = "<group>"; };
 		AA0001180000001800000018 /* FilesPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesPlugin.swift; sourceTree = "<group>"; };
 		AA0001200000002000000020 /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
+		AA0001220000002200000022 /* ThemeStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemeStore.swift; sourceTree = "<group>"; };
+		AA0001240000002400000024 /* ThemesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThemesView.swift; sourceTree = "<group>"; };
+		AA0001260000002600000026 /* AnchorIcons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnchorIcons.swift; sourceTree = "<group>"; };
 		C11C6E55F38CA127A8E61055 /* InputPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputPlugin.swift; sourceTree = "<group>"; };
 		C2CE93B7CF9DD458264293D7 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		C32A8D51FBF9C10FB8E041C8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -147,7 +153,9 @@
 		8C7A995FAE22AEEF106A8C90 /* Theme */ = {
 			isa = PBXGroup;
 			children = (
+				AA0001260000002600000026 /* AnchorIcons.swift */,
 				3E876DCE272B4E47360CB051 /* Colors.swift */,
+				AA0001220000002200000022 /* ThemeStore.swift */,
 			);
 			path = Theme;
 			sourceTree = "<group>";
@@ -207,6 +215,7 @@
 				AA0001120000001200000012 /* NotificationsView.swift */,
 				AA0001160000001600000016 /* CommandsView.swift */,
 				AA0001200000002000000020 /* FilesView.swift */,
+				AA0001240000002400000024 /* ThemesView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -358,6 +367,9 @@
 				AA0001150000001500000015 /* CommandsView.swift in Sources */,
 				AA0001170000001700000017 /* FilesPlugin.swift in Sources */,
 				AA0001190000001900000019 /* FilesView.swift in Sources */,
+				AA0001210000002100000021 /* ThemeStore.swift in Sources */,
+				AA0001230000002300000023 /* ThemesView.swift in Sources */,
+				AA0001250000002500000025 /* AnchorIcons.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

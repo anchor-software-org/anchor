@@ -2,71 +2,77 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct FilesView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var filesPlugin: FilesPlugin
     @State private var showingImporter = false
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("File transfer")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(.offWhite)
-                    Text(filesPlugin.isAvailable ? "Connected to desktop" : "Connect to send files")
-                        .font(.system(size: 11))
-                        .foregroundColor(.anchorGray)
-                }
-                Spacer()
-                if !filesPlugin.transfers.isEmpty {
-                    Button("Clear") { filesPlugin.clearCompleted() }
-                        .font(.system(size: 12, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundColor(.anchorGray)
-                }
-                Button {
-                    showingImporter = true
-                } label: {
-                    Label("Send file", systemImage: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!filesPlugin.isAvailable)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+    private var isRegular: Bool { horizontalSizeClass == .regular }
 
-            Divider().overlay(Color.white.opacity(0.08))
+    var body: some View {
+        let p = themeStore.palette
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("File Transfers")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text(filesPlugin.isAvailable ? "Connected to desktop" : "Connect to a desktop to send files")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.textFaint)
+                }
+
+                Spacer()
+
+                if !filesPlugin.transfers.isEmpty {
+                    AnchorSecondaryButton(title: "Clear completed") {
+                        filesPlugin.clearCompleted()
+                    }
+                }
+
+                AnchorPrimaryButton(
+                    title: "Send file",
+                    systemImage: AnchorIcons.plus,
+                    isDisabled: !filesPlugin.isAvailable
+                ) {
+                    showingImporter = true
+                }
+            }
+            .padding(.horizontal, isRegular ? 24 : 16)
+            .padding(.vertical, 12)
+            .background(p.bg)
+
+            AnchorDivider()
 
             if filesPlugin.transfers.isEmpty {
                 Spacer()
-                VStack(spacing: 12) {
-                    Image("MaterialFolder")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 34, height: 34)
-                        .foregroundColor(.anchorGray)
+                VStack(spacing: 10) {
+                    AnchorIcons.symbol(AnchorIcons.folder, size: 28)
+                        .foregroundStyle(p.textFaint)
                     Text("No file transfers")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.offWhite)
+                        .foregroundStyle(p.textPrimary)
                     Text("Send a file here, or drop one into the desktop's Anchor folder.")
                         .font(.system(size: 12))
-                        .foregroundColor(.mediumGray)
+                        .foregroundStyle(p.textFaint)
                         .multilineTextAlignment(.center)
                 }
+                .padding(24)
                 Spacer()
             } else {
-                List(filesPlugin.transfers) { transfer in
-                    FileTransferRow(transfer: transfer)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparatorTint(Color.white.opacity(0.08))
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(filesPlugin.transfers) { transfer in
+                            FileTransferRow(transfer: transfer)
+                        }
+                    }
+                    .padding(.horizontal, isRegular ? 24 : 16)
+                    .padding(.vertical, 8)
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
             }
         }
-        .background(Color.charcoalBlack)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.bg)
         .fileImporter(
             isPresented: $showingImporter,
             allowedContentTypes: [.item],
@@ -79,6 +85,7 @@ struct FilesView: View {
 }
 
 private struct FileTransferRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let transfer: FileTransferEntry
 
     private var fraction: Double {
@@ -97,44 +104,71 @@ private struct FileTransferRow: View {
         }
     }
 
+    private var statusColor: Color {
+        let p = themeStore.palette
+        switch transfer.status {
+        case .transferring: return p.accent
+        case .completed: return p.connected
+        case .failed: return p.danger
+        }
+    }
+
     var body: some View {
+        let p = themeStore.palette
         HStack(spacing: 12) {
-            Image("MaterialFolder")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 21, height: 21)
-                .foregroundColor(.anchorGray)
+            AnchorIcons.symbol(AnchorIcons.fileText, size: 18)
+                .frame(width: 20, height: 20)
+                .foregroundStyle(p.textFaint)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(transfer.name)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.offWhite)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(p.textPrimary)
                     .lineLimit(1)
+
                 HStack(spacing: 6) {
                     Text(statusText)
+                        .foregroundStyle(statusColor)
                     Text("·")
+                        .foregroundStyle(p.textFaint)
                     Text(ByteCountFormatter.string(fromByteCount: Int64(transfer.totalBytes), countStyle: .file))
+                        .foregroundStyle(p.textFaint)
                 }
-                .font(.system(size: 11))
-                .foregroundColor(.mediumGray)
+                .font(.system(size: 11.5))
+
                 if case .transferring = transfer.status {
-                    ProgressView(value: fraction)
-                        .tint(.anchorGray)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(p.border)
+                            Rectangle()
+                                .fill(p.accent)
+                                .frame(width: geo.size.width * fraction)
+                        }
+                    }
+                    .frame(height: 3)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             if case .completed = transfer.status, let url = transfer.localURL {
                 ShareLink(item: url) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.system(size: 15))
-                        .foregroundColor(.anchorGray)
-                        .frame(width: 36, height: 36)
+                    Text("Share")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 32)
+                        .background(p.bg)
+                        .overlay {
+                            Rectangle().stroke(p.border, lineWidth: 1)
+                        }
                 }
+                .buttonStyle(.plain)
             }
         }
-        .padding(.vertical, 5)
+        .padding(.vertical, 12)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
     }
 }

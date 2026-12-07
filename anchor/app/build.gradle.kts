@@ -108,6 +108,15 @@ android {
     buildFeatures {
         compose = true
     }
+    packaging {
+        resources {
+            excludes += listOf(
+                "/META-INF/LICENSE.md",
+                "/META-INF/NOTICE.md",
+                "/META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            )
+        }
+    }
 }
 
 dependencies {

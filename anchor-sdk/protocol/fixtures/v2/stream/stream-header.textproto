@@ -1,0 +1,2 @@
+capability_session_id: 1
+payload_type_url: "type.googleapis.com/anchor.v2.capabilities.files.FileOffer"

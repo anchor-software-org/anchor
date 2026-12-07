@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-version = "1.0.0"
+version = "2.0.0"
 
 android {
     namespace = "org.anchor.sdk"
@@ -27,7 +27,7 @@ android {
 
 val protocolRoot = layout.projectDirectory.dir("../protocol")
 val generatedProtocolDirectory = layout.buildDirectory.dir("generated/source/anchorProtocol/main/java")
-val protocolFiles = fileTree(protocolRoot) { include("anchor/v1/**/*.proto") }
+val protocolFiles = fileTree(protocolRoot) { include("anchor/v2/**/*.proto") }
 
 val generateAnchorProtocol by tasks.registering(Exec::class) {
     inputs.files(protocolFiles)
@@ -56,8 +56,8 @@ dependencies {
     // consumers compiling against ClipboardProtocol also need the lite
     // runtime on their classpath.
     api("com.google.protobuf:protobuf-javalite:4.36.2")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.79")
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation("androidx.test:runner:1.7.0")

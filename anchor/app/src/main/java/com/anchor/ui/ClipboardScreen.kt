@@ -8,28 +8,23 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anchor.R
 import com.anchor.plugin.ClipboardHistoryEntry
 import com.anchor.plugin.ClipboardPlugin
 import com.anchor.ui.theme.*
@@ -65,54 +60,75 @@ private fun ClipboardScreenContent(
     onSendClipboard: () -> Unit
 ) {
     Scaffold(
-        containerColor = CharcoalBlack,
+        containerColor = NordDark0,
         topBar = {
-            TopAppBar(
-                title = { Text("Clipboard Sync", color = OffWhite) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back",
-                            tint = OffWhite
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(
+                            "Clipboard",
+                            color = NordLight2,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
-                    }
-                },
-                actions = {
-                    if (isConnected && history.isNotEmpty()) {
-                        IconButton(onClick = onClearHistory) {
-                            Icon(Icons.Default.Delete, "Clear history", tint = AnchorGray)
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = "Back",
+                                tint = NordLight1,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalBlack)
-            )
+                    },
+                    actions = {
+                        if (isConnected && history.isNotEmpty()) {
+                            IconButton(onClick = onClearHistory) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_trash),
+                                    contentDescription = "Clear history",
+                                    tint = NordLight0,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = NordDark0)
+                )
+                HorizontalDivider(thickness = 1.dp, color = NordDark2)
+            }
         },
         bottomBar = {
             if (isConnected) {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(CharcoalBlack)
+                        .background(NordDark0)
                         .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    contentAlignment = Alignment.Center
                 ) {
-                    Button(
-                        onClick = onSendClipboard,
+                    HorizontalDivider(thickness = 1.dp, color = NordDark2)
+                    Box(
                         modifier = Modifier
-                            .widthIn(min = 180.dp, max = 260.dp)
-                            .height(46.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AnchorBlue40),
-                        shape = RoundedCornerShape(6.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Send to Desktop", fontSize = 14.sp)
+                        AnchorPrimaryButton(
+                            onClick = onSendClipboard,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_send),
+                                contentDescription = null,
+                                tint = NordDark0,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Send to Desktop", fontSize = 13.sp, fontWeight = FontWeight.Normal)
+                        }
                     }
                 }
             }
@@ -132,9 +148,9 @@ private fun ClipboardScreenContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            "You must be connected to device",
-                            color = AnchorGray.copy(alpha = 0.8f),
-                            fontSize = 15.sp
+                            "Connect to a desktop to sync clipboard.",
+                            color = NordMuted,
+                            fontSize = 13.sp
                         )
                     }
                 }
@@ -146,13 +162,11 @@ private fun ClipboardScreenContent(
                             .padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                "Copy text on your desktop or hit send below",
-                                color = AnchorGray.copy(alpha = 0.6f),
-                                fontSize = 13.sp
-                            )
-                        }
+                        Text(
+                            "Copy text on your desktop or send from below.",
+                            color = NordMuted,
+                            fontSize = 13.sp
+                        )
                     }
                 }
 
@@ -166,7 +180,7 @@ private fun ClipboardScreenContent(
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(vertical = 4.dp),
+                        contentPadding = PaddingValues(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(history, key = { "${it.timestamp}_${it.source}" }) { entry ->
@@ -197,7 +211,7 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(DarkGray)
+            .anchorPanel()
             .clickable {
                 if (entry.isImage && entry.imageBytes != null) {
                     try {
@@ -231,20 +245,19 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = if (isLocal) "Sent" else "Received",
-                    color = if (isLocal) AnchorBlue40 else SeaGreen40,
-                    fontSize = 11.sp
-                )
-            }
+            Text(
+                text = if (isLocal) "Sent" else "Received",
+                color = if (isLocal) AnchorSky else AnchorGreen,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Normal,
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(formatSize(entry.sizeBytes), color = LightGray.copy(alpha = 0.85f), fontSize = 10.sp)
-                Text("·", color = LightGray.copy(alpha = 0.55f), fontSize = 10.sp)
-                Text(timeStr, color = LightGray.copy(alpha = 0.85f), fontSize = 10.sp)
+                Text(formatSize(entry.sizeBytes), color = NordMuted, fontSize = 11.sp, fontFamily = AnchorMono)
+                Text("·", color = NordMuted, fontSize = 11.sp)
+                Text(timeStr, color = NordMuted, fontSize = 11.sp, fontFamily = AnchorMono)
             }
         }
 
@@ -256,14 +269,13 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
                 contentDescription = "Clipboard image",
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 200.dp)
-                    .clip(RoundedCornerShape(4.dp)),
+                    .heightIn(max = 200.dp),
                 contentScale = ContentScale.FillWidth
             )
         } else if (entry.text != null) {
             Text(
                 text = entry.text,
-                color = OffWhite.copy(alpha = 0.9f),
+                color = NordLight2,
                 fontSize = 13.sp,
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
@@ -273,7 +285,7 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
     }
 }
 
-@Preview(name = "Clipboard Filled", showBackground = true, backgroundColor = 0xFF101417, widthDp = 412, heightDp = 915)
+@Preview(name = "Clipboard Filled", showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
 @Composable
 private fun ClipboardScreenPreview() {
     AnchorTheme(darkTheme = true) {
@@ -302,7 +314,7 @@ private fun ClipboardScreenPreview() {
     }
 }
 
-@Preview(name = "Clipboard Empty", showBackground = true, backgroundColor = 0xFF101417, widthDp = 412, heightDp = 915)
+@Preview(name = "Clipboard Empty", showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
 @Composable
 private fun ClipboardScreenEmptyPreview() {
     AnchorTheme(darkTheme = true) {
@@ -316,7 +328,7 @@ private fun ClipboardScreenEmptyPreview() {
     }
 }
 
-@Preview(name = "Clipboard Disconnected", showBackground = true, backgroundColor = 0xFF101417, widthDp = 412, heightDp = 915)
+@Preview(name = "Clipboard Disconnected", showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
 @Composable
 private fun ClipboardScreenDisconnectedPreview() {
     AnchorTheme(darkTheme = true) {

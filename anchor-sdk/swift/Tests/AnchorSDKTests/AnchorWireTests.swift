@@ -157,7 +157,7 @@ final class AnchorWireTests: XCTestCase {
 
         let writes = await transport.controlWrites
         XCTAssertEqual(writes.count, 2)
-        XCTAssertEqual(Array(writes[0].prefix(6)), [0x41, 0x4e, 0x43, 0x52, 1, 0])
+        XCTAssertEqual(Array(writes[0].prefix(6)), [0x41, 0x4e, 0x43, 0x52, 2, 0])
         XCTAssertEqual(Array(writes[1].prefix(2)), [1, 2])
     }
 

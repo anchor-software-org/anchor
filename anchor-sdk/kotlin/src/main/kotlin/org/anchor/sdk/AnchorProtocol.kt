@@ -1,10 +1,11 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.ControlEnvelope
-import org.anchor.sdk.v1.NodeId
-import org.anchor.sdk.v1.PeerDisplayInfo
-import org.anchor.sdk.v1.ProtocolVersion
+import org.anchor.sdk.v2.ControlEnvelope
+import org.anchor.sdk.v2.NodeId
+import org.anchor.sdk.v2.PeerDisplayInfo
+import org.anchor.sdk.v2.ProtocolVersion
+import org.anchor.sdk.v2.StreamHeader
 import java.security.MessageDigest
 import java.security.SecureRandom
 
@@ -17,7 +18,6 @@ data class PairingInvitation(
     val expiresAtUnixMs: Long,
     val pairingNonce: ByteArray,
     val inviterCertificateDer: ByteArray,
-    val inviterDeviceId: String,
 )
 
 /** Application-facing pairing hello data. The generated protobuf stays inside the SDK. */
@@ -29,41 +29,42 @@ data class PairingHello(
     val transcriptHash: ByteArray,
 )
 
-/** Native Kotlin protocol helpers. Networking and UI remain host concerns. */
+/** Native Kotlin protocol helpers for Anchor v2 (`anchor/2`). */
 object AnchorProtocol {
-    const val ALPN = "anchor/1"
-    const val SDK_VERSION = "1.0.0"
-    private const val PROTOCOL_MAJOR = 1
+    const val ALPN = "anchor/2"
+    const val SDK_VERSION = "2.0.0"
+    const val PROTOCOL_MAJOR = 2
+    const val PROTOCOL_MINOR = 0
+    const val MAX_STREAM_HEADER_BYTES = 4096
     private const val NODE_ID_BYTES = 32
     private const val INVITATION_ID_BYTES = 16
     private const val SHA256_BYTES = 32
 
-    /** Creates the complete v1 nearby-pairing invitation from trusted discovery data. */
+    /** Creates a v2 nearby-pairing invitation from discovery identity material. */
     fun createPairingInvitation(
         endpoint: String,
-        inviterDeviceId: String,
+        inviterNodeId: ByteArray,
         inviterCertificateDer: ByteArray,
         expiresAtUnixMs: Long,
         random: SecureRandom = SecureRandom(),
     ): PairingInvitation {
+        require(inviterNodeId.size == NODE_ID_BYTES) { "inviterNodeId must be 32 bytes" }
         val invitationId = ByteArray(INVITATION_ID_BYTES).also(random::nextBytes)
         val pairingNonce = ByteArray(SHA256_BYTES).also(random::nextBytes)
         return PairingInvitation(
             invitationId = invitationId,
             endpoint = endpoint,
-            inviterNodeId = sha256(inviterDeviceId.toByteArray(Charsets.UTF_8)),
+            inviterNodeId = inviterNodeId.copyOf(),
             inviterCertificateFingerprint = sha256(inviterCertificateDer),
             expiresAtUnixMs = expiresAtUnixMs,
             pairingNonce = pairingNonce,
             inviterCertificateDer = inviterCertificateDer.copyOf(),
-            inviterDeviceId = inviterDeviceId,
         )
     }
 
     fun validatePairingInvitation(invitation: PairingInvitation, nowUnixMs: Long): ProtocolValidation {
         validateLength("invitation_id", invitation.invitationId.size, INVITATION_ID_BYTES)?.let { return it }
         if (invitation.endpoint.isBlank()) return ProtocolValidation.EmptyEndpoint
-        if (invitation.inviterDeviceId.isBlank()) return ProtocolValidation.EmptyDeviceId
         validateLength("inviter_node_id", invitation.inviterNodeId.size, NODE_ID_BYTES)?.let { return it }
         validateLength("inviter_certificate_fingerprint", invitation.inviterCertificateFingerprint.size, SHA256_BYTES)?.let { return it }
         if (invitation.inviterCertificateDer.isEmpty() || invitation.inviterCertificateDer.size > 4096) {
@@ -87,7 +88,7 @@ object AnchorProtocol {
     fun directPairingTranscriptHash(host: String, nonce: ByteArray, localCertificateFingerprint: ByteArray): ByteArray {
         require(localCertificateFingerprint.size == SHA256_BYTES) { "certificate fingerprint must be 32 bytes" }
         return sha256(
-            "anchor/direct-pairing/v1".toByteArray(Charsets.UTF_8) +
+            "anchor/direct-pairing/v2".toByteArray(Charsets.UTF_8) +
                 host.toByteArray(Charsets.UTF_8) + nonce + localCertificateFingerprint,
         )
     }
@@ -101,9 +102,9 @@ object AnchorProtocol {
     private fun validateLength(field: String, actual: Int, expected: Int): ProtocolValidation.InvalidLength? =
         if (actual == expected) null else ProtocolValidation.InvalidLength(field, expected, actual)
 
-    internal fun PairingInvitation.toWire(): org.anchor.sdk.v1.PairingInvitation =
-        org.anchor.sdk.v1.PairingInvitation.newBuilder()
-            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(PROTOCOL_MAJOR).setMinor(0))
+    internal fun PairingInvitation.toWire(): org.anchor.sdk.v2.PairingInvitation =
+        org.anchor.sdk.v2.PairingInvitation.newBuilder()
+            .setProtocolVersion(ProtocolVersion.newBuilder().setMajor(PROTOCOL_MAJOR).setMinor(PROTOCOL_MINOR))
             .setInvitationId(ByteString.copyFrom(invitationId))
             .setEndpoint(endpoint)
             .setInviterNodeId(NodeId.newBuilder().setValue(ByteString.copyFrom(inviterNodeId)))
@@ -111,11 +112,10 @@ object AnchorProtocol {
             .setExpiresAtUnixMs(expiresAtUnixMs)
             .setPairingNonce(ByteString.copyFrom(pairingNonce))
             .setInviterCertificateDer(ByteString.copyFrom(inviterCertificateDer))
-            .setInviterDeviceId(inviterDeviceId)
             .build()
 
-    internal fun PairingHello.toWire(): org.anchor.sdk.v1.PairingHello =
-        org.anchor.sdk.v1.PairingHello.newBuilder()
+    internal fun PairingHello.toWire(): org.anchor.sdk.v2.PairingHello =
+        org.anchor.sdk.v2.PairingHello.newBuilder()
             .setInvitationId(ByteString.copyFrom(invitationId))
             .setNodeId(NodeId.newBuilder().setValue(ByteString.copyFrom(nodeId)))
             .setDisplay(PeerDisplayInfo.newBuilder().setDisplayName(displayName).setDeviceKindValue(deviceKindValue))
@@ -125,12 +125,64 @@ object AnchorProtocol {
     private fun sha256(value: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(value)
 }
 
+/** Encodes and decodes in-band `StreamHeader` prefixes on v2 data streams. */
+object StreamHeaderFraming {
+    fun encode(capabilitySessionId: Long, payloadTypeUrl: String): ByteArray {
+        require(capabilitySessionId != 0L) { "capabilitySessionId must be non-zero" }
+        require(payloadTypeUrl.isNotBlank()) { "payloadTypeUrl must not be blank" }
+        val payload = StreamHeader.newBuilder()
+            .setCapabilitySessionId(capabilitySessionId)
+            .setPayloadTypeUrl(payloadTypeUrl)
+            .build()
+            .toByteArray()
+        require(payload.size <= AnchorProtocol.MAX_STREAM_HEADER_BYTES) { "stream header exceeds limit" }
+        return encodeVarint(payload.size) + payload
+    }
+
+    /** Returns `(StreamHeader, bytesConsumed)` or `null` if more bytes are needed. */
+    fun decode(input: ByteArray): Pair<StreamHeader, Int>? {
+        var value = 0L
+        var lengthBytes = 0
+        for (index in 0 until minOf(10, input.size)) {
+            val b = input[index].toInt() and 0xff
+            lengthBytes++
+            if (index == 9 && b > 1) throw AnchorSessionException("stream header length overflow")
+            value = value or ((b and 0x7f).toLong() shl (index * 7))
+            if (b and 0x80 == 0) {
+                if (value > AnchorProtocol.MAX_STREAM_HEADER_BYTES.toLong()) {
+                    throw AnchorSessionException("stream header exceeds limit")
+                }
+                val len = value.toInt()
+                val end = lengthBytes + len
+                if (input.size < end) return null
+                val header = StreamHeader.parseFrom(input.copyOfRange(lengthBytes, end))
+                if (header.capabilitySessionId == 0L || header.payloadTypeUrl.isBlank()) {
+                    throw AnchorSessionException("malformed stream header")
+                }
+                return header to end
+            }
+        }
+        if (input.size >= 10) throw AnchorSessionException("stream header length overflow")
+        return null
+    }
+
+    private fun encodeVarint(input: Int): ByteArray {
+        var value = input
+        val out = ArrayList<Byte>()
+        while (value >= 0x80) {
+            out += ((value and 0x7f) or 0x80).toByte()
+            value = value ushr 7
+        }
+        out += value.toByte()
+        return out.toByteArray()
+    }
+}
+
 sealed interface ProtocolValidation {
     data object Valid : ProtocolValidation
     data class UnsupportedMajor(val major: Int) : ProtocolValidation
     data class InvalidLength(val field: String, val expected: Int, val actual: Int) : ProtocolValidation
     data object EmptyEndpoint : ProtocolValidation
-    data object EmptyDeviceId : ProtocolValidation
     data object InvitationExpired : ProtocolValidation
     data object CertificateFingerprintMismatch : ProtocolValidation
     data object AmbiguousCorrelation : ProtocolValidation

@@ -261,22 +261,22 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
     private let fileCoordinator: FileTransferCoordinator
 
     private static let desktopEndpoint = "io.anchor.desktop"
-    private static let deviceCapability = AnchorV1.Capability.device
-    private static let clipboardCapability = "org.anchor.clipboard"
-    private static let inputCapability = "org.anchor.input"
-    private static let screenCapability = "org.anchor.screen"
-    private static let mediaCapability = "org.anchor.media"
-    private static let notificationsCapability = "org.anchor.notifications"
-    private static let commandsCapability = "org.anchor.commands"
-    private static let filesCapability = "org.anchor.files"
-    private static let clipboardPublishType = "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardPublish"
-    private static let clipboardClearType = "type.googleapis.com/anchor.v1.capabilities.clipboard.ClipboardClear"
-    private static let inputKeyType = "type.googleapis.com/anchor.v1.capabilities.input.InputKey"
-    private static let inputTextType = "type.googleapis.com/anchor.v1.capabilities.input.InputText"
-    private static let inputAbsoluteType = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerAbsolute"
-    private static let inputRelativeType = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerRelative"
-    private static let inputButtonType = "type.googleapis.com/anchor.v1.capabilities.input.InputPointerButton"
-    private static let inputScrollType = "type.googleapis.com/anchor.v1.capabilities.input.InputScroll"
+    private static let deviceCapability = AnchorV2.Capability.device
+    private static let clipboardCapability = AnchorV2.Capability.clipboard
+    private static let inputCapability = AnchorV2.Capability.input
+    private static let screenCapability = AnchorV2.Capability.screen
+    private static let mediaCapability = AnchorV2.Capability.media
+    private static let notificationsCapability = AnchorV2.Capability.notifications
+    private static let commandsCapability = AnchorV2.Capability.commands
+    private static let filesCapability = AnchorV2.Capability.files
+    private static let clipboardPublishType = AnchorV2.TypeURL.clipboardPublish
+    private static let clipboardClearType = AnchorV2.TypeURL.clipboardClear
+    private static let inputKeyType = AnchorV2.TypeURL.inputKey
+    private static let inputTextType = AnchorV2.TypeURL.inputText
+    private static let inputAbsoluteType = AnchorV2.TypeURL.inputPointerAbsolute
+    private static let inputRelativeType = AnchorV2.TypeURL.inputPointerRelative
+    private static let inputButtonType = AnchorV2.TypeURL.inputPointerButton
+    private static let inputScrollType = AnchorV2.TypeURL.inputScroll
 
     var isConnected: Bool {
         quicConnected
@@ -511,8 +511,8 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         )
 
         var version = ANCHProtocolVersion()
-        version.major = 1
-        version.minor = 0
+        version.major = UInt32(AnchorV2.controlMajor)
+        version.minor = UInt32(AnchorV2.controlMinor)
         var node = ANCHNodeId()
         node.value = Data(SHA256.hash(data: Data(deviceId.utf8)))
         var display = ANCHPeerDisplayInfo()
@@ -536,7 +536,7 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
 
         let peerHello = try ANCHControlEnvelope(serializedBytes: await session.receiveEnvelope())
         guard case .sessionHello(let remote)? = peerHello.body,
-              remote.protocolVersion.major == 1 else {
+              remote.protocolVersion.major == UInt32(AnchorV2.controlMajor) else {
             throw AnchorNetworkTransportError.connectionFailed("expected compatible SessionHello")
         }
         let peerReady = try ANCHControlEnvelope(serializedBytes: await session.receiveEnvelope())
@@ -1765,8 +1765,29 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
                 guard let outputID = json["output_id"] as? String, !outputID.isEmpty else { return }
                 try await sendV1Record(
                     capabilityID,
-                    type: AnchorV1.TypeURL.screenSelectOutput,
+                    type: AnchorV2.TypeURL.screenSelectOutput,
                     payload: try AnchorScreenCodec.selectOutput(outputID),
+                    session: session
+                )
+            case "start_stream":
+                let outputID = json["output_id"] as? String ?? ""
+                try await sendV1Record(
+                    capabilityID,
+                    type: AnchorV2.TypeURL.screenStart,
+                    payload: try AnchorScreenCodec.start(outputID: outputID),
+                    session: session
+                )
+                try await sendV1Record(
+                    capabilityID,
+                    type: AnchorV2.TypeURL.screenRequestKeyframe,
+                    payload: try AnchorScreenCodec.requestKeyframe(),
+                    session: session
+                )
+            case "stop_stream":
+                try await sendV1Record(
+                    capabilityID,
+                    type: AnchorV2.TypeURL.screenStop,
+                    payload: try AnchorScreenCodec.stop(),
                     session: session
                 )
             default:

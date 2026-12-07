@@ -1,34 +1,78 @@
 package com.anchor.ui.theme
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
-// Anchor/Maritime themed colors
-// Light theme colors
-val AnchorBlue80 = Color(0xFF1565C0) // Deep ocean blue
-val NavyBlue80 = Color(0xFF0D47A1) // Navy blue
-val SeaGreen80 = Color(0xFF00695C) // Sea green
-val SandBeige80 = Color(0xFFD7CCC8) // Beach sand
-val CoralRed80 = Color(0xFFD32F2F) // Coral red
+/**
+ * Live Compose-observable color palette backed by the active [AnchorThemeConfig].
+ * Updating this object via [apply] immediately recomposes every screen and
+ * component in the Android app.
+ */
+object ActiveAnchorPalette {
+    var bg by mutableStateOf(Color(0xFF2E3440))
+    var surface by mutableStateOf(Color(0xFF3B4252))
+    var border by mutableStateOf(Color(0xFF434C5E))
+    var surfaceHigh by mutableStateOf(Color(0xFF4C566A))
 
-// Dark theme colors
-val AnchorBlue40 = Color(0xFF42A5F5) // Lighter ocean blue
-val NavyBlue40 = Color(0xFF1976D2) // Lighter navy
-val SeaGreen40 = Color(0xFF26A69A) // Lighter sea green
-val SandBeige40 = Color(0xFFA1887F) // Darker sand
-val CoralRed40 = Color(0xFFEF5350) // Lighter coral
+    var accent by mutableStateOf(Color(0xFF5B9BEA))
+    var accentHover by mutableStateOf(Color(0xFF73AEF0))
+    var icon by mutableStateOf(Color(0xFF5B9BEA))
+    var connected by mutableStateOf(Color(0xFFA3BE8C))
+    var danger by mutableStateOf(Color(0xFFBF616A))
+    var warning by mutableStateOf(Color(0xFFEBCB8B))
 
-// Additional maritime colors
-val DeepOcean = Color(0xFF0277BD)
-val WaveBlue = Color(0xFF03A9F4)
-val SeaFoam = Color(0xFF4DB6AC)
-val Lighthouse = Color(0xFFFF7043)
-val RopeBeige = Color(0xFFBCAAA4)
-val AnchorGray = Color(0xFF607D8B)
+    var textPrimary by mutableStateOf(Color(0xFFECEFF4))
+    var textSecondary by mutableStateOf(Color(0xFFE5E9F0))
+    var textMuted by mutableStateOf(Color(0xFFD8DEE9))
+    var textFaint by mutableStateOf(Color(0xFF9AA5B8))
 
-// Neutral colors
-val PureWhite = Color(0xFFFFFFFF)
-val OffWhite = Color(0xFFFAFAFA)
-val LightGray = Color(0xFFE0E0E0)
-val MediumGray = Color(0xFF9E9E9E)
-val DarkGray = Color(0xFF424242)
-val CharcoalBlack = Color(0xFF212121)
+    fun apply(config: AnchorThemeConfig) {
+        val c = config.colors
+        val parsedBg = ThemeSchema.parseHexColor(c.bg) ?: Color(0xFF2E3440)
+        val parsedSurface = ThemeSchema.parseHexColor(c.surface) ?: Color(0xFF3B4252)
+        val parsedBorder = ThemeSchema.parseHexColor(c.border) ?: Color(0xFF434C5E)
+        val parsedMuted = ThemeSchema.parseHexColor(c.text_muted) ?: Color(0xFFD8DEE9)
+
+        bg = parsedBg
+        surface = parsedSurface
+        border = parsedBorder
+        surfaceHigh = lerp(parsedBorder, Color.White, 0.08f)
+
+        val parsedAccent = ThemeSchema.parseHexColor(c.accent) ?: Color(0xFF5B9BEA)
+        accent = parsedAccent
+        accentHover = ThemeSchema.parseHexColor(c.accent_hover) ?: Color(0xFF73AEF0)
+        icon = ThemeSchema.parseHexColor(c.icon) ?: parsedAccent
+        connected = ThemeSchema.parseHexColor(c.connected) ?: Color(0xFFA3BE8C)
+        danger = ThemeSchema.parseHexColor(c.danger) ?: Color(0xFFBF616A)
+        warning = ThemeSchema.parseHexColor(c.warning) ?: Color(0xFFEBCB8B)
+
+        textPrimary = ThemeSchema.parseHexColor(c.text_primary) ?: Color(0xFFECEFF4)
+        textSecondary = ThemeSchema.parseHexColor(c.text_secondary) ?: Color(0xFFE5E9F0)
+        textMuted = parsedMuted
+        textFaint = if (config.id == ThemeSchema.DEFAULT_THEME_ID && c.bg == "#2E3440" && c.text_muted == "#D8DEE9") {
+            Color(0xFF9AA5B8)
+        } else {
+            lerp(parsedBg, parsedMuted, 0.62f)
+        }
+        LauncherIconManager.scheduleForTheme(config)
+    }
+}
+
+// Dynamic theme getters — every existing screen automatically reacts to theme changes.
+val NordDark0: Color get() = ActiveAnchorPalette.bg
+val NordDark1: Color get() = ActiveAnchorPalette.surface
+val NordDark2: Color get() = ActiveAnchorPalette.border
+
+val AnchorSky: Color get() = ActiveAnchorPalette.accent
+val AnchorIconColor: Color get() = ActiveAnchorPalette.icon
+val AnchorGreen: Color get() = ActiveAnchorPalette.connected
+val AnchorRed: Color get() = ActiveAnchorPalette.danger
+val AnchorAmber: Color get() = ActiveAnchorPalette.warning
+
+val NordLight2: Color get() = ActiveAnchorPalette.textPrimary
+val NordLight1: Color get() = ActiveAnchorPalette.textSecondary
+val NordLight0: Color get() = ActiveAnchorPalette.textMuted
+val NordMuted: Color get() = ActiveAnchorPalette.textFaint

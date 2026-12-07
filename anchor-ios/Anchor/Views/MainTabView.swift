@@ -1,8 +1,53 @@
 import SwiftUI
 import AnchorSDK
 
-enum Screen {
-    case main, settings, notifications, remoteInput, sideboat, clipboard, media, commands, files
+enum Screen: String, CaseIterable, Identifiable {
+    case main
+    case sideboat
+    case remoteInput
+    case clipboard
+    case media
+    case files
+    case notifications
+    case commands
+    case themes
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .main: return "Devices"
+        case .sideboat: return "Sideboat"
+        case .remoteInput: return "Touchpad"
+        case .clipboard: return "Clipboard"
+        case .media: return "Media"
+        case .files: return "Files"
+        case .notifications: return "Notifications"
+        case .commands: return "Commands"
+        case .themes: return "Themes"
+        case .settings: return "Settings"
+        }
+    }
+
+    var usesBrandLogo: Bool {
+        self == .main
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .main: return AnchorIcons.monitor
+        case .sideboat: return AnchorIcons.sailboat
+        case .remoteInput: return AnchorIcons.pointer
+        case .clipboard: return AnchorIcons.clipboard
+        case .media: return AnchorIcons.music
+        case .files: return AnchorIcons.folder
+        case .notifications: return AnchorIcons.bell
+        case .commands: return AnchorIcons.terminal
+        case .themes: return AnchorIcons.palette
+        case .settings: return AnchorIcons.sliders
+        }
+    }
 }
 
 private let streamTouchMotionInterval: CFTimeInterval = 1.0 / 30.0
@@ -26,34 +71,14 @@ enum DrawerSwipePolicy {
     }
 }
 
-private struct DrawerSwipeModifier: ViewModifier {
-    let enabled: Bool
-    let onOpen: () -> Void
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if enabled {
-            content.simultaneousGesture(
-                DragGesture(minimumDistance: 24, coordinateSpace: .global)
-                    .onEnded { value in
-                        guard DrawerSwipePolicy.shouldOpen(
-                            start: value.startLocation,
-                            translation: value.translation
-                        ) else { return }
-                        onOpen()
-                    }
-            )
-        } else {
-            content
-        }
-    }
-}
-
 struct MainTabView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @StateObject private var viewModel: MainViewModel
     @State private var currentScreen: Screen
     @State private var isFullscreen = false
-    @State private var showDrawer = false
+    @State private var showMoreSheet = false
     @State private var streamInputMode: StreamInputMode = .pointer
 
     @MainActor
@@ -68,132 +93,769 @@ struct MainTabView: View {
         _currentScreen = State(initialValue: initialScreen)
     }
 
+    private var isRegular: Bool { horizontalSizeClass == .regular }
+    private var isConnected: Bool { viewModel.connectionState.status == .connected }
+
     var body: some View {
+        let p = themeStore.palette
         ZStack {
             if isFullscreen {
-                ZStack {
-                    Color.black.ignoresSafeArea()
-                    VideoDisplayView(videoPlugin: viewModel.videoPlugin)
-                        .ignoresSafeArea()
-
-                    // Touch input overlay — mode-aware
-                    if viewModel.touchInputOnStream {
-                        FullscreenTouchOverlay(viewModel: viewModel, mode: streamInputMode)
-                    }
-
-                    FullscreenStreamControls(
-                        videoPlugin: viewModel.videoPlugin,
-                        latencyMs: viewModel.latencyMs,
-                        touchInputEnabled: viewModel.touchInputOnStream,
-                        inputMode: $streamInputMode,
-                        onExit: { isFullscreen = false }
-                    )
-                }
-                .ignoresSafeArea()
-                .statusBarHidden(true)
+                fullscreenStreamView
+            } else if isRegular {
+                ipadWorkspace
             } else {
-                // Drawer + content
-                ZStack(alignment: .leading) {
-                    contentView
-                        .disabled(showDrawer)
-                        .offset(x: showDrawer ? 280 : 0)
-
-                    if showDrawer {
-                        Color.black.opacity(0.4)
-                            .ignoresSafeArea()
-                            .offset(x: 280)
-                            .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { showDrawer = false } }
-
-                        DrawerView(
-                            viewModel: viewModel,
-                            currentScreen: currentScreen,
-                            onNavigate: { screen in
-                                currentScreen = screen
-                                withAnimation(.easeOut(duration: 0.2)) { showDrawer = false }
-                            }
-                        )
-                        .frame(width: 280)
-                        .transition(.move(edge: .leading))
-                    }
-                }
-                .animation(.easeOut(duration: 0.2), value: showDrawer)
+                compactWorkspace
             }
         }
-        .modifier(DrawerSwipeModifier(enabled: drawerSwipeEnabled) {
-            withAnimation(.easeOut(duration: 0.2)) { showDrawer = true }
-        })
+        .background(p.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .sheet(isPresented: Binding(
             get: { if case .requested = viewModel.pairingState { return true }; return false },
             set: { if !$0 { viewModel.respondToPairing(accepted: false) } }
         )) {
             PairingDialogView(viewModel: viewModel)
+                .environmentObject(themeStore)
+        }
+        .sheet(isPresented: $showMoreSheet) {
+            CompactMoreSheet(
+                currentScreen: currentScreen,
+                onSelect: { screen in
+                    currentScreen = screen
+                    showMoreSheet = false
+                }
+            )
+            .environmentObject(themeStore)
         }
     }
 
-    private var drawerSwipeEnabled: Bool {
-        guard !isFullscreen, !showDrawer else { return false }
-        switch currentScreen {
-        case .remoteInput, .sideboat:
-            return false
-        case .main, .settings, .notifications, .clipboard, .media, .commands, .files:
-            return true
+    // MARK: - Fullscreen Stream
+
+    private var fullscreenStreamView: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VideoDisplayView(videoPlugin: viewModel.videoPlugin)
+                .ignoresSafeArea()
+
+            if viewModel.touchInputOnStream {
+                FullscreenTouchOverlay(viewModel: viewModel, mode: streamInputMode)
+            }
+
+            FullscreenStreamControls(
+                videoPlugin: viewModel.videoPlugin,
+                latencyMs: viewModel.latencyMs,
+                touchInputEnabled: viewModel.touchInputOnStream,
+                inputMode: $streamInputMode,
+                onExit: { isFullscreen = false }
+            )
+        }
+        .ignoresSafeArea()
+        .statusBarHidden(true)
+    }
+
+    // MARK: - iPadOS Split Workspace (horizontalSizeClass == .regular)
+
+    private var ipadWorkspace: some View {
+        let p = themeStore.palette
+        return HStack(spacing: 0) {
+            AnchorSidebar(
+                viewModel: viewModel,
+                currentScreen: currentScreen,
+                onSelect: { currentScreen = $0 }
+            )
+            .frame(width: 232)
+
+            Rectangle()
+                .fill(p.border)
+                .frame(width: 1)
+                .ignoresSafeArea(edges: .vertical)
+
+            VStack(spacing: 0) {
+                if currentScreen != .sideboat {
+                    workspaceTopBar
+                }
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(p.bg)
         }
     }
+
+    private var workspaceTopBar: some View {
+        let p = themeStore.palette
+        return HStack(spacing: 12) {
+            Text(currentScreen.title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+
+            Spacer()
+
+            Text(isConnected ? (viewModel.connectionState.host.isEmpty ? "Connected" : viewModel.connectionState.host) : "Offline")
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(isConnected ? p.connected : p.textFaint)
+        }
+        .padding(.horizontal, 24)
+        .frame(height: 48)
+        .background(p.bg)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
+    }
+
+    // MARK: - Compact Workspace (iPhone / Narrow Split View)
+
+    private var compactWorkspace: some View {
+        let p = themeStore.palette
+        return VStack(spacing: 0) {
+            if currentScreen != .sideboat {
+                compactTopBar
+            }
+
+            detailContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            CompactBottomBar(
+                currentScreen: currentScreen,
+                onSelect: { currentScreen = $0 },
+                onMore: { showMoreSheet = true }
+            )
+        }
+        .background(p.bg)
+    }
+
+    private var compactTopBar: some View {
+        let p = themeStore.palette
+        return HStack(spacing: 10) {
+            AnchorIcons.logo(size: 20)
+
+            Text(currentScreen == .main ? "Anchor" : currentScreen.title)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+
+            Spacer()
+
+            Text(isConnected ? "Connected" : "Offline")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(isConnected ? p.connected : p.textFaint)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 46)
+        .background(p.bg)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
+    }
+
+    // MARK: - Detail Screen Router
 
     @ViewBuilder
-    private var contentView: some View {
+    private var detailContent: some View {
         switch currentScreen {
         case .main:
             MainScreen(
                 viewModel: viewModel,
-                onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } },
-                onFullscreen: { isFullscreen = true },
-                onSideboat: { currentScreen = .sideboat }
+                onOpenSideboat: { currentScreen = .sideboat }
             )
-        case .settings:
-            ScreenWithTopBar(title: "Settings", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                SettingsView(viewModel: viewModel)
-            }
-        case .notifications:
-            ScreenWithTopBar(title: "Notifications", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                NotificationsView(notificationPlugin: viewModel.notificationPlugin)
-            }
-        case .remoteInput:
-            ScreenWithTopBar(title: "Remote Input", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                TouchpadView(
-                    inputPlugin: viewModel.inputPlugin,
-                    videoPlugin: viewModel.videoPlugin,
-                    sensitivity: viewModel.touchpadSensitivity
-                )
-            }
         case .sideboat:
             SideboatScreen(
                 viewModel: viewModel,
-                onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } },
-                onFullscreen: { isFullscreen = true }
+                inputMode: $streamInputMode,
+                onFullscreen: { isFullscreen = true },
+                onGoToDevices: { currentScreen = .main }
+            )
+        case .remoteInput:
+            TouchpadView(
+                inputPlugin: viewModel.inputPlugin,
+                videoPlugin: viewModel.videoPlugin,
+                sensitivity: viewModel.touchpadSensitivity
             )
         case .clipboard:
-            ScreenWithTopBar(title: "Clipboard", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                ClipboardView(clipboardPlugin: viewModel.clipboardPlugin)
-            }
+            ClipboardView(clipboardPlugin: viewModel.clipboardPlugin)
         case .media:
-            ScreenWithTopBar(title: "Media", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                MediaView(mediaPlugin: viewModel.mediaPlugin)
-            }
-        case .commands:
-            ScreenWithTopBar(title: "Commands", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                CommandsView(commandsPlugin: viewModel.commandsPlugin)
-            }
+            MediaView(mediaPlugin: viewModel.mediaPlugin)
         case .files:
-            ScreenWithTopBar(title: "Files", onMenu: { withAnimation(.easeOut(duration: 0.2)) { showDrawer = true } }) {
-                FilesView(filesPlugin: viewModel.filesPlugin)
+            FilesView(filesPlugin: viewModel.filesPlugin)
+        case .notifications:
+            NotificationsView(notificationPlugin: viewModel.notificationPlugin)
+        case .commands:
+            CommandsView(commandsPlugin: viewModel.commandsPlugin)
+        case .themes:
+            ThemesView(isConnected: isConnected)
+        case .settings:
+            SettingsView(viewModel: viewModel)
+        }
+    }
+}
+
+// MARK: - iPad Left Sidebar
+
+private struct AnchorSidebar: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @ObservedObject var viewModel: MainViewModel
+    let currentScreen: Screen
+    let onSelect: (Screen) -> Void
+
+    private var isConnected: Bool { viewModel.connectionState.status == .connected }
+
+    var body: some View {
+        let p = themeStore.palette
+        VStack(alignment: .leading, spacing: 0) {
+            // Brand header
+            HStack(spacing: 10) {
+                AnchorSpinningLogo(size: 24)
+                Text("Anchor")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 48)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(p.border).frame(height: 1)
+            }
+
+            // Connection status summary card
+            Button {
+                onSelect(.main)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isConnected ? (viewModel.connectionState.host.isEmpty ? "Desktop" : viewModel.connectionState.host) : "No desktop")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                        .lineLimit(1)
+                    Text(isConnected ? "Connected" : (viewModel.connectionState.status == .connecting ? "Connecting…" : "Tap to connect"))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(isConnected ? p.connected : p.textFaint)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.surface)
+                .overlay {
+                    Rectangle()
+                        .stroke(isConnected ? p.connected : p.border, lineWidth: 1)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(12)
+
+            // Navigation items
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Screen.allCases) { screen in
+                        SidebarNavItem(
+                            screen: screen,
+                            isActive: currentScreen == screen
+                        ) {
+                            onSelect(screen)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Spacer(minLength: 0)
+
+            // Footer
+            VStack(alignment: .leading, spacing: 2) {
+                Text(UIDevice.current.name)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(p.textFaint)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .top) {
+                Rectangle().fill(p.border).frame(height: 1)
+            }
+        }
+        .background(p.bg)
+    }
+}
+
+private struct SidebarNavItem: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    let screen: Screen
+    let isActive: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let p = themeStore.palette
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(isActive ? p.accent : Color.clear)
+                    .frame(width: 2)
+
+                navIcon
+                    .frame(width: 16, height: 16)
+                    .foregroundStyle(isActive ? p.accent : p.textFaint)
+
+                Text(screen.title)
+                    .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(isActive ? p.textPrimary : p.textSecondary)
+
+                Spacer()
+            }
+            .padding(.trailing, 14)
+            .frame(height: 36)
+            .background(isActive ? p.surface : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var navIcon: some View {
+        if screen.usesBrandLogo {
+            AnchorIcons.logo(size: 16)
+        } else {
+            AnchorIcons.symbol(screen.systemIcon, size: 14)
+        }
+    }
+}
+
+// MARK: - Compact Bottom Bar & More Sheet
+
+private struct CompactBottomBar: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    let currentScreen: Screen
+    let onSelect: (Screen) -> Void
+    let onMore: () -> Void
+
+    private let primaryTabs: [Screen] = [.main, .sideboat, .remoteInput, .clipboard]
+
+    private var isMoreActive: Bool {
+        !primaryTabs.contains(currentScreen)
+    }
+
+    var body: some View {
+        let p = themeStore.palette
+        HStack(spacing: 0) {
+            ForEach(primaryTabs) { tab in
+                compactTabButton(
+                    title: tab.title,
+                    usesBrandLogo: tab.usesBrandLogo,
+                    systemIcon: tab.systemIcon,
+                    isActive: currentScreen == tab
+                ) {
+                    onSelect(tab)
+                }
+            }
+
+            compactTabButton(
+                title: "More",
+                usesBrandLogo: false,
+                systemIcon: AnchorIcons.more,
+                isActive: isMoreActive,
+                action: onMore
+            )
+        }
+        .frame(height: 54)
+        .background(p.surface)
+        .overlay(alignment: .top) {
+            Rectangle().fill(p.border).frame(height: 1)
+        }
+    }
+
+    private func compactTabButton(
+        title: String,
+        usesBrandLogo: Bool,
+        systemIcon: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let p = themeStore.palette
+        return Button(action: action) {
+            VStack(spacing: 4) {
+                Rectangle()
+                    .fill(isActive ? p.accent : Color.clear)
+                    .frame(height: 2)
+
+                Spacer(minLength: 2)
+
+                Group {
+                    if usesBrandLogo {
+                        AnchorIcons.logo(size: 17)
+                    } else {
+                        AnchorIcons.symbol(systemIcon, size: 15)
+                    }
+                }
+                .foregroundStyle(isActive ? p.accent : p.textFaint)
+
+                Text(title)
+                    .font(.system(size: 10, weight: isActive ? .semibold : .regular))
+                    .foregroundStyle(isActive ? p.textPrimary : p.textFaint)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct CompactMoreSheet: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    let currentScreen: Screen
+    let onSelect: (Screen) -> Void
+
+    private let moreScreens: [Screen] = [.media, .files, .notifications, .commands, .themes, .settings]
+
+    var body: some View {
+        let p = themeStore.palette
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("More")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+
+            AnchorDivider()
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    ForEach(moreScreens) { screen in
+                        SidebarNavItem(
+                            screen: screen,
+                            isActive: currentScreen == screen
+                        ) {
+                            onSelect(screen)
+                        }
+                        AnchorDivider()
+                    }
+                }
+            }
+        }
+        .background(p.bg)
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Devices / Overview Screen
+
+struct MainScreen: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject var viewModel: MainViewModel
+    let onOpenSideboat: () -> Void
+
+    private var isRegular: Bool { horizontalSizeClass == .regular }
+    private var isConnected: Bool { viewModel.connectionState.status == .connected }
+
+    var body: some View {
+        let p = themeStore.palette
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                connectionSection
+                pairedDevicesSection
+                quickSettingsSection
+            }
+            .padding(isRegular ? 24 : 16)
+            .frame(maxWidth: 880, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.bg)
+    }
+
+    private var connectionSection: some View {
+        let p = themeStore.palette
+        return VStack(alignment: .leading, spacing: 8) {
+            AnchorSectionHeader("Active Connection")
+
+            if isConnected {
+                AnchorCard(isConnected: true, padding: 16) {
+                    if isRegular {
+                        HStack(spacing: 14) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(viewModel.connectionState.host.isEmpty ? "Desktop" : viewModel.connectionState.host)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(p.textPrimary)
+                                Text(connectedMetaText)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.textFaint)
+                            }
+                            Spacer()
+                            AnchorPrimaryButton(title: "Open Sideboat") {
+                                onOpenSideboat()
+                            }
+                            AnchorSecondaryButton(title: "Disconnect", destructive: true) {
+                                viewModel.disconnect()
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(viewModel.connectionState.host.isEmpty ? "Desktop" : viewModel.connectionState.host)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(p.textPrimary)
+                                Text(connectedMetaText)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(p.textFaint)
+                            }
+                            HStack(spacing: 8) {
+                                AnchorPrimaryButton(title: "Open Sideboat", fullWidth: true) {
+                                    onOpenSideboat()
+                                }
+                                AnchorSecondaryButton(title: "Disconnect", destructive: true, fullWidth: true) {
+                                    viewModel.disconnect()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                AnchorCard(padding: 16) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Connect to Desktop")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+
+                        if isRegular {
+                            HStack(spacing: 10) {
+                                desktopIpField
+                                AnchorPrimaryButton(
+                                    title: viewModel.connectionState.status == .connecting ? "Connecting…" : "Connect",
+                                    isDisabled: viewModel.connectionState.status == .connecting || viewModel.desktopIp.isEmpty
+                                ) {
+                                    viewModel.connectToIp(viewModel.desktopIp)
+                                }
+                            }
+                        } else {
+                            VStack(spacing: 10) {
+                                desktopIpField
+                                AnchorPrimaryButton(
+                                    title: viewModel.connectionState.status == .connecting ? "Connecting…" : "Connect",
+                                    fullWidth: true,
+                                    isDisabled: viewModel.connectionState.status == .connecting || viewModel.desktopIp.isEmpty
+                                ) {
+                                    viewModel.connectToIp(viewModel.desktopIp)
+                                }
+                            }
+                        }
+
+                        if let error = viewModel.connectionState.error {
+                            Text(error)
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.danger)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var desktopIpField: some View {
+        let p = themeStore.palette
+        return TextField("Desktop IP address", text: $viewModel.desktopIp)
+            .textFieldStyle(.plain)
+            .autocorrectionDisabled()
+            .textInputAutocapitalization(.never)
+            .font(.system(size: 13.5, design: .monospaced))
+            .foregroundStyle(p.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(p.bg)
+            .overlay {
+                Rectangle().stroke(p.border, lineWidth: 1)
+            }
+    }
+
+    private var connectedMetaText: String {
+        var parts = ["Connected"]
+        if viewModel.videoPlugin.isReceiving, viewModel.videoPlugin.fps > 0 {
+            parts.append("\(viewModel.videoPlugin.fps) FPS")
+        }
+        if viewModel.latencyMs > 0 {
+            parts.append("\(viewModel.latencyMs) ms")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var pairedDevicesSection: some View {
+        let p = themeStore.palette
+        return VStack(alignment: .leading, spacing: 8) {
+            AnchorSectionHeader("Paired Devices")
+            if viewModel.pairedDevices.isEmpty {
+                AnchorCard(padding: 14) {
+                    Text("No paired devices yet. Enter your desktop's IP above to pair.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(p.textFaint)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(viewModel.pairedDevices) { device in
+                        AnchorCard(isConnected: device.isOnline, padding: 14) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(device.deviceName)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(p.textPrimary)
+                                    Text(
+                                        device.isOnline
+                                            ? "Connected"
+                                            : (device.lastKnownIp ?? "Offline")
+                                    )
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .foregroundStyle(device.isOnline ? p.connected : p.textFaint)
+                                }
+                                Spacer()
+                                if device.isOnline {
+                                    AnchorSecondaryButton(title: "Open") {
+                                        onOpenSideboat()
+                                    }
+                                    AnchorSecondaryButton(title: "Disconnect") {
+                                        viewModel.disconnect()
+                                    }
+                                } else if let ip = device.lastKnownIp, !ip.isEmpty {
+                                    AnchorPrimaryButton(title: "Connect") {
+                                        viewModel.connectToIp(ip)
+                                    }
+                                }
+                                AnchorSecondaryButton(title: "Unpair", destructive: true) {
+                                    viewModel.unpairDevice(device.deviceId)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var quickSettingsSection: some View {
+        let p = themeStore.palette
+        return VStack(alignment: .leading, spacing: 8) {
+            AnchorSectionHeader("Display Input")
+            AnchorCard(padding: 14) {
+                Toggle(isOn: $viewModel.touchInputOnStream) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Touch input on stream")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(p.textPrimary)
+                        Text("Control desktop pointer with touch, Apple Pencil, or trackpad on Sideboat.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textFaint)
+                    }
+                }
+                .tint(p.accent)
             }
         }
     }
 }
 
+// MARK: - Sideboat Screen (Low-Latency Display Surface)
+
+struct SideboatScreen: View {
+    @ObservedObject var viewModel: MainViewModel
+    @Binding var inputMode: StreamInputMode
+    let onFullscreen: () -> Void
+    let onGoToDevices: () -> Void
+
+    var body: some View {
+        SideboatStreamSurface(
+            viewModel: viewModel,
+            videoPlugin: viewModel.videoPlugin,
+            connectionStatus: viewModel.connectionState.status,
+            latencyMs: viewModel.latencyMs,
+            inputMode: $inputMode,
+            onFullscreen: onFullscreen,
+            onGoToDevices: onGoToDevices
+        )
+        .onAppear {
+            viewModel.ensureAutoConnect()
+        }
+    }
+}
+
+private struct SideboatStreamSurface: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    let viewModel: MainViewModel
+    @ObservedObject var videoPlugin: VideoPlugin
+    let connectionStatus: ConnectionStatus
+    let latencyMs: Int
+    @Binding var inputMode: StreamInputMode
+    let onFullscreen: () -> Void
+    let onGoToDevices: () -> Void
+
+    private var isConnected: Bool { connectionStatus == .connected }
+
+    var body: some View {
+        let p = themeStore.palette
+        VStack(spacing: 0) {
+            header
+
+            AnchorDivider()
+
+            ZStack {
+                Color.black
+
+                VideoDisplayView(videoPlugin: videoPlugin)
+
+                if videoPlugin.isReceiving && viewModel.touchInputOnStream {
+                    FullscreenTouchOverlay(viewModel: viewModel, mode: inputMode)
+                }
+
+                if !videoPlugin.isReceiving {
+                    SideboatWaitingView(
+                        isConnected: isConnected,
+                        onStartStream: { videoPlugin.startStream() },
+                        onGoToDevices: onGoToDevices
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(p.bg)
+    }
+
+    private var header: some View {
+        let p = themeStore.palette
+        return HStack(spacing: 10) {
+            Text("Sideboat")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+
+            if !videoPlugin.availableOutputs.isEmpty {
+                StreamOutputPicker(videoPlugin: videoPlugin, compact: false)
+            }
+
+            Spacer(minLength: 8)
+
+            if videoPlugin.isReceiving {
+                StreamMetrics(videoPlugin: videoPlugin, latencyMs: latencyMs)
+
+                if viewModel.touchInputOnStream {
+                    StreamInputModePicker(inputMode: $inputMode)
+                }
+
+                AnchorSecondaryButton(title: "Stop", destructive: true) {
+                    videoPlugin.stopStream()
+                }
+
+                AnchorSecondaryButton(title: "Fullscreen", systemImage: AnchorIcons.fullscreen) {
+                    onFullscreen()
+                }
+            } else if isConnected {
+                AnchorPrimaryButton(title: "Start", systemImage: AnchorIcons.play) {
+                    videoPlugin.startStream()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+        .background(p.bg)
+    }
+}
+
 private struct FullscreenStreamControls: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var videoPlugin: VideoPlugin
     let latencyMs: Int
     let touchInputEnabled: Bool
@@ -201,19 +863,20 @@ private struct FullscreenStreamControls: View {
     let onExit: () -> Void
 
     var body: some View {
+        let p = themeStore.palette
         VStack(spacing: 0) {
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 Button(action: onExit) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 44, height: 44)
-                        .background(Color.black.opacity(0.44))
+                    AnchorIcons.symbol(AnchorIcons.close, size: 13)
+                        .foregroundStyle(p.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(p.bg.opacity(0.88))
                         .overlay {
-                            Rectangle().stroke(Color.white.opacity(0.14), lineWidth: 1)
+                            Rectangle().stroke(p.border, lineWidth: 1)
                         }
                         .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
 
                 if videoPlugin.availableOutputs.count > 1 {
                     StreamOutputPicker(videoPlugin: videoPlugin, compact: true)
@@ -223,11 +886,11 @@ private struct FullscreenStreamControls: View {
 
                 if videoPlugin.isReceiving, videoPlugin.fps > 0 {
                     StreamMetrics(videoPlugin: videoPlugin, latencyMs: latencyMs)
-                        .padding(.horizontal, 8)
-                        .frame(height: 36)
-                        .background(Color.black.opacity(0.44))
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(p.bg.opacity(0.88))
                         .overlay {
-                            Rectangle().stroke(Color.white.opacity(0.14), lineWidth: 1)
+                            Rectangle().stroke(p.border, lineWidth: 1)
                         }
                 }
 
@@ -235,9 +898,8 @@ private struct FullscreenStreamControls: View {
                     StreamInputModePicker(inputMode: $inputMode)
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.top, 16)
-            .padding(.bottom, 8)
 
             Spacer()
         }
@@ -245,34 +907,35 @@ private struct FullscreenStreamControls: View {
 }
 
 private struct StreamInputModePicker: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @Binding var inputMode: StreamInputMode
 
     var body: some View {
+        let p = themeStore.palette
         Menu {
             ForEach(StreamInputMode.allCases, id: \.self) { mode in
                 Button {
                     inputMode = mode
                 } label: {
                     if inputMode == mode {
-                        Label(mode.rawValue, systemImage: "checkmark")
+                        Label(mode.rawValue, systemImage: AnchorIcons.checkmark)
                     } else {
                         Text(mode.rawValue)
                     }
                 }
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Text(inputMode.rawValue)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                AnchorIcons.symbol(AnchorIcons.chevronDown, size: 9)
             }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundColor(.white.opacity(0.78))
-            .padding(.horizontal, 8)
-            .frame(height: 30)
-            .background(Color.black.opacity(0.44))
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(p.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(p.bg.opacity(0.92))
             .overlay {
-                Rectangle().stroke(Color.white.opacity(0.14), lineWidth: 1)
+                Rectangle().stroke(p.border, lineWidth: 1)
             }
             .contentShape(Rectangle())
         }
@@ -280,428 +943,44 @@ private struct StreamInputModePicker: View {
     }
 }
 
-// MARK: - Top bar wrapper
-
-struct ScreenWithTopBar<Content: View>: View {
-    let title: String
-    let onMenu: () -> Void
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button(action: onMenu) {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 20))
-                        .foregroundColor(.anchorGray)
-                }
-                .padding(.leading, 16)
-                Text(title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.offWhite)
-                    .padding(.leading, 12)
-                Spacer()
-            }
-            .padding(.top, 52)
-            .padding(.bottom, 12)
-            .background(Color.charcoalBlack)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
-            }
-
-            content
-        }
-        .background(Color.charcoalBlack)
-        .ignoresSafeArea(edges: .top)
-    }
-}
-
-// MARK: - Main screen (two-column dashboard)
-
-struct MainScreen: View {
-    @ObservedObject var viewModel: MainViewModel
-    let onMenu: () -> Void
-    let onFullscreen: () -> Void
-    let onSideboat: () -> Void
-
-    var isConnected: Bool { viewModel.connectionState.status == .connected }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Top bar
-            HStack {
-                Button(action: onMenu) {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.system(size: 20))
-                        .foregroundColor(.anchorGray)
-                }
-                .padding(.leading, 16)
-
-                Text("Anchor")
-                    .font(.system(size: 20, weight: .bold))
-                    .foregroundColor(.offWhite)
-                    .padding(.leading, 8)
-
-                Spacer()
-            }
-            .padding(.top, 52)
-            .padding(.bottom, 12)
-
-            // Two-column layout
-            HStack(alignment: .top, spacing: 16) {
-                // Left: Connection
-                VStack(spacing: 16) {
-                    // Anchor logo header
-                    ZStack(alignment: .topTrailing) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Connection")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundColor(.offWhite)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
-                        .padding(.bottom, 8)
-                        .background(
-                            LinearGradient(colors: [.deepOcean, .charcoalBlack], startPoint: .top, endPoint: .bottom)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                        // Swinging anchor logo
-                        SwingingAnchorLogo()
-                            .padding(.trailing, 12)
-                            .padding(.top, 8)
-                    }
-
-                    if isConnected {
-                        // Connected card
-                        HStack(spacing: 12) {
-                            RoundedRectangle(cornerRadius: 10)
-                                .fill(Color.deepOcean)
-                                .frame(width: 38, height: 38)
-                                .overlay(
-                                    Image("MaterialComputer")
-                                        .renderingMode(.template)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 20, height: 20)
-                                        .foregroundColor(.white)
-                                )
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(viewModel.connectionState.host.isEmpty ? "Desktop" : viewModel.connectionState.host)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundColor(.offWhite)
-                                Text("Connected")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.anchorGray)
-                            }
-                            Spacer()
-                            Button("Disconnect", role: .destructive) { viewModel.disconnect() }
-                                .font(.system(size: 12, weight: .medium))
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                        .padding(14)
-                        .background(Color.darkGray.opacity(0.4))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    } else {
-                        // Connect form
-                        VStack(spacing: 12) {
-                            TextField("Desktop IP", text: $viewModel.desktopIp)
-                                .textFieldStyle(.roundedBorder)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                            Button {
-                                viewModel.connectToIp(viewModel.desktopIp)
-                            } label: {
-                                Text(viewModel.connectionState.status == .connecting ? "Connecting..." : "Connect")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.connectionState.status == .connecting)
-
-                        }
-                        .padding(14)
-                        .background(Color.darkGray.opacity(0.4))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-
-                // Right: Dashboard
-                VStack(spacing: 16) {
-                    Button(action: onSideboat) {
-                        HStack(spacing: 14) {
-                            RoundedRectangle(cornerRadius: 12)
-                                .fill(Color.anchorBlue40.opacity(0.15))
-                                .frame(width: 42, height: 42)
-                                .overlay(
-                                    Image("AndroidSailboat")
-                                        .renderingMode(.template)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 20, height: 20)
-                                        .foregroundColor(.anchorBlue40)
-                                )
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Sideboat")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(.offWhite)
-                                Text(viewModel.videoPlugin.isReceiving ? "Open the live stream" : "Open the stream view")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.mediumGray)
-                            }
-
-                            Spacer()
-
-                            StreamMetrics(
-                                videoPlugin: viewModel.videoPlugin,
-                                latencyMs: viewModel.latencyMs
-                            )
-
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.anchorGray)
-                        }
-                        .padding(14)
-                        .background(Color.darkGray.opacity(0.4))
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                    }
-
-
-                    // Recent devices
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Paired Devices")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.anchorGray)
-
-                        if viewModel.pairedDevices.isEmpty {
-                            Text("No devices paired yet")
-                                .font(.system(size: 12))
-                                .foregroundColor(.mediumGray)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(viewModel.pairedDevices) { device in
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(device.deviceName)
-                                            .font(.system(size: 13))
-                                            .foregroundColor(.offWhite)
-                                        if let ip = device.lastKnownIp, !ip.isEmpty {
-                                            Text(ip)
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.mediumGray)
-                                        }
-                                    }
-                                    Spacer()
-                                    if !device.isOnline, let ip = device.lastKnownIp, !ip.isEmpty {
-                                        Button("Connect") {
-                                            viewModel.connectToIp(ip)
-                                        }
-                                        .font(.system(size: 11))
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .background(Color.darkGray.opacity(0.4))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                    // Stream status and quick setting share one compact row.
-                    HStack(spacing: 12) {
-                        Text("Touch on stream")
-                            .font(.system(size: 13))
-                            .foregroundColor(.offWhite)
-
-                        Spacer()
-
-                        Toggle("", isOn: $viewModel.touchInputOnStream)
-                            .labelsHidden()
-                            .scaleEffect(0.8)
-                    }
-                    .padding(14)
-                    .background(Color.darkGray.opacity(0.4))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .padding(.horizontal, 16)
-        }
-        .background(Color.charcoalBlack)
-        .ignoresSafeArea(edges: .top)
-    }
-}
-
-// MARK: - Sideboat screen (video stream)
-
-struct SideboatScreen: View {
-    @ObservedObject var viewModel: MainViewModel
-    let onMenu: () -> Void
-    let onFullscreen: () -> Void
-
-    var body: some View {
-        SideboatStreamSurface(
-            videoPlugin: viewModel.videoPlugin,
-            connectionStatus: viewModel.connectionState.status,
-            latencyMs: viewModel.latencyMs,
-            onMenu: onMenu,
-            onFullscreen: onFullscreen
-        )
-        .ignoresSafeArea(edges: .top)
-        .onAppear {
-            viewModel.ensureAutoConnect()
-        }
-    }
-}
-
-/// Owns observation of the video plugin so frame state and FPS updates redraw the
-/// stream UI independently of unrelated MainViewModel changes.
-private struct SideboatStreamSurface: View {
-    @ObservedObject var videoPlugin: VideoPlugin
-    let connectionStatus: ConnectionStatus
-    let latencyMs: Int
-    let onMenu: () -> Void
-    let onFullscreen: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            header
-
-            Rectangle()
-                .fill(Color.white.opacity(0.09))
-                .frame(height: 1)
-
-            ZStack {
-                Color.black
-
-                VideoDisplayView(videoPlugin: videoPlugin)
-
-                if !videoPlugin.isReceiving {
-                    streamPlaceholder
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if connectionStatus == .connected, videoPlugin.isReceiving {
-                    onFullscreen()
-                }
-            }
-        }
-        .background(Color.charcoalBlack)
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Button(action: onMenu) {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Sideboat")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.white)
-                if videoPlugin.availableOutputs.count > 1 {
-                    StreamOutputPicker(videoPlugin: videoPlugin, compact: false)
-                } else {
-                    Text(videoPlugin.availableOutputs.first?.name ?? "Desktop display")
-                        .font(.system(size: 10))
-                        .foregroundColor(.white.opacity(0.46))
-                }
-            }
-
-            Spacer(minLength: 8)
-
-            if videoPlugin.isReceiving {
-                StreamMetrics(videoPlugin: videoPlugin, latencyMs: latencyMs)
-            }
-
-            Button(action: onFullscreen) {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(videoPlugin.isReceiving ? .white : .white.opacity(0.35))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .disabled(!videoPlugin.isReceiving)
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 48)
-        .padding(.bottom, 8)
-        .background(Color.charcoalBlack)
-    }
-
-    @ViewBuilder
-    private var streamPlaceholder: some View {
-        if connectionStatus == .connected {
-            VStack(spacing: 10) {
-                ProgressView()
-                    .tint(.white.opacity(0.7))
-                Text("Waiting for desktop video")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.white.opacity(0.7))
-            }
-        } else {
-            VStack(spacing: 10) {
-                Image(systemName: "display")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundColor(.white.opacity(0.38))
-                Text("Connect to a desktop to start Sideboat")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.white.opacity(0.58))
-            }
-        }
-    }
-}
-
 private struct StreamOutputPicker: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var videoPlugin: VideoPlugin
     let compact: Bool
     @State private var isPresentingOutputPicker = false
 
     private var selectedName: String {
         videoPlugin.availableOutputs.first(where: { $0.id == videoPlugin.selectedOutputID })?.name
-            ?? "Choose screen"
+            ?? videoPlugin.availableOutputs.first?.name
+            ?? "Choose display"
     }
 
     var body: some View {
+        let p = themeStore.palette
         Button {
             isPresentingOutputPicker = true
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "display")
+            HStack(spacing: 5) {
+                AnchorIcons.symbol(AnchorIcons.monitor, size: 12)
                 if !compact {
-                    Text(selectedName)
-                        .lineLimit(1)
+                    Text(selectedName).lineLimit(1)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                AnchorIcons.symbol(AnchorIcons.chevronDown, size: 9)
             }
-            .font(.system(size: compact ? 11 : 10, weight: .medium))
-            .foregroundColor(.white.opacity(compact ? 0.86 : 0.72))
-            .frame(minWidth: 44, minHeight: 36, alignment: .leading)
-            .padding(.horizontal, compact ? 8 : 6)
-            .background(Color.black.opacity(compact ? 0.44 : 0.18))
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(p.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(p.bg.opacity(0.92))
             .overlay {
-                Rectangle().stroke(Color.white.opacity(compact ? 0.16 : 0.10), lineWidth: 1)
+                Rectangle().stroke(p.border, lineWidth: 1)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Stream screen, \(selectedName)")
+        .accessibilityLabel("Stream display, \(selectedName)")
         .confirmationDialog(
-            "Choose screen",
+            "Choose display",
             isPresented: $isPresentingOutputPicker,
             titleVisibility: .visible
         ) {
@@ -710,7 +989,7 @@ private struct StreamOutputPicker: View {
                     videoPlugin.selectOutput(output.id)
                 } label: {
                     if output.id == videoPlugin.selectedOutputID {
-                        Label(output.name, systemImage: "checkmark")
+                        Label(output.name, systemImage: AnchorIcons.checkmark)
                     } else {
                         Text(output.name)
                     }
@@ -721,70 +1000,30 @@ private struct StreamOutputPicker: View {
 }
 
 private struct StreamMetrics: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var videoPlugin: VideoPlugin
     let latencyMs: Int
 
     var body: some View {
+        let p = themeStore.palette
         Group {
             if videoPlugin.isReceiving, videoPlugin.fps > 0 {
                 HStack(spacing: 6) {
                     Text("\(videoPlugin.fps) FPS")
                     if latencyMs > 0 {
                         Text("·")
-                            .foregroundColor(.white.opacity(0.3))
+                            .foregroundStyle(p.textFaint)
                         Text("\(latencyMs) ms")
                     }
                 }
             }
         }
-        .font(.system(size: 11, weight: .medium, design: .monospaced))
-        .foregroundColor(.white.opacity(0.68))
+        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+        .foregroundStyle(p.textMuted)
     }
 }
 
-// MARK: - Components
-
-struct SwingingAnchorLogo: View {
-    let animateOnAppear: Bool
-    @State private var rotation = 0.0
-    @State private var isSwinging = false
-    @State private var swingTask: Task<Void, Never>?
-
-    init(animateOnAppear: Bool = false) {
-        self.animateOnAppear = animateOnAppear
-    }
-
-    var body: some View {
-        Image("AnchorLogo")
-            .resizable()
-            .aspectRatio(contentMode: .fit)
-            .frame(width: 50, height: 50)
-            .opacity(0.15)
-            .rotationEffect(.degrees(rotation), anchor: UnitPoint(x: 0.25, y: 0.13))
-            .contentShape(Rectangle())
-            .onTapGesture { swing() }
-            .onAppear { if animateOnAppear { swing() } }
-            .onDisappear { swingTask?.cancel() }
-    }
-
-    private func swing() {
-        guard !isSwinging else { return }
-        isSwinging = true
-        swingTask = Task { @MainActor in
-            withAnimation(.easeInOut(duration: 0.16)) { rotation = 16 }
-            try? await Task.sleep(nanoseconds: 160_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.22)) { rotation = -10 }
-            try? await Task.sleep(nanoseconds: 220_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.2)) { rotation = 0 }
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            isSwinging = false
-        }
-    }
-}
-
-// MARK: - Fullscreen touch overlay
+// MARK: - Fullscreen Touch / Apple Pencil / Trackpad Overlay
 
 struct FullscreenTouchOverlay: UIViewRepresentable {
     let viewModel: MainViewModel
@@ -827,12 +1066,12 @@ class FullscreenTouchUIView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        installPencilHoverRecognizer()
+        installHoverRecognizers()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        installPencilHoverRecognizer()
+        installHoverRecognizers()
     }
 
     func updateMode(_ newMode: StreamInputMode) {
@@ -858,13 +1097,16 @@ class FullscreenTouchUIView: UIView {
         buttonIsDown = false
     }
 
-    private func installPencilHoverRecognizer() {
-        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
-        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+    private func installHoverRecognizers() {
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            NSNumber(value: UITouch.TouchType.indirectPointer.rawValue),
+        ]
         addGestureRecognizer(hover)
     }
 
-    @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         guard inputPlugin != nil, mode != .scroll, !touchInProgress else { return }
         if CACurrentMediaTime() < hoverSuppressedUntil {
             return
@@ -920,7 +1162,6 @@ class FullscreenTouchUIView: UIView {
         case .scroll:
             lastSentPoint = nil
             latestPoint = nil
-            break // just record start position
         case .draw:
             guard let (nx, ny) = mapToStream(pos) else {
                 ignoreCurrentTouch = true
@@ -932,7 +1173,6 @@ class FullscreenTouchUIView: UIView {
             sendMappedMotion(x: nx, y: ny)
             inputPlugin.sendButton(pressed: true)
             buttonIsDown = true
-            // TODO: forward pressure via tablet events when desktop supports it
         }
     }
 
@@ -955,10 +1195,8 @@ class FullscreenTouchUIView: UIView {
                 lastSentPoint = (nx, ny)
                 lastMotionSendTime = now
             }
-            // Long press → drag
             if !dragging && CACurrentMediaTime() - downTime > 0.3 {
                 dragging = true
-                NSLog("[anchor] [input] drag_start after_ms=%.0f", (CACurrentMediaTime() - downTime) * 1000)
                 inputPlugin.sendButton(pressed: true)
                 buttonIsDown = true
             }
@@ -989,7 +1227,6 @@ class FullscreenTouchUIView: UIView {
             return
         }
         if abs(latest.0 - lastSent.0) > streamTouchFlushEpsilon || abs(latest.1 - lastSent.1) > streamTouchFlushEpsilon {
-            NSLog("[anchor] [input] drag_end_flush x=%.3f y=%.3f", latest.0, latest.1)
             sendMappedMotion(x: latest.0, y: latest.1)
             lastSentPoint = latest
         }
@@ -1007,7 +1244,6 @@ class FullscreenTouchUIView: UIView {
         case .pointer:
             if dragging {
                 flushLatestPointIfNeeded()
-                NSLog("[anchor] [input] drag_end duration_ms=%.0f", elapsed * 1000)
                 releasePressedButton(reason: "drag_end")
             } else if elapsed < 0.2 {
                 inputPlugin.sendButton(pressed: true)
@@ -1046,212 +1282,24 @@ class FullscreenTouchUIView: UIView {
     }
 }
 
-
-// MARK: - Drawer
-
-struct DrawerView: View {
-    @ObservedObject var viewModel: MainViewModel
-    let currentScreen: Screen
-    let onNavigate: (Screen) -> Void
-
-    var isConnected: Bool { viewModel.connectionState.status == .connected }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header with swinging anchor
-            ZStack(alignment: .topTrailing) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Anchor")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundColor(.offWhite)
-                    Text(UIDevice.current.name)
-                        .font(.system(size: 12))
-                        .foregroundColor(.anchorGray)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 52)
-                .padding(.bottom, 20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                SwingingAnchorLogo(animateOnAppear: true)
-                    .padding(.trailing, 16)
-                    .padding(.top, 44)
-            }
-            .background(Color.charcoalBlack)
-
-            // Device card
-            DeviceCard(isConnected: isConnected, host: viewModel.connectionState.host)
-                .onTapGesture { onNavigate(.main) }
-                .padding(12)
-
-            SectionLabel("SYNC")
-            DrawerItem(icon: "MaterialNotifications", label: "Notifications", tint: .anchorGray) { onNavigate(.notifications) }
-            DrawerItem(icon: "AndroidClipboard", label: "Clipboard", tint: .anchorGray) { onNavigate(.clipboard) }
-            DrawerItem(icon: "MaterialMusicNote", label: "Media", tint: .anchorGray) { onNavigate(.media) }
-            DrawerItem(icon: "MaterialFolder", label: "Files", tint: .anchorGray) { onNavigate(.files) }
-
-            Divider().padding(.horizontal, 20).padding(.vertical, 4)
-
-            SectionLabel("CONTROL")
-            DrawerItem(icon: "AndroidMousePointer", label: "Remote Input", tint: .anchorGray) { onNavigate(.remoteInput) }
-            DrawerItem(icon: "MaterialTerminal", label: "Commands", tint: .anchorGray) { onNavigate(.commands) }
-            DrawerItem(icon: "AndroidSailboat", label: "Sideboat", tint: .anchorBlue40) { onNavigate(.sideboat) }
-
-            Divider().padding(.horizontal, 20).padding(.vertical, 4)
-
-            DrawerItem(icon: "MaterialSettings", label: "Settings", tint: .anchorGray) { onNavigate(.settings) }
-
-            Spacer()
-        }
-        .background(Color.charcoalBlack)
-    }
-}
-
-struct DeviceCard: View {
-    let isConnected: Bool
-    let host: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isConnected ? Color.deepOcean : Color.coralRed40.opacity(0.3))
-                .frame(width: 38, height: 38)
-                .overlay(
-                    Group {
-                        if isConnected {
-                            Image("MaterialComputer")
-                                .renderingMode(.template)
-                                .resizable()
-                                .scaledToFit()
-                        } else {
-                            Image(systemName: "questionmark.circle")
-                                .resizable()
-                                .scaledToFit()
-                        }
-                    }
-                        .frame(width: 20, height: 20)
-                        .foregroundColor(isConnected ? .white : .coralRed40)
-                )
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isConnected ? (host.isEmpty ? "Desktop" : host) : "No device")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(.offWhite)
-                Text(isConnected ? "Connected" : "Tap to connect")
-                    .font(.system(size: 11))
-                    .foregroundColor(isConnected ? .seaGreen40 : .coralRed40)
-            }
-            Spacer()
-        }
-        .padding(14)
-        .background(Color.darkGray.opacity(0.5))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-    }
-}
-
-struct SectionLabel: View {
-    let text: String
-    init(_ text: String) { self.text = text }
-    var body: some View {
-        Text(text)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundColor(.anchorGray)
-            .tracking(1.5)
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 6)
-    }
-}
-
-struct DrawerItem: View {
-    let icon: String
-    let label: String
-    let tint: Color
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 14) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(tint.opacity(0.15))
-                    .frame(width: 30, height: 30)
-                    .overlay(
-                        Image(icon)
-                            .renderingMode(.template)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 16, height: 16)
-                            .foregroundColor(tint)
-                    )
-                Text(label).font(.system(size: 14)).foregroundColor(.offWhite)
-                Spacer()
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-        }
-    }
-}
-
-// MARK: - Placeholder
-
-struct PlaceholderContent: View {
-    let title: String
-    let icon: String
-
-    var body: some View {
-        VStack(spacing: 16) {
-            Spacer()
-            Image(systemName: icon)
-                .font(.system(size: 48))
-                .foregroundColor(.anchorGray.opacity(0.5))
-            Text("Coming Soon")
-                .font(.title3)
-                .foregroundColor(.anchorGray)
-            Text("This feature is under development.")
-                .font(.subheadline)
-                .foregroundColor(.mediumGray)
-            Spacer()
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
 #if DEBUG
 struct MainTabView_Previews: PreviewProvider {
     static var previews: some View {
         Group {
-            MainScreen(
-                viewModel: .previewConnected(),
-                onMenu: {},
-                onFullscreen: {},
-                onSideboat: {}
-            )
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Main Connected")
+            MainTabView(viewModel: .previewConnected(), initialScreen: .main)
+                .environmentObject(ThemeStore.shared)
+                .preferredColorScheme(.dark)
+                .previewDisplayName("Workspace Connected")
 
-            MainScreen(
-                viewModel: .previewDisconnected(),
-                onMenu: {},
-                onFullscreen: {},
-                onSideboat: {}
-            )
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Main Disconnected")
+            MainTabView(viewModel: .previewDisconnected(), initialScreen: .main)
+                .environmentObject(ThemeStore.shared)
+                .preferredColorScheme(.dark)
+                .previewDisplayName("Workspace Disconnected")
 
-            DrawerView(
-                viewModel: .previewConnected(),
-                currentScreen: .clipboard,
-                onNavigate: { _ in }
-            )
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Drawer")
-
-            SideboatScreen(
-                viewModel: .previewConnected(),
-                onMenu: {},
-                onFullscreen: {}
-            )
-            .preferredColorScheme(.dark)
-            .previewDisplayName("Sideboat Streaming")
+            MainTabView(viewModel: .previewConnected(), initialScreen: .sideboat)
+                .environmentObject(ThemeStore.shared)
+                .preferredColorScheme(.dark)
+                .previewDisplayName("Sideboat")
         }
     }
 }

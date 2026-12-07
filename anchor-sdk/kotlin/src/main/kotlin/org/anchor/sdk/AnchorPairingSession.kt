@@ -3,15 +3,14 @@ package org.anchor.sdk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.anchor.sdk.v1.ControlEnvelope
+import org.anchor.sdk.v2.ControlEnvelope
 
 /** The only operations available during a pairing-only QUIC connection. */
 sealed interface PairingResolution {
     data class Approved(
         val transcriptHash: ByteArray,
-        /** The desktop pin returned after approval for direct-address enrollment. */
+        /** The peer's leaf certificate DER returned after approval for direct-address enrollment. */
         val approverCertificateDer: ByteArray,
-        val approverDeviceId: String,
     ) : PairingResolution
     data object Rejected : PairingResolution
 }
@@ -80,14 +79,12 @@ class AnchorPairingSession private constructor(
         private fun decodeResolution(envelope: ControlEnvelope): PairingResolution = when (envelope.bodyCase) {
             ControlEnvelope.BodyCase.PAIRING_APPROVE -> {
                 val approval = envelope.pairingApprove
-                if (approval.transcriptHash.size() != 32
-                    || approval.approverCertificateDer.isEmpty
-                    || approval.approverDeviceId.isBlank()
-                ) throw AnchorSessionException("pairing approval is missing trusted identity data")
+                if (approval.transcriptHash.size() != 32) {
+                    throw AnchorSessionException("pairing approval is missing valid transcript hash")
+                }
                 PairingResolution.Approved(
                     transcriptHash = approval.transcriptHash.toByteArray(),
                     approverCertificateDer = approval.approverCertificateDer.toByteArray(),
-                    approverDeviceId = approval.approverDeviceId,
                 )
             }
             ControlEnvelope.BodyCase.PAIRING_REJECT -> PairingResolution.Rejected

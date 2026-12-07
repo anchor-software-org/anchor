@@ -2,17 +2,17 @@
 
 use prost::Message;
 
-use crate::v1::{self, CapabilityAdvertisement, EndpointAdvertisement};
+use crate::v2::{self, CapabilityAdvertisement, EndpointAdvertisement};
 
 pub const ENDPOINT_ID: &str = "io.anchor.desktop";
 pub const CAPABILITY_NAME: &str = "org.anchor.notifications";
 pub const CAPABILITY_MAJOR: u32 = 1;
 pub const POSTED_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationPosted";
+    "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationPosted";
 pub const DISMISSED_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationDismissed";
+    "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationDismissed";
 pub const INVOKE_ACTION_TYPE_URL: &str =
-    "type.googleapis.com/anchor.v1.capabilities.notifications.NotificationInvokeAction";
+    "type.googleapis.com/anchor.v2.capabilities.notifications.NotificationInvokeAction";
 
 pub fn advertisement() -> CapabilityAdvertisement {
     CapabilityAdvertisement {
@@ -34,9 +34,9 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
     }
 }
 
-pub type NotificationPosted = v1::capabilities::notifications::NotificationPosted;
-pub type NotificationDismissed = v1::capabilities::notifications::NotificationDismissed;
-pub type NotificationInvokeAction = v1::capabilities::notifications::NotificationInvokeAction;
+pub type NotificationPosted = v2::capabilities::notifications::NotificationPosted;
+pub type NotificationDismissed = v2::capabilities::notifications::NotificationDismissed;
+pub type NotificationInvokeAction = v2::capabilities::notifications::NotificationInvokeAction;
 
 pub fn encode_posted(message: NotificationPosted) -> Vec<u8> {
     message.encode_to_vec()
@@ -65,6 +65,7 @@ mod tests {
             body: "World".into(),
             posted_at_unix_ms: 42,
             actions: vec![],
+            app_icon_png: vec![],
         };
         let decoded = decode_posted(&encode_posted(message.clone())).unwrap();
         assert_eq!(decoded, message);

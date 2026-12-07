@@ -96,7 +96,7 @@ public final class AnchorModernNetworkQuicTransport: AnchorNetworkQuicTransport,
             throw AnchorNetworkTransportError.invalidPort
         }
         let canStart = withState {
-            guard connection == nil else { return false }
+            guard self.connection == nil else { return false }
             self.verification = verification
             peerCertificate = Data()
             terminalError = nil
@@ -107,7 +107,7 @@ public final class AnchorModernNetworkQuicTransport: AnchorNetworkQuicTransport,
             throw AnchorNetworkTransportError.connectionFailed("could not load client identity")
         }
 
-        let quic = Network.QUIC(alpn: [AnchorV1.alpn])
+        let quic = Network.QUIC(alpn: [AnchorV2.alpn])
             .maxDatagramFrameSize(AnchorVideoFrameHeader.datagramBytes)
             .tls
             .localIdentity(identity)

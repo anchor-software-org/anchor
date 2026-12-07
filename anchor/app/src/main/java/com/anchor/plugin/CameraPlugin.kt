@@ -9,7 +9,6 @@ import android.media.MediaFormat
 import android.util.Log
 import android.util.Range
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -63,7 +62,6 @@ private const val DEFAULT_CAMERA_BITRATE = 2_000_000
  * For the encoded stream, frames arrive already rotated to the correct orientation by CameraX's
  * ImageAnalysis, and front-camera frames are NOT mirrored (desktop receives the true image).
  */
-@OptIn(ExperimentalCamera2Interop::class)
 class CameraPlugin(
     private val broker: MessageBroker,
     private val context: Context,
@@ -76,9 +74,6 @@ class CameraPlugin(
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming = _isStreaming.asStateFlow()
 
-    private val _isPreviewing = MutableStateFlow(false)
-    val isPreviewing = _isPreviewing.asStateFlow()
-
     private val _isSwitching = MutableStateFlow(false)
     val isSwitching = _isSwitching.asStateFlow()
 
@@ -88,10 +83,6 @@ class CameraPlugin(
     // Lens facing: CameraCharacteristics.LENS_FACING_BACK or _FRONT
     private val _selectedFacing = MutableStateFlow(CameraCharacteristics.LENS_FACING_BACK)
     val selectedFacing = _selectedFacing.asStateFlow()
-
-    /** Sensor mounting orientation (0/90/180/270) of the currently open camera. */
-    private val _sensorOrientation = MutableStateFlow(0)
-    val sensorOrientation = _sensorOrientation.asStateFlow()
 
     // Precedence: Android override > desktop push > default.
     // Once the user touches the Android slider, `userOverride = true` and the
@@ -393,7 +384,6 @@ class CameraPlugin(
                         }
                     }
                     lastPreviewView = null
-                    _isPreviewing.value = false
                 } else {
                     // Not streaming — safe to tear everything down.
                     tearDown()
@@ -442,8 +432,7 @@ class CameraPlugin(
             processFrameAsync(imageProxy)
         }
 
-        val camera = provider.bindToLifecycle(owner, cameraSelector, imageAnalysis)
-        _sensorOrientation.value = camera.cameraInfo.sensorRotationDegrees
+        this.cameraRef = provider.bindToLifecycle(owner, cameraSelector, imageAnalysis)
         // Save the ImageAnalysis ref so we can update targetRotation when device rotates
         this.imageAnalysisRef = imageAnalysis
         setupOrientationListener()
@@ -592,16 +581,11 @@ class CameraPlugin(
         try {
             val camera = provider.bindToLifecycle(owner, cameraSelector, preview, imageAnalysis)
 
-            // Extract sensor orientation from the camera info
-            val cameraInfo = camera.cameraInfo
-            _sensorOrientation.value = cameraInfo.sensorRotationDegrees
-
             // Save refs for later camera control + rotation updates
             this.cameraRef = camera
             this.imageAnalysisRef = imageAnalysis
 
-            _isPreviewing.value = true
-            Log.i(TAG, "CameraX bound: facing=${_selectedFacing.value}, sensor=${_sensorOrientation.value}, rotation=${getDisplayRotation()}")
+            Log.i(TAG, "CameraX bound: facing=${_selectedFacing.value}, sensor=${camera.cameraInfo.sensorRotationDegrees}, rotation=${getDisplayRotation()}")
             setupOrientationListener()
         } catch (e: Exception) {
             Log.e(TAG, "CameraX bindToLifecycle failed: ${e.message}")
@@ -852,7 +836,14 @@ class CameraPlugin(
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, _streamBitrate.value)
                 setInteger(MediaFormat.KEY_FRAME_RATE, _streamFps.value)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(
+                    MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                )
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
                 // Ensure input buffers are large enough for NV12 frames
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, encoderWidth * encoderHeight * 3 / 2)
                 if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -1048,7 +1039,6 @@ class CameraPlugin(
         imageAnalysisRef = null
         lastPreviewView = null
         lifecycleOwner = null
-        _isPreviewing.value = false
     }
 
 

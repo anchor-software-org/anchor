@@ -1,13 +1,13 @@
 # Maintainer: Anchor Software <devs@anchor-software.org>
 pkgname='anchor-desktop'
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="Wayland monitor extension and other functionality"
+pkgdesc="Wayland monitor extension and phone companion"
 arch=('x86_64')
 url="https://anchor-software.org"
 license=('GPL')
-depends=('wayland' 'webkit2gtk-4.1' 'ffmpeg' 'libdrm' 'mesa' 'gtk3' 'sqlite' 'xdotool' 'libappindicator-gtk3' 'gcc-libs' 'glibc')
-makedepends=('cargo' 'git' 'clang' 'pkg-config' 'cmake' 'perl' 'go')
+depends=('wayland' 'ffmpeg' 'libdrm' 'mesa' 'vulkan-icd-loader' 'libxkbcommon' 'libxkbcommon-x11' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'git' 'clang' 'pkg-config' 'cmake' 'protobuf')
 source=()
 options=(!lto)
 

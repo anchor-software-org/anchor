@@ -1,14 +1,14 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.capabilities.camera.CameraStatus
-import org.anchor.sdk.v1.capabilities.commands.CommandResult
-import org.anchor.sdk.v1.capabilities.media.MediaCommand
-import org.anchor.sdk.v1.capabilities.media.MediaCommandKind
-import org.anchor.sdk.v1.capabilities.media.MediaState
-import org.anchor.sdk.v1.capabilities.screen.ScreenOutput
-import org.anchor.sdk.v1.capabilities.screen.ScreenOutputList
-import org.anchor.sdk.v1.capabilities.screen.ScreenStatus
-import org.anchor.sdk.v1.capabilities.sms.SmsMessage
+import org.anchor.sdk.v2.capabilities.camera.CameraStatus
+import org.anchor.sdk.v2.capabilities.commands.CommandResult
+import org.anchor.sdk.v2.capabilities.media.MediaCommand
+import org.anchor.sdk.v2.capabilities.media.MediaCommandKind
+import org.anchor.sdk.v2.capabilities.media.MediaState
+import org.anchor.sdk.v2.capabilities.screen.ScreenOutput
+import org.anchor.sdk.v2.capabilities.screen.ScreenOutputList
+import org.anchor.sdk.v2.capabilities.screen.ScreenStatus
+import org.anchor.sdk.v2.capabilities.sms.SmsMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

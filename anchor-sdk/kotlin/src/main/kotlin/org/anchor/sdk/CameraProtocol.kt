@@ -1,11 +1,11 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.camera.CameraStatus
-import org.anchor.sdk.v1.capabilities.camera.CameraStop
-import org.anchor.sdk.v1.capabilities.camera.CameraStart
-import org.anchor.sdk.v1.capabilities.camera.CameraControl
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.camera.CameraStatus
+import org.anchor.sdk.v2.capabilities.camera.CameraStop
+import org.anchor.sdk.v2.capabilities.camera.CameraStart
+import org.anchor.sdk.v2.capabilities.camera.CameraControl
 
 /** Typed camera control/status records. Encoded frames remain datagrams. */
 object CameraProtocol {
@@ -35,13 +35,13 @@ object CameraProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.camera"
     const val CAPABILITY_MAJOR = 1
-    const val START_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStart"
-    const val STOP_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStop"
-    const val STATUS_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraStatus"
-    const val CODEC_CONFIG_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraCodecConfig"
-    const val KEYFRAME_NEEDED_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraKeyframeNeeded"
-    const val CONTROL_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraControl"
-    const val FRAME_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.camera.CameraFrame"
+    const val START_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStart"
+    const val STOP_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStop"
+    const val STATUS_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraStatus"
+    const val CODEC_CONFIG_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraCodecConfig"
+    const val KEYFRAME_NEEDED_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraKeyframeNeeded"
+    const val CONTROL_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraControl"
+    const val FRAME_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.camera.CameraFrame"
 
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME).setMajor(CAPABILITY_MAJOR)

@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Pairing request sheet — mirrors Android's PairingDialog.
+/// Pairing request sheet — sharp 0pt Nord Slate verification dialog.
 struct PairingDialogView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     @ObservedObject var viewModel: MainViewModel
 
     private var request: (deviceId: String, deviceName: String, deviceType: String, fingerprint: String)? {
@@ -12,86 +13,86 @@ struct PairingDialogView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    Image(systemName: "lock.shield")
-                        .font(.system(size: 40))
-                        .foregroundColor(.anchorSea)
+        let p = themeStore.palette
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    AnchorIcons.logo(size: 28)
 
-                    Text("Pairing Request")
-                        .font(.title3.bold())
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pairing Request")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                        Text("A desktop wants to pair with this device.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textFaint)
+                    }
+                    Spacer()
+                }
 
-                    Text("A new desktop wants to pair with this device.")
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                        .foregroundColor(.secondary)
+                AnchorDivider()
 
-                    if let req = request {
+                if let req = request {
+                    AnchorCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 10) {
-                            InfoRow(label: "Name", value: req.deviceName)
-                            InfoRow(label: "Type", value: req.deviceType)
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Fingerprint")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                            PairingInfoRow(label: "Name", value: req.deviceName)
+                            AnchorDivider()
+                            PairingInfoRow(label: "Type", value: req.deviceType)
+                            AnchorDivider()
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Verification Fingerprint")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(p.textFaint)
                                 Text(req.fingerprint)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .lineLimit(nil)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(p.textPrimary)
                                     .fixedSize(horizontal: false, vertical: true)
-                                    .padding(8)
+                                    .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(.secondarySystemBackground))
-                                    .cornerRadius(6)
+                                    .background(p.bg)
+                                    .overlay {
+                                        Rectangle().stroke(p.border, lineWidth: 1)
+                                    }
                             }
                         }
-                        .padding(12)
-                        .background(Color(.tertiarySystemBackground))
-                        .cornerRadius(12)
                     }
-
-                    Text("Verify this fingerprint matches what is shown on the desktop.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    HStack(spacing: 16) {
-                        Button {
-                            viewModel.respondToPairing(accepted: false)
-                        } label: {
-                            Text("Reject")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            viewModel.respondToPairing(accepted: true)
-                        } label: {
-                            Text("Accept")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .padding(.top, 4)
                 }
-                .padding()
+
+                Text("Verify this fingerprint matches what is shown on your desktop.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(p.textFaint)
+
+                HStack(spacing: 10) {
+                    AnchorSecondaryButton(title: "Reject", destructive: true, fullWidth: true) {
+                        viewModel.respondToPairing(accepted: false)
+                    }
+                    AnchorPrimaryButton(title: "Accept", fullWidth: true) {
+                        viewModel.respondToPairing(accepted: true)
+                    }
+                }
             }
+            .padding(20)
         }
+        .background(p.bg)
         .presentationDetents([.medium, .large])
     }
 }
 
-private struct InfoRow: View {
+private struct PairingInfoRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
     let label: String
     let value: String
 
     var body: some View {
+        let p = themeStore.palette
         HStack {
             Text(label)
-                .foregroundColor(.secondary)
+                .font(.system(size: 12.5))
+                .foregroundStyle(p.textFaint)
             Spacer()
             Text(value)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(p.textPrimary)
         }
     }
 }
@@ -100,6 +101,7 @@ private struct InfoRow: View {
 struct PairingDialogView_Previews: PreviewProvider {
     static var previews: some View {
         PairingDialogView(viewModel: .previewPairingRequest())
+            .environmentObject(ThemeStore.shared)
             .preferredColorScheme(.dark)
     }
 }

@@ -35,10 +35,6 @@ private const val TAG = "anchor"
 private fun String.sanitizeForJson(): String =
     this.map { if (it.code < 0x20) ' ' else it }.joinToString("")
 
-// Android message type constants (Telephony.TextBasedSmsColumns.MESSAGE_TYPE_*)
-private const val MSG_TYPE_INBOX = 1
-private const val MSG_TYPE_SENT = 2
-
 private const val PACKET_SMS_MESSAGES = "anchor.sms.messages"
 private const val PACKET_REQUEST_CONVERSATIONS = "anchor.sms.request_conversations"
 private const val PACKET_REQUEST_CONVERSATION = "anchor.sms.request_conversation"
@@ -457,7 +453,17 @@ class SmsPlugin(
             if (addresses != null) {
                 for (index in 0 until addresses.length()) {
                     val address = addresses.optJSONObject(index) ?: continue
-                    add(SmsProtocol.Address(address.optString("address", ""), address.optString("name", "")))
+                    val photoB64 = address.optString("photo", "")
+                    val avatarBytes = if (photoB64.isEmpty()) ByteArray(0) else runCatching {
+                        Base64.decode(photoB64, Base64.DEFAULT)
+                    }.getOrDefault(ByteArray(0))
+                    add(
+                        SmsProtocol.Address(
+                            address.optString("address", ""),
+                            address.optString("name", ""),
+                            avatarBytes,
+                        ),
+                    )
                 }
             }
         }
@@ -552,13 +558,16 @@ class SmsPlugin(
         }
     }
 
+    private val contactPhotoCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     /**
-     * Look up the contact thumbnail photo for a phone number.
+     * Look up the contact thumbnail photo for a phone number (cached in memory).
      * Returns a base64-encoded JPEG string (~64×64 px), or null if no photo is found.
      */
     private fun lookupContactPhoto(address: String): String? {
         if (address.isBlank()) return null
-        return try {
+        contactPhotoCache[address]?.let { cached -> return cached.ifEmpty { null } }
+        val result = try {
             val lookupUri = android.provider.ContactsContract.PhoneLookup.CONTENT_FILTER_URI
                 .buildUpon()
                 .appendPath(address)
@@ -569,7 +578,10 @@ class SmsPlugin(
                 null, null, null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getLong(0) else null
-            } ?: return null
+            } ?: run {
+                contactPhotoCache[address] = ""
+                return null
+            }
 
             val contactUri = android.content.ContentUris.withAppendedId(
                 android.provider.ContactsContract.Contacts.CONTENT_URI,
@@ -577,11 +589,17 @@ class SmsPlugin(
             )
             val photoStream = android.provider.ContactsContract.Contacts
                 .openContactPhotoInputStream(context.contentResolver, contactUri, false)
-                ?: return null
+                ?: run {
+                    contactPhotoCache[address] = ""
+                    return null
+                }
 
             val bitmap = android.graphics.BitmapFactory.decodeStream(photoStream)
             photoStream.close()
-            if (bitmap == null) return null
+            if (bitmap == null) {
+                contactPhotoCache[address] = ""
+                return null
+            }
             val scaled = Bitmap.createScaledBitmap(bitmap, 64, 64, true)
             val baos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, 85, baos)
@@ -592,39 +610,38 @@ class SmsPlugin(
             Log.w(TAG, "Contact photo lookup failed for $address: ${e.message}")
             null
         }
+        contactPhotoCache[address] = result ?: ""
+        return result
     }
 
 
     private fun queryLatestMessageInThread(cr: ContentResolver, threadId: Long): JSONObject? {
-        val smsCursor = cr.query(
+        val latestSms = cr.query(
             Uri.parse("content://sms"),
             arrayOf("_id", "thread_id", "address", "body", "date", "type", "read", "sub_id"),
             "thread_id = ?",
             arrayOf(threadId.toString()),
             "date DESC, _id DESC LIMIT 1"
-        )
-
-        smsCursor?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                return buildSmsJson(cursor, threadId)
-            }
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) buildSmsJson(cursor, threadId) else null
         }
 
-        val mmsCursor = cr.query(
+        val latestMms = cr.query(
             Uri.parse("content://mms"),
             arrayOf("_id", "thread_id", "date", "msg_box", "read", "sub_id"),
             "thread_id = ?",
             arrayOf(threadId.toString()),
             "date DESC, _id DESC LIMIT 1"
-        )
-
-        mmsCursor?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                return buildMmsJson(cr, cursor, threadId)
-            }
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) buildMmsJson(cr, cursor, threadId) else null
         }
 
-        return null
+        return when {
+            latestSms == null -> latestMms
+            latestMms == null -> latestSms
+            latestMms.optLong("date", 0L) >= latestSms.optLong("date", 0L) -> latestMms
+            else -> latestSms
+        }
     }
 
     private fun querySmsMessages(

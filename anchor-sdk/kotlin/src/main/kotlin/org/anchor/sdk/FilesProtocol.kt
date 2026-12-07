@@ -1,12 +1,12 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.files.FileComplete
-import org.anchor.sdk.v1.capabilities.files.FileContentStart
-import org.anchor.sdk.v1.capabilities.files.FileDecision
-import org.anchor.sdk.v1.capabilities.files.FileOffer
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.files.FileComplete
+import org.anchor.sdk.v2.capabilities.files.FileContentStart
+import org.anchor.sdk.v2.capabilities.files.FileDecision
+import org.anchor.sdk.v2.capabilities.files.FileOffer
 
 /** Typed offer/decision records for reliable file streams. */
 object FilesProtocol {
@@ -24,11 +24,11 @@ object FilesProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.files"
     const val CAPABILITY_MAJOR = 1
-    const val OFFER_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.files.FileOffer"
-    const val DECISION_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.files.FileDecision"
-    const val CONTENT_START_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.files.FileContentStart"
-    const val CONTENT_STREAM_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.files.FileContent"
-    const val COMPLETE_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.files.FileComplete"
+    const val OFFER_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.files.FileOffer"
+    const val DECISION_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.files.FileDecision"
+    const val CONTENT_START_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.files.FileContentStart"
+    const val CONTENT_STREAM_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.files.FileContent"
+    const val COMPLETE_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.files.FileComplete"
     fun advertisement() = CapabilityAdvertisement.newBuilder().setName(CAPABILITY_NAME).setMajor(1)
         .addRecordTypeUrls(OFFER_TYPE_URL).addRecordTypeUrls(DECISION_TYPE_URL)
         .addRecordTypeUrls(CONTENT_START_TYPE_URL).addRecordTypeUrls(CONTENT_STREAM_TYPE_URL)

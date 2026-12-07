@@ -1,88 +1,73 @@
 # Use your phone as a second display
 
-Anchor can stream a Linux display to your Android phone or tablet. With a
-virtual display, you can move desktop windows onto the phone. You can also use
-the phone as a touch or pointer surface.
+Anchor streams a Linux Wayland display to your Android phone or tablet. With a virtual display, you can move desktop windows onto your phone and interact with them by touch.
+
+![Virtual display builder matching Pixel 9 Pro and Galaxy Tab S10 dimensions](../assets/gallery/desktop-display.png)
 
 ## Requirements
 
 - A Linux desktop running Wayland.
-- Screen capture support from your compositor (`zwlr_screencopy_manager_v1`), list of supported compositors can be found [here](https://wayland.app/protocols/wlr-screencopy-unstable-v1)
-- A connected Android phone or tablet. See [Installation](/docs/installation).
-- Sway for Anchor-managed virtual displays. Hyprland can stream its existing
-  outputs, but Anchor does not currently size a new Hyprland virtual output.
+- A compositor that provides `zwlr_screencopy_manager_v1`.
+- A paired and connected Android phone or tablet. See [Installation](/docs/installation).
+- Sway, if you want Anchor to create virtual displays. Hyprland can stream existing outputs, but Anchor does not create or resize a Hyprland virtual output.
 
-Screen sharing can also work on other wlroots compositors. Virtual displays
-are not available there. See [Compatibility](/docs/compatibility).
+Other wlroots compositors can mirror existing outputs, but virtual displays are not available there. See [Compatibility](/docs/compatibility).
 
 ## Create and stream a virtual display
 
-1. Open Anchor on the Linux desktop and open **Sideboat**.
+1. Open Anchor on your Linux desktop and select **Display** (Sideboat).
 2. Under **Extended display**, click **Create virtual display**.
 3. Choose **Match phone** or **Custom size**.
-   - Match phone uses the connected device's dimensions.
-   - Custom sizes must be at least `64 × 64` and both values must be even.
-4. Choose the orientation and scale when matching the phone, then click
-   **Create display**.
+   - **Match phone** uses the connected device's resolution.
+   - **Custom size** requires even dimensions of at least `64 x 64`.
+4. If you chose **Match phone**, select the orientation and scale (`0.25x`, `0.5x`, `Native`, or `2x`).
+5. Click **Create display**.
 
-Anchor creates a headless Sway output and places it to the right of your
-existing outputs. Windows can now be moved onto it.
+Anchor creates a headless Sway output and places it to the right of your existing monitors. You can now drag windows onto it.
 
-5. In **Output**, select the new output. It is marked **Created by Anchor**.
-6. Click **Start streaming**.
-7. Open Anchor on the phone. The video appears when the first frames arrive.
-   Double-tap the video to enter fullscreen.
+6. Select the new output in the **Output** list. It is labeled **Created by Anchor**.
+7. Click **Start streaming**.
+8. Open Anchor on your phone. The desktop stream appears when the first frames arrive. Double-tap the video to enter fullscreen.
 
-## Control the display from the phone
+## Control the display from your phone
 
-Open the phone's **Settings** and enable **Touch input on stream**. Then open
-the stream in fullscreen.
+1. Open **Settings** on the Android app and enable **Touch input on stream**.
+2. Open the stream in fullscreen.
+3. Tap to click, or drag to move the pointer or a window.
+4. If you prefer relative pointer movement, enable the touchpad option in Settings.
+5. Tap the close button in the top-left corner to exit fullscreen.
 
-- Tap to click.
-- Drag to move the pointer or a window.
-- Use the touchpad option in Settings for relative pointer movement.
-- Use the close button in the top-left corner to leave fullscreen.
+Keyboard input works when your Wayland compositor exposes the virtual-keyboard protocol.
 
-Keyboard input is available when the desktop compositor provides the required
-virtual-keyboard protocol.
+## Mirror an existing display
 
-## Stream an existing display
-
-To mirror a physical monitor, select it in the **Output** list and click
-**Start streaming**. You do not need to create a virtual display.
+To mirror a physical monitor instead of creating a virtual one, select the monitor in the **Output** list and click **Start streaming**.
 
 ## Stop and remove the display
 
-1. Click **Stop streaming** on the desktop.
-2. In the **Extended display** section, click **Destroy** beside the display
-   created by Anchor.
+1. Click **Stop streaming** on the desktop (or tap **Stop stream** on the phone).
+2. Under **Extended display**, click **Destroy** next to the Anchor virtual display.
 
-Destroying the display removes the compositor output. It does not delete files
-or change your normal monitor configuration.
+Destroying the virtual display removes the headless Sway output. It does not change your physical monitor layout.
 
 ## Troubleshooting
 
-**No outputs are listed**
+### No outputs are listed
 
-Your compositor may not provide `zwlr_screencopy_manager_v1`, or Anchor may not
-be running in a Wayland session. Check [Compatibility](/docs/compatibility).
+Your compositor may not expose `zwlr_screencopy_manager_v1`, or Anchor may not be running in a Wayland session. Check [Compatibility](/docs/compatibility).
 
-**The virtual display cannot be created**
+### The virtual display cannot be created
 
-Anchor-managed virtual displays currently require Sway. Check that `swaymsg`
-is available and that the requested dimensions are even and at least `64 × 64`.
+Anchor-managed virtual displays require Sway. Check that `swaymsg` is available and that custom dimensions are even numbers of at least `64 x 64`.
 
-**The phone shows “Waiting for stream…”**
+### The phone shows "Waiting for stream"
 
-Confirm that both devices are connected, an output is selected, and **Start
-streaming** was clicked on the desktop.
+Check that both devices are connected, an output is selected, and **Start streaming** is active on the desktop.
 
-**Touch input does nothing**
+### Touch input does not respond
 
-Enable **Touch input on stream** on the phone and use fullscreen mode. Pointer
-and keyboard support also depends on the compositor's Wayland protocols.
+Enable **Touch input on stream** on the phone and switch to fullscreen. Pointer and keyboard input also depend on your compositor's Wayland protocols.
 
-**The stream is slow**
+### The stream feels slow
 
-Try a smaller virtual display or a lower scale. VAAPI hardware encoding lowers
-CPU use when available; Anchor uses software encoding as a fallback.
+Try a smaller virtual display or a lower scale. VAAPI hardware encoding lowers CPU usage when available. Anchor falls back to software encoding otherwise.

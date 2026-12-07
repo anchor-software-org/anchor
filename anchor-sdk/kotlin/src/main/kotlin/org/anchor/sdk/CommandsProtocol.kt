@@ -1,11 +1,11 @@
 package org.anchor.sdk
 
-import org.anchor.sdk.v1.CapabilityAdvertisement
-import org.anchor.sdk.v1.EndpointAdvertisement
-import org.anchor.sdk.v1.capabilities.commands.CommandRun
-import org.anchor.sdk.v1.capabilities.commands.CommandResult
-import org.anchor.sdk.v1.capabilities.commands.CommandKill
-import org.anchor.sdk.v1.capabilities.commands.CommandList
+import org.anchor.sdk.v2.CapabilityAdvertisement
+import org.anchor.sdk.v2.EndpointAdvertisement
+import org.anchor.sdk.v2.capabilities.commands.CommandRun
+import org.anchor.sdk.v2.capabilities.commands.CommandResult
+import org.anchor.sdk.v2.capabilities.commands.CommandKill
+import org.anchor.sdk.v2.capabilities.commands.CommandList
 
 /** Typed command requests. The command ID is provider-owned; raw shell text is not on wire. */
 object CommandsProtocol {
@@ -28,10 +28,10 @@ object CommandsProtocol {
     const val ENDPOINT_ID = "io.anchor.desktop"
     const val CAPABILITY_NAME = "org.anchor.commands"
     const val CAPABILITY_MAJOR = 1
-    const val RUN_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.commands.CommandRun"
-    const val RESULT_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.commands.CommandResult"
-    const val LIST_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.commands.CommandList"
-    const val KILL_TYPE_URL = "type.googleapis.com/anchor.v1.capabilities.commands.CommandKill"
+    const val RUN_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.commands.CommandRun"
+    const val RESULT_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.commands.CommandResult"
+    const val LIST_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.commands.CommandList"
+    const val KILL_TYPE_URL = "type.googleapis.com/anchor.v2.capabilities.commands.CommandKill"
     fun advertisement() = CapabilityAdvertisement.newBuilder().setName(CAPABILITY_NAME).setMajor(1).addRecordTypeUrls(RUN_TYPE_URL).addRecordTypeUrls(RESULT_TYPE_URL).addRecordTypeUrls(LIST_TYPE_URL).addRecordTypeUrls(KILL_TYPE_URL).build()
     fun endpointAdvertisement() = EndpointAdvertisement.newBuilder().setEndpointId(ENDPOINT_ID).addCapabilities(advertisement()).build()
     fun encodeRun(commandId: String, arguments: List<String> = emptyList()) = CommandRun.newBuilder().setCommandId(commandId).addAllArguments(arguments).build().toByteArray()

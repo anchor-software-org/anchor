@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package anchor.v2.capabilities.calls;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2.capabilities.calls";
+option swift_prefix = "ANCHCalls";
+
+enum CallStatePhase {
+  CALL_STATE_PHASE_UNSPECIFIED = 0;
+  CALL_STATE_PHASE_IDLE = 1;
+  CALL_STATE_PHASE_RINGING = 2;
+  CALL_STATE_PHASE_ACTIVE = 3;
+  CALL_STATE_PHASE_HELD = 4;
+  CALL_STATE_PHASE_ENDED = 5;
+}
+
+message CallState {
+  string call_id = 1;
+  string caller_name = 2;
+  string caller_number = 3;
+  CallStatePhase phase = 4;
+  bool muted = 5;
+  bool audio_on_pc = 6;
+  uint64 started_at_unix_ms = 7;
+  bool can_answer = 8;
+  bool can_hangup = 9;
+}
+
+enum CallCommandAction {
+  CALL_COMMAND_ACTION_UNSPECIFIED = 0;
+  CALL_COMMAND_ACTION_ANSWER = 1;
+  CALL_COMMAND_ACTION_DECLINE = 2;
+  CALL_COMMAND_ACTION_HANGUP = 3;
+  CALL_COMMAND_ACTION_SET_MUTE = 4;
+  CALL_COMMAND_ACTION_SET_AUDIO_ROUTE = 5;
+}
+
+message CallCommand {
+  string call_id = 1;
+  CallCommandAction action = 2;
+  bool muted = 3;
+  bool audio_on_pc = 4;
+}
+
+message BluetoothPairOffer {
+  string adapter_mac = 1;
+  string adapter_name = 2;
+  uint32 timeout_secs = 3;
+}
+
+message BluetoothPairStatus {
+  bool paired = 1;
+  bool connected = 2;
+  string device_name = 3;
+  string error = 4;
+}

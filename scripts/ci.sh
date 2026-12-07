@@ -70,12 +70,8 @@ for job in "${jobs[@]}"; do
                 in_env "$repo_root/anchor-desktop" "$script"
             fi ;;
         sdk)
-            script="$repo_root/scripts/ci/sdk-conformance.sh"
-            if [[ "${DEVENV_ROOT:-}" == "$repo_root" ]]; then
-                bash "$script"
-            else
-                in_env "$repo_root" "$script"
-            fi ;;
+            cargo test --manifest-path "$repo_root/anchor-sdk/rust/Cargo.toml" --locked --lib --tests
+            (cd "$repo_root/anchor" && ./gradlew :anchorSdk:testDebugUnitTest --no-daemon) ;;
         android)
             script="$repo_root/scripts/ci/android.sh"
             if [[ "${DEVENV_ROOT:-}" == "$repo_root" ]]; then
