@@ -569,31 +569,16 @@ impl AnchorApp {
                                         .gap(px(2.0))
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(12.0))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme::splash())
-                                                        .child(if n.title.is_empty() {
-                                                            n.app_name.clone()
-                                                        } else {
-                                                            n.title
-                                                        }),
-                                                )
-                                                .when(!n.app_name.is_empty(), |el| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_none()
-                                                            .text_size(px(11.5))
-                                                            .text_color(theme::rock())
-                                                            .child(n.app_name),
-                                                    )
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::splash())
+                                                .child(if n.title.is_empty() {
+                                                    n.app_name.clone()
+                                                } else {
+                                                    n.title
                                                 }),
                                         )
                                         .when(!n.body.is_empty(), |el| {
@@ -613,14 +598,29 @@ impl AnchorApp {
                                         }),
                                 )
                                 .child(
-                                    quiet_btn(
-                                        SharedString::from(format!("ov-notif-del-{nid}")),
-                                        "×",
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.core.notifications.dismiss(nid);
-                                        cx.notify();
-                                    })),
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .when(!n.app_name.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::rock())
+                                                    .child(n.app_name),
+                                            )
+                                        })
+                                        .child(
+                                            quiet_btn(
+                                                SharedString::from(format!("ov-notif-del-{nid}")),
+                                                "×",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.core.notifications.dismiss(nid);
+                                                cx.notify();
+                                            })),
+                                        ),
                                 )
                         })),
                 )

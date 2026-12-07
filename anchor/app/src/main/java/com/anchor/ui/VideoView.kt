@@ -93,11 +93,11 @@ fun VideoSurface(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(NordDark0, RectangleShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
-                        targetRotation += 360f
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { targetRotation += 360f },
+                            onDoubleTap = { onToggleFullscreen() },
+                        )
                     },
                 contentAlignment = Alignment.Center,
             ) {
@@ -111,7 +111,13 @@ fun VideoSurface(
                         colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(com.anchor.ui.theme.AnchorIconColor),
                         modifier = Modifier
                             .size(56.dp)
-                            .graphicsLayer { rotationZ = rotation },
+                            .graphicsLayer { rotationZ = rotation }
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                targetRotation += 360f
+                            },
                     )
                     Text(
                         text = "Waiting for stream",

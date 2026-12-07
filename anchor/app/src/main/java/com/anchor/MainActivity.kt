@@ -24,7 +24,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -454,6 +459,12 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                 }
             }
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(NordDark0)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            ) {
             when (currentScreen) {
                 Screen.Main -> MainContent(
                     viewModel = viewModel,
@@ -522,6 +533,7 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     onBack = { currentScreen = Screen.Main },
                     onMenuClick = { scope.launch { drawerState.open() } }
                 )
+            }
             }
         }
     }
@@ -887,23 +899,24 @@ private fun StreamControls(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text("Sideboat", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = NordLight2)
-                Text(
-                    when (streamStatus) {
-                        "idle" -> "Ready"
-                        "starting" -> "Starting…"
-                        "streaming" -> "Streaming"
-                        "switching" -> "Switching screen…"
-                        "stopping" -> "Stopping…"
-                        "error" -> streamError ?: "Error"
-                        else -> streamStatus
-                    },
-                    fontSize = 12.sp,
-                    color = when (streamStatus) {
-                        "error" -> AnchorRed
-                        "streaming" -> AnchorGreen
-                        else -> NordLight0
-                    }
-                )
+                if (streamStatus != "idle") {
+                    Text(
+                        when (streamStatus) {
+                            "starting" -> "Starting…"
+                            "streaming" -> "Streaming"
+                            "switching" -> "Switching screen…"
+                            "stopping" -> "Stopping…"
+                            "error" -> streamError ?: "Error"
+                            else -> streamStatus
+                        },
+                        fontSize = 12.sp,
+                        color = when (streamStatus) {
+                            "error" -> AnchorRed
+                            "streaming" -> AnchorGreen
+                            else -> NordLight0
+                        }
+                    )
+                }
             }
             when (streamStatus) {
                 "idle", "error" -> AnchorPrimaryButton(
