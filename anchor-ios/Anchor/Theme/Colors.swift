@@ -90,8 +90,7 @@ struct AnchorPrimaryButton: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 12, weight: .semibold))
+                    AnchorIcons.symbol(systemImage, size: 12)
                 }
                 Text(title)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -132,8 +131,7 @@ struct AnchorSecondaryButton: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 12, weight: .medium))
+                    AnchorIcons.symbol(systemImage, size: 12)
                 }
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
@@ -169,8 +167,7 @@ struct AnchorToggleChip: View {
         Button(action: action) {
             HStack(spacing: 5) {
                 if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .medium))
+                    AnchorIcons.symbol(systemImage, size: 11)
                 }
                 Text(title)
                     .font(.system(size: 12, weight: isActive ? .semibold : .medium))
@@ -248,10 +245,7 @@ struct AnchorSpinningLogo: View {
     @State private var rotationDegrees: Double = 0
 
     var body: some View {
-        Image("AnchorLogo")
-            .resizable()
-            .aspectRatio(contentMode: .fit)
-            .frame(width: size, height: size)
+        AnchorIcons.logo(size: size)
             .rotationEffect(.degrees(rotationDegrees))
             .contentShape(Rectangle())
             .onTapGesture {

@@ -3,7 +3,11 @@ package com.anchor.plugin
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Choreographer
 import android.view.Surface
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
@@ -105,6 +109,89 @@ class VideoPlugin(
     private var lastInputQueuedNs = 0L
     private val lastInputSize = AtomicInteger(0)
     private val codecFrameMetadata = HashMap<Long, QueuedFrame>()
+    private data class PendingOutput(
+        val codec: MediaCodec,
+        val outputIndex: Int,
+        val presentationTimeUs: Long,
+        val size: Int,
+        val outputReadyNs: Long,
+        val frame: QueuedFrame?,
+    )
+
+    private val outputPacerLock = Any()
+    private val pendingOutputs = ArrayDeque<PendingOutput>(4)
+    private var vsyncPosted = false
+    private var lastVsyncRenderNs = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val next: PendingOutput?
+            val repost: Boolean
+            synchronized(outputPacerLock) {
+                vsyncPosted = false
+                if (pendingOutputs.isEmpty()) {
+                    return
+                }
+                // On 120 Hz LTPO panels (8.33 ms ticks), pace 60 fps content to
+                // one release per ~16.67 ms (every 2nd tick) so frames never
+                // clump on consecutive 8.33 ms ticks after a Wi-Fi burst.
+                val elapsedNs = frameTimeNanos - lastVsyncRenderNs
+                if (lastVsyncRenderNs != 0L && elapsedNs < 14_000_000L && pendingOutputs.size < 2) {
+                    vsyncPosted = true
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
+                }
+                next = pendingOutputs.removeFirstOrNull()
+                if (next != null) {
+                    lastVsyncRenderNs = frameTimeNanos
+                }
+                repost = pendingOutputs.isNotEmpty()
+                if (repost) {
+                    vsyncPosted = true
+                    Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+            if (next != null) {
+                commitOutputBuffer(next)
+            }
+        }
+    }
+
+    private fun armVsyncPacer() {
+        val shouldPost = synchronized(outputPacerLock) {
+            if (vsyncPosted) {
+                false
+            } else {
+                vsyncPosted = true
+                true
+            }
+        }
+        if (shouldPost) {
+            mainHandler.post {
+                Choreographer.getInstance().postFrameCallback(vsyncCallback)
+            }
+        }
+    }
+
+    private fun clearPendingOutputs() {
+        val stale: List<PendingOutput>
+        synchronized(outputPacerLock) {
+            stale = pendingOutputs.toList()
+            pendingOutputs.clear()
+            vsyncPosted = false
+            lastVsyncRenderNs = 0L
+        }
+        mainHandler.post {
+            Choreographer.getInstance().removeFrameCallback(vsyncCallback)
+        }
+        for (entry in stale) {
+            try {
+                entry.codec.releaseOutputBuffer(entry.outputIndex, false)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private var sideboatTrace: SideboatTrace? = null
     @Volatile private var sdkCapability: AnchorCapability? = null
     @Volatile private var sdkSession: AnchorSession? = null
@@ -124,6 +211,17 @@ class VideoPlugin(
             return
         }
         this.surface = surface
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    60f,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+        }
         if (initGivenUp) return
         if (initCodec(surface, streamWidth, streamHeight)) {
             requestKeyframe()
@@ -219,6 +317,7 @@ class VideoPlugin(
 
     private fun releaseCodec() {
         initialized = false
+        clearPendingOutputs()
         clearPendingFrames()
         availableInputBuffers.clear()
         val oldCodec = codec
@@ -868,36 +967,78 @@ class VideoPlugin(
             val frame = synchronized(decoderStatsLock) {
                 codecFrameMetadata.remove(info.presentationTimeUs)
             }
-            if (info.size > 0 && info.presentationTimeUs > 0) {
+            if (info.size <= 0) {
+                c.releaseOutputBuffer(outputIndex, false)
+                return
+            }
+            if (info.presentationTimeUs > 0) {
                 synchronized(decoderStatsLock) {
                     transportToOutputReadyUs +=
                         ((outputReadyNs - info.presentationTimeUs * 1000) / 1000).coerceAtLeast(0)
                 }
             }
-            c.releaseOutputBuffer(outputIndex, info.size > 0)
+            val entry = PendingOutput(
+                codec = c,
+                outputIndex = outputIndex,
+                presentationTimeUs = info.presentationTimeUs,
+                size = info.size,
+                outputReadyNs = outputReadyNs,
+                frame = frame,
+            )
+            var droppedOldest: PendingOutput? = null
+            synchronized(outputPacerLock) {
+                // Cap at 2 queued decoded frames (~33 ms max) so latency never
+                // drifts upward while absorbing Wi-Fi arrival clumps.
+                if (pendingOutputs.size >= 2) {
+                    droppedOldest = pendingOutputs.removeFirstOrNull()
+                }
+                pendingOutputs.addLast(entry)
+            }
+            droppedOldest?.let { old ->
+                try {
+                    old.codec.releaseOutputBuffer(old.outputIndex, false)
+                } catch (_: Exception) {
+                }
+            }
+            armVsyncPacer()
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaCodec release output failed: ${e.message}")
+        }
+    }
+
+    private fun commitOutputBuffer(entry: PendingOutput) {
+        if (entry.codec !== codec || !initialized) {
+            try {
+                entry.codec.releaseOutputBuffer(entry.outputIndex, false)
+            } catch (_: Exception) {
+            }
+            return
+        }
+        try {
+            entry.codec.releaseOutputBuffer(entry.outputIndex, true)
             val renderSubmitNs = System.nanoTime()
-            if (info.size > 0 && info.presentationTimeUs > 0) {
+            if (entry.presentationTimeUs > 0) {
                 synchronized(decoderStatsLock) {
                     transportToRenderSubmitUs +=
-                        ((renderSubmitNs - info.presentationTimeUs * 1000) / 1000).coerceAtLeast(0)
+                        ((renderSubmitNs - entry.presentationTimeUs * 1000) / 1000).coerceAtLeast(0)
                 }
                 renderedOutputsThisSecond.incrementAndGet()
             }
             sideboatTrace?.event(
                 "codec_output",
-                "sequence" to frame?.sequence,
-                "source_pts_us" to frame?.sourcePresentationTimeUs,
-                "codec_pts_us" to info.presentationTimeUs,
-                "bytes" to info.size,
-                "keyframe" to frame?.isKeyframe,
-                "output_ready_ns" to outputReadyNs,
+                "sequence" to entry.frame?.sequence,
+                "source_pts_us" to entry.frame?.sourcePresentationTimeUs,
+                "codec_pts_us" to entry.presentationTimeUs,
+                "bytes" to entry.size,
+                "keyframe" to entry.frame?.isKeyframe,
+                "output_ready_ns" to entry.outputReadyNs,
                 "render_submit_ns" to renderSubmitNs,
-                "transport_to_output_ready_us" to ((outputReadyNs - info.presentationTimeUs * 1000) / 1000).coerceAtLeast(0),
-                "transport_to_render_submit_us" to ((renderSubmitNs - info.presentationTimeUs * 1000) / 1000).coerceAtLeast(0),
+                "transport_to_output_ready_us" to ((entry.outputReadyNs - entry.presentationTimeUs * 1000) / 1000).coerceAtLeast(0),
+                "transport_to_render_submit_us" to ((renderSubmitNs - entry.presentationTimeUs * 1000) / 1000).coerceAtLeast(0),
             )
             reportDecoderStats(renderSubmitNs)
         } catch (e: Exception) {
-            Log.w(TAG, "MediaCodec release output failed: ${e.message}")
+            Log.w(TAG, "MediaCodec VSync release failed: ${e.message}")
         }
     }
 
@@ -924,6 +1065,19 @@ class VideoPlugin(
                     "transport_to_output_ready_ms=${summarizeMs(transportToOutputReadyUs)} " +
                 "transport_to_render_submit_ms=${summarizeMs(transportToRenderSubmitUs)} size=${lastInputSize.get()}B"
             )
+            val rxJson = org.json.JSONObject()
+                .put("ts_ms", System.currentTimeMillis())
+                .put("t", "rx")
+                .put("fps", rendered)
+                .put("codec_inputs", codecInputs)
+                .put("queue_frames", pendingFrames.size)
+                .put("queue_drops", queueDrops)
+                .put("codec_no_input", codecDrops)
+                .put("last_au_bytes", lastInputSize.get())
+                .put("to_input_ms", summarizeMs(transportToCodecInputUs))
+                .put("to_output_ms", summarizeMs(transportToOutputReadyUs))
+                .put("to_render_ms", summarizeMs(transportToRenderSubmitUs))
+            Log.i("AnchorMetrics", rxJson.toString())
             sideboatTrace?.event(
                 "decode_summary",
                 "codec_inputs" to codecInputs,

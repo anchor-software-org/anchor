@@ -30,33 +30,22 @@ enum Screen: String, CaseIterable, Identifiable {
         }
     }
 
-    var assetIcon: String? {
-        switch self {
-        case .main: return "MaterialComputer"
-        case .sideboat: return "AndroidSailboat"
-        case .remoteInput: return "AndroidMousePointer"
-        case .clipboard: return "AndroidClipboard"
-        case .media: return "MaterialMusicNote"
-        case .files: return "MaterialFolder"
-        case .notifications: return "MaterialNotifications"
-        case .commands: return "MaterialTerminal"
-        case .themes: return nil
-        case .settings: return "MaterialSettings"
-        }
+    var usesBrandLogo: Bool {
+        self == .main
     }
 
     var systemIcon: String {
         switch self {
-        case .main: return "desktopcomputer"
-        case .sideboat: return "rectangle.on.rectangle"
-        case .remoteInput: return "cursorarrow.motionlines"
-        case .clipboard: return "doc.on.clipboard"
-        case .media: return "music.note"
-        case .files: return "folder"
-        case .notifications: return "bell"
-        case .commands: return "terminal"
-        case .themes: return "paintpalette"
-        case .settings: return "slider.horizontal.3"
+        case .main: return AnchorIcons.monitor
+        case .sideboat: return AnchorIcons.sailboat
+        case .remoteInput: return AnchorIcons.pointer
+        case .clipboard: return AnchorIcons.clipboard
+        case .media: return AnchorIcons.music
+        case .files: return AnchorIcons.folder
+        case .notifications: return AnchorIcons.bell
+        case .commands: return AnchorIcons.terminal
+        case .themes: return AnchorIcons.palette
+        case .settings: return AnchorIcons.sliders
         }
     }
 }
@@ -236,10 +225,7 @@ struct MainTabView: View {
     private var compactTopBar: some View {
         let p = themeStore.palette
         return HStack(spacing: 10) {
-            Image("AnchorLogo")
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 20, height: 20)
+            AnchorIcons.logo(size: 20)
 
             Text(currentScreen == .main ? "Anchor" : currentScreen.title)
                 .font(.system(size: 16, weight: .semibold))
@@ -421,14 +407,10 @@ private struct SidebarNavItem: View {
 
     @ViewBuilder
     private var navIcon: some View {
-        if let asset = screen.assetIcon {
-            Image(asset)
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
+        if screen.usesBrandLogo {
+            AnchorIcons.logo(size: 16)
         } else {
-            Image(systemName: screen.systemIcon)
-                .font(.system(size: 14, weight: .medium))
+            AnchorIcons.symbol(screen.systemIcon, size: 14)
         }
     }
 }
@@ -453,7 +435,7 @@ private struct CompactBottomBar: View {
             ForEach(primaryTabs) { tab in
                 compactTabButton(
                     title: tab.title,
-                    assetIcon: tab.assetIcon,
+                    usesBrandLogo: tab.usesBrandLogo,
                     systemIcon: tab.systemIcon,
                     isActive: currentScreen == tab
                 ) {
@@ -463,8 +445,8 @@ private struct CompactBottomBar: View {
 
             compactTabButton(
                 title: "More",
-                assetIcon: nil,
-                systemIcon: "square.grid.2x2",
+                usesBrandLogo: false,
+                systemIcon: AnchorIcons.more,
                 isActive: isMoreActive,
                 action: onMore
             )
@@ -478,7 +460,7 @@ private struct CompactBottomBar: View {
 
     private func compactTabButton(
         title: String,
-        assetIcon: String?,
+        usesBrandLogo: Bool,
         systemIcon: String,
         isActive: Bool,
         action: @escaping () -> Void
@@ -493,15 +475,10 @@ private struct CompactBottomBar: View {
                 Spacer(minLength: 2)
 
                 Group {
-                    if let assetIcon {
-                        Image(assetIcon)
-                            .renderingMode(.template)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 17, height: 17)
+                    if usesBrandLogo {
+                        AnchorIcons.logo(size: 17)
                     } else {
-                        Image(systemName: systemIcon)
-                            .font(.system(size: 15, weight: .medium))
+                        AnchorIcons.symbol(systemIcon, size: 15)
                     }
                 }
                 .foregroundStyle(isActive ? p.accent : p.textFaint)
@@ -862,11 +839,11 @@ private struct SideboatStreamSurface: View {
                     videoPlugin.stopStream()
                 }
 
-                AnchorSecondaryButton(title: "Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right") {
+                AnchorSecondaryButton(title: "Fullscreen", systemImage: AnchorIcons.fullscreen) {
                     onFullscreen()
                 }
             } else if isConnected {
-                AnchorPrimaryButton(title: "Start", systemImage: "play.fill") {
+                AnchorPrimaryButton(title: "Start", systemImage: AnchorIcons.play) {
                     videoPlugin.startStream()
                 }
             }
@@ -890,8 +867,7 @@ private struct FullscreenStreamControls: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button(action: onExit) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
+                    AnchorIcons.symbol(AnchorIcons.close, size: 13)
                         .foregroundStyle(p.textPrimary)
                         .frame(width: 34, height: 34)
                         .background(p.bg.opacity(0.88))
@@ -942,7 +918,7 @@ private struct StreamInputModePicker: View {
                     inputMode = mode
                 } label: {
                     if inputMode == mode {
-                        Label(mode.rawValue, systemImage: "checkmark")
+                        Label(mode.rawValue, systemImage: AnchorIcons.checkmark)
                     } else {
                         Text(mode.rawValue)
                     }
@@ -951,8 +927,7 @@ private struct StreamInputModePicker: View {
         } label: {
             HStack(spacing: 5) {
                 Text(inputMode.rawValue)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                AnchorIcons.symbol(AnchorIcons.chevronDown, size: 9)
             }
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(p.textSecondary)
@@ -986,12 +961,11 @@ private struct StreamOutputPicker: View {
             isPresentingOutputPicker = true
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: "display")
+                AnchorIcons.symbol(AnchorIcons.monitor, size: 12)
                 if !compact {
                     Text(selectedName).lineLimit(1)
                 }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                AnchorIcons.symbol(AnchorIcons.chevronDown, size: 9)
             }
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(p.textSecondary)
@@ -1015,7 +989,7 @@ private struct StreamOutputPicker: View {
                     videoPlugin.selectOutput(output.id)
                 } label: {
                     if output.id == videoPlugin.selectedOutputID {
-                        Label(output.name, systemImage: "checkmark")
+                        Label(output.name, systemImage: AnchorIcons.checkmark)
                     } else {
                         Text(output.name)
                     }

@@ -32,7 +32,7 @@ struct FilesView: View {
 
                 AnchorPrimaryButton(
                     title: "Send file",
-                    systemImage: "plus",
+                    systemImage: AnchorIcons.plus,
                     isDisabled: !filesPlugin.isAvailable
                 ) {
                     showingImporter = true
@@ -47,11 +47,7 @@ struct FilesView: View {
             if filesPlugin.transfers.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image("MaterialFolder")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 34, height: 34)
+                    AnchorIcons.symbol(AnchorIcons.folder, size: 28)
                         .foregroundStyle(p.textFaint)
                     Text("No file transfers")
                         .font(.system(size: 14, weight: .medium))
@@ -120,10 +116,7 @@ private struct FileTransferRow: View {
     var body: some View {
         let p = themeStore.palette
         HStack(spacing: 12) {
-            Image("MaterialFolder")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
+            AnchorIcons.symbol(AnchorIcons.fileText, size: 18)
                 .frame(width: 20, height: 20)
                 .foregroundStyle(p.textFaint)
 

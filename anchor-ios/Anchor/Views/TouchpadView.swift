@@ -109,7 +109,7 @@ struct TouchpadView: View {
     @ViewBuilder private var outputPicker: some View {
         let p = themeStore.palette
         if videoPlugin.availableOutputs.isEmpty {
-            Label("Current display", systemImage: "display")
+            Label("Current display", systemImage: AnchorIcons.monitor)
                 .font(.system(size: 12))
                 .foregroundStyle(p.textFaint)
         } else {
@@ -119,7 +119,7 @@ struct TouchpadView: View {
                         videoPlugin.selectOutput(output.id)
                     } label: {
                         if output.id == videoPlugin.selectedOutputID {
-                            Label(output.name, systemImage: "checkmark")
+                            Label(output.name, systemImage: AnchorIcons.checkmark)
                         } else {
                             Text(output.name)
                         }
@@ -127,10 +127,9 @@ struct TouchpadView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "display")
+                    AnchorIcons.symbol(AnchorIcons.monitor, size: 12)
                     Text(selectedOutputName).lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                    AnchorIcons.symbol(AnchorIcons.chevronDown, size: 9)
                 }
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(p.textPrimary)
@@ -161,7 +160,7 @@ struct TouchpadView: View {
 
             AnchorSecondaryButton(
                 title: showKeyboard ? "Hide keyboard" : "Keyboard",
-                systemImage: "keyboard"
+                systemImage: AnchorIcons.keyboard
             ) {
                 showKeyboard.toggle()
                 textFieldFocused = showKeyboard

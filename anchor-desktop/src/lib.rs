@@ -67,14 +67,14 @@ pub mod anchorapp {
                 Self {
                     bitrate_bps: 15_000_000,
                     fps: 60,
-                    gop_size: 120,
+                    gop_size: 300,
                     max_b_frames: 0,
-                    rate_control: "CBR".into(),
+                    rate_control: "VBR".into(),
                     low_power: true,
                     x264_preset: "ultrafast".into(),
                     x264_tune: "zerolatency".into(),
                     hw_pool_size: 20,
-                    async_depth: 1,
+                    async_depth: 2,
                     profile: "auto".into(),
                     level: "auto".into(),
                     scale_mode: "hq".into(),
@@ -82,7 +82,7 @@ pub mod anchorapp {
                     qp: 0,
                     maxrate_bps: 0,
                     bufsize_bits: 0,
-                    max_frame_size_bytes: 0,
+                    max_frame_size_bytes: 64_000,
                     pacing_utilization_percent: 98,
                     x264_threads: 4,
                     vaapi_device: "auto".into(),
@@ -92,9 +92,7 @@ pub mod anchorapp {
     }
 }
 
-pub mod metrics {
-    pub fn emit(_value: serde_json::Value) {}
-}
+pub mod metrics;
 
 pub mod anchorwayland;
 pub mod platform;

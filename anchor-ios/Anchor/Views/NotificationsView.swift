@@ -33,11 +33,7 @@ struct NotificationsView: View {
             if notificationPlugin.notifications.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image("MaterialNotifications")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 34, height: 34)
+                    AnchorIcons.symbol(AnchorIcons.bell, size: 28)
                         .foregroundStyle(p.textFaint)
                     Text("No desktop notifications yet")
                         .font(.system(size: 14, weight: .medium))

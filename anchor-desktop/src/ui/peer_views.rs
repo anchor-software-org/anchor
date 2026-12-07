@@ -485,108 +485,146 @@ impl AnchorApp {
                         )
                     })
             })
-            // Flat list rows (Taskias style: 1px dividers, no outer box)
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .flex()
-                    .flex_col()
-                    .children(sessions.into_iter().map(|s| {
-                        let id = s.id;
-                        list_row(
-                            format!("Display {}", s.output.0),
-                            display_state_label(&s.state),
-                            Some(
-                                quiet_btn(
-                                    SharedString::from(format!("ov-stop-{}", id.0)),
-                                    "Stop",
-                                )
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let d = this.core.display.clone();
-                                    this.rt.spawn(async move {
-                                        let _ = d.stop_session(id).await;
-                                    });
-                                }))
-                                .into_any_element(),
-                            ),
-                        )
-                    }))
-                    .children(notifs.into_iter().take(12).map(|n| {
-                        let icon_el = icons::cached_notification_icon(&n.app_icon_png).map(|img_data| {
-                            use gpui::StyledImage;
-                            gpui::img(img_data)
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .object_fit(gpui::ObjectFit::Contain)
-                                .flex_none()
-                                .into_any_element()
-                        });
-                        div()
-                            .min_h(px(38.0))
-                            .px(px(6.0))
-                            .py(px(6.0))
-                            .border_b_1()
-                            .border_color(theme::border())
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .hover(|s| s.bg(theme::surface()))
-                            .children(icon_el)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::splash())
-                                                    .child(if n.title.is_empty() {
-                                                        n.app_name.clone()
-                                                    } else {
-                                                        n.title
-                                                    }),
-                                            )
-                                            .when(!n.app_name.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_size(px(11.5))
-                                                        .text_color(theme::rock())
-                                                        .child(n.app_name),
-                                                )
-                                            }),
+            // Active display sessions (if any)
+            .when(!sessions.is_empty(), |el| {
+                el.child(
+                    div()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .flex_col()
+                        .children(sessions.into_iter().map(|s| {
+                            let id = s.id;
+                            list_row(
+                                format!("Display {}", s.output.0),
+                                display_state_label(&s.state),
+                                Some(
+                                    quiet_btn(
+                                        SharedString::from(format!("ov-stop-{}", id.0)),
+                                        "Stop",
                                     )
-                                    .when(!n.body.is_empty(), |el| {
-                                        let body = if n.body.chars().count() > 140 {
-                                            let truncated: String =
-                                                n.body.chars().take(140).collect();
-                                            format!("{truncated}…")
-                                        } else {
-                                            n.body
-                                        };
-                                        el.child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(theme::rock_highlight())
-                                                .child(body),
-                                        )
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let d = this.core.display.clone();
+                                        this.rt.spawn(async move {
+                                            let _ = d.stop_session(id).await;
+                                        });
+                                    }))
+                                    .into_any_element(),
+                                ),
                             )
-                    })),
-            )
+                        })),
+                )
+            })
+            // Notifications (with per-item dismiss and Clear all)
+            .when(!notifs.is_empty(), |el| {
+                let count = notifs.len();
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_subhead(&format!("Notifications ({count})")))
+                        .child(quiet_btn("ov-notifs-clear", "Clear all").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.core.notifications.clear(Some(peer_id));
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .flex()
+                        .flex_col()
+                        .children(notifs.into_iter().take(12).map(|n| {
+                            let nid = n.id;
+                            let icon_el =
+                                icons::cached_notification_icon(&n.app_icon_png).map(|img_data| {
+                                    use gpui::StyledImage;
+                                    gpui::img(img_data)
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .object_fit(gpui::ObjectFit::Contain)
+                                        .flex_none()
+                                        .into_any_element()
+                                });
+                            div()
+                                .min_h(px(38.0))
+                                .px(px(6.0))
+                                .py(px(6.0))
+                                .border_b_1()
+                                .border_color(theme::border())
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .hover(|s| s.bg(theme::surface()))
+                                .children(icon_el)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::splash())
+                                                        .child(if n.title.is_empty() {
+                                                            n.app_name.clone()
+                                                        } else {
+                                                            n.title
+                                                        }),
+                                                )
+                                                .when(!n.app_name.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme::rock())
+                                                            .child(n.app_name),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!n.body.is_empty(), |el| {
+                                            let body = if n.body.chars().count() > 140 {
+                                                let truncated: String =
+                                                    n.body.chars().take(140).collect();
+                                                format!("{truncated}…")
+                                            } else {
+                                                n.body
+                                            };
+                                            el.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme::rock_highlight())
+                                                    .child(body),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    quiet_btn(
+                                        SharedString::from(format!("ov-notif-del-{nid}")),
+                                        "×",
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core.notifications.dismiss(nid);
+                                        cx.notify();
+                                    })),
+                                )
+                        })),
+                )
+            })
             .into_any_element()
     }
 

@@ -104,10 +104,7 @@ struct MediaView: View {
         let p = themeStore.palette
         return AnchorCard(padding: 16) {
             HStack(spacing: 12) {
-                Image("MaterialMusicNote")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
+                AnchorIcons.symbol(AnchorIcons.music, size: 20)
                     .frame(width: 22, height: 22)
                     .foregroundStyle(p.textFaint)
                 Text(message)
@@ -128,11 +125,7 @@ struct MediaView: View {
             } else {
                 ZStack {
                     p.bg
-                    Image("MaterialMusicNote")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 24, height: 24)
+                    AnchorIcons.symbol(AnchorIcons.music, size: 22)
                         .foregroundStyle(p.textFaint)
                 }
             }
@@ -242,16 +235,25 @@ struct MediaView: View {
         send: @escaping (AnchorMediaCommand) -> Void
     ) -> some View {
         HStack(spacing: 8) {
-            AnchorSecondaryButton(title: "Prev", fullWidth: !isRegular) {
+            AnchorSecondaryButton(
+                title: "Prev",
+                systemImage: AnchorIcons.skipPrev,
+                fullWidth: !isRegular
+            ) {
                 send(.previous)
             }
             AnchorPrimaryButton(
                 title: playing ? "Pause" : "Play",
+                systemImage: playing ? AnchorIcons.pause : AnchorIcons.play,
                 fullWidth: !isRegular
             ) {
                 send(playing ? .pause : .play)
             }
-            AnchorSecondaryButton(title: "Next", fullWidth: !isRegular) {
+            AnchorSecondaryButton(
+                title: "Next",
+                systemImage: AnchorIcons.skipNext,
+                fullWidth: !isRegular
+            ) {
                 send(.next)
             }
         }

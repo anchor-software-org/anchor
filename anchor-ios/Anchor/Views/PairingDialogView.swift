@@ -17,10 +17,7 @@ struct PairingDialogView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 12) {
-                    Image("AnchorLogo")
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 28, height: 28)
+                    AnchorIcons.logo(size: 28)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Pairing Request")

@@ -52,11 +52,7 @@ struct ClipboardView: View {
             if clipboardPlugin.history.isEmpty {
                 Spacer()
                 VStack(spacing: 10) {
-                    Image("AndroidClipboard")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 34, height: 34)
+                    AnchorIcons.symbol(AnchorIcons.clipboard, size: 28)
                         .foregroundStyle(p.textFaint)
                     Text("No clipboard history yet")
                         .font(.system(size: 14, weight: .medium))

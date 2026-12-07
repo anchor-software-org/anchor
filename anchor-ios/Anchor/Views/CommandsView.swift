@@ -61,7 +61,7 @@ struct CommandsView: View {
 
             Spacer(minLength: 10)
 
-            AnchorSecondaryButton(title: "Run", systemImage: "play.fill") {
+            AnchorSecondaryButton(title: "Run", systemImage: AnchorIcons.play) {
                 commandsPlugin.run(command)
             }
         }
@@ -95,8 +95,7 @@ struct CommandsView: View {
                 Button {
                     commandsPlugin.clearResult()
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                    AnchorIcons.symbol(AnchorIcons.close, size: 11)
                         .foregroundStyle(p.textFaint)
                         .frame(width: 28, height: 28)
                 }
@@ -128,11 +127,7 @@ struct CommandsView: View {
         let p = themeStore.palette
         return VStack(spacing: 10) {
             Spacer()
-            Image("MaterialTerminal")
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 34, height: 34)
+            AnchorIcons.symbol(AnchorIcons.terminal, size: 28)
                 .foregroundStyle(p.textFaint)
             Text(text)
                 .font(.system(size: 13))

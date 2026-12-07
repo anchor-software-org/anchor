@@ -69,7 +69,7 @@ struct SideboatWaitingView: View {
             }
 
             if isConnected {
-                AnchorPrimaryButton(title: "Start Stream", systemImage: "play.fill") {
+                AnchorPrimaryButton(title: "Start Stream", systemImage: AnchorIcons.play) {
                     onStartStream()
                 }
             } else {

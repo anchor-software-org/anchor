@@ -460,6 +460,17 @@ impl BufferedControlRecv {
 /// Cheap to clone: internal handles are synchronized per direction so control
 /// reads, control writes, in-band stream accepts, and datagram I/O can run
 /// concurrently without blocking one another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicLinkStats {
+    pub rtt_us: u64,
+    pub cwnd_bytes: u64,
+    pub lost_packets: u64,
+    pub sent_packets: u64,
+    pub congestion_events: u64,
+    pub udp_tx_bytes: u64,
+    pub udp_tx_datagrams: u64,
+}
+
 #[derive(Clone)]
 pub struct Session {
     connection: quinn::Connection,
@@ -585,6 +596,20 @@ impl Session {
 
     pub fn remote_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    /// Snapshot of live QUIC transport metrics from `quinn::Connection::stats()`.
+    pub fn quic_stats(&self) -> QuicLinkStats {
+        let s = self.connection.stats();
+        QuicLinkStats {
+            rtt_us: self.connection.rtt().as_micros() as u64,
+            cwnd_bytes: s.path.cwnd,
+            lost_packets: s.path.lost_packets,
+            sent_packets: s.path.sent_packets,
+            congestion_events: s.path.congestion_events,
+            udp_tx_bytes: s.udp_tx.bytes,
+            udp_tx_datagrams: s.udp_tx.datagrams,
+        }
     }
 
     pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {

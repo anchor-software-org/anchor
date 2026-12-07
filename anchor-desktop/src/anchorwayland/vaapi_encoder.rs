@@ -495,20 +495,33 @@ impl VaapiEncoder {
         let hw_device_ref: *mut ffi::AVBufferRef =
             device_ctx.map(|c| c.as_ptr()).unwrap_or(ptr::null_mut());
 
-        let encoder_names =
-            vec!["h264_vaapi", "h264_nvenc", "h264_amf", "libx264", "libvpx-vp9", "libvpx"];
+        // When `low_power` is enabled (Intel QuickSync LP), try `h264_vaapi` with
+        // `low_power=1` first and automatically retry standard `h264_vaapi`
+        // (`VAEntrypointEncSlice` on AMD/Intel) before falling back to software.
+        let mut encoder_candidates: Vec<(&str, bool)> = Vec::new();
+        if enc_settings.low_power {
+            encoder_candidates.push(("h264_vaapi", true));
+        }
+        encoder_candidates.push(("h264_vaapi", false));
+        encoder_candidates.extend([
+            ("h264_nvenc", false),
+            ("h264_amf", false),
+            ("libx264", false),
+            ("libvpx-vp9", false),
+            ("libvpx", false),
+        ]);
         let mut selected_encoder_name = String::new();
         let mut encoder = None;
         let mut last_error = "No encoders found".to_string();
 
-        for encoder_name in &encoder_names {
+        for (encoder_name, use_low_power) in &encoder_candidates {
             if *encoder_name == "h264_vaapi" && !vaapi_available {
                 log::info!("Skipping {} — VAAPI not available", encoder_name);
                 continue;
             }
 
             if let Some(codec) = ffmpeg::encoder::find_by_name(encoder_name) {
-                log::info!("Trying encoder: {}", encoder_name);
+                log::info!("Trying encoder: {} (low_power={})", encoder_name, use_low_power);
 
                 let mut encoder_ctx = match ffmpeg::codec::context::Context::new_with_codec(codec)
                     .encoder()
@@ -574,9 +587,13 @@ impl VaapiEncoder {
                 match *encoder_name {
                     "h264_vaapi" => {
                         opts.set("repeat_pps", "1");
-                        opts.set("idr_interval", &enc_settings.gop_size.to_string());
+                        // `idr_interval` in FFmpeg `h264_vaapi` is the distance in *I-frames*
+                        // between IDR keyframes (0 = every I-frame is a true IDR). Passing
+                        // `gop_size` (120) here put 120 I-frames (~4 minutes) between IDRs,
+                        // leaving MediaCodec unable to clear reference corruption after drops.
+                        opts.set("idr_interval", "0");
                         opts.set("rc_mode", &enc_settings.rate_control);
-                        if enc_settings.low_power {
+                        if *use_low_power {
                             opts.set("low_power", "1");
                         }
                         if enc_settings.profile != "auto" {

@@ -211,8 +211,7 @@ struct ThemesView: View {
             Button {
                 statusMessage = nil
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
+                AnchorIcons.symbol(AnchorIcons.close, size: 11)
                     .foregroundStyle(p.textFaint)
             }
             .buttonStyle(.plain)
