@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Color tokens matching Anchor Desktop and Android's versioned theme JSON schema.
 struct AnchorThemeColors: Codable, Equatable, Hashable {
@@ -501,6 +504,7 @@ final class ThemeStore: ObservableObject {
         defaults.set(config.id, forKey: Self.activeThemeIdKey)
         activeTheme = config
         palette = AnchorPalette(config: config)
+        AppIconManager.applyForTheme(config)
         return config
     }
 
@@ -513,6 +517,7 @@ final class ThemeStore: ObservableObject {
         if activeTheme.id == normalized.id {
             activeTheme = normalized
             palette = AnchorPalette(config: normalized)
+            AppIconManager.applyForTheme(normalized)
         }
         return normalized
     }
@@ -568,5 +573,89 @@ final class ThemeStore: ObservableObject {
             .appendingPathComponent("\(config.id).json")
         try json.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+}
+
+/// Home-screen alternate app icon switcher mirroring Android's `LauncherIconManager`.
+/// Maps built-in themes by ID and custom themes by nearest RGB match on the theme's
+/// `icon` (or `accent`) color to the 5 bundled `.appiconset` presets.
+enum AppIconManager {
+    enum IconPreset: CaseIterable {
+        case nord
+        case catppuccin
+        case tokyo
+        case gruvbox
+        case everforest
+
+        /// Alternate icon asset name, or `nil` for the primary `AppIcon`.
+        var iconName: String? {
+            switch self {
+            case .nord: return nil
+            case .catppuccin: return "AppIconCatppuccin"
+            case .tokyo: return "AppIconTokyo"
+            case .gruvbox: return "AppIconGruvbox"
+            case .everforest: return "AppIconEverforest"
+            }
+        }
+
+        var themeId: String {
+            switch self {
+            case .nord: return "anchor-nord"
+            case .catppuccin: return "catppuccin-mocha"
+            case .tokyo: return "tokyo-night"
+            case .gruvbox: return "gruvbox-dark"
+            case .everforest: return "everforest-dark"
+            }
+        }
+
+        var rgb: (Int, Int, Int) {
+            switch self {
+            case .nord: return (0x5B, 0x9B, 0xEA)
+            case .catppuccin: return (0x89, 0xB4, 0xFA)
+            case .tokyo: return (0x7A, 0xA2, 0xF7)
+            case .gruvbox: return (0x83, 0xA5, 0x98)
+            case .everforest: return (0x7F, 0xBB, 0xB3)
+            }
+        }
+    }
+
+    static func presetForTheme(_ config: AnchorThemeConfig) -> IconPreset {
+        if let exact = IconPreset.allCases.first(where: { $0.themeId == config.id }) {
+            return exact
+        }
+        let hex = config.colors.icon.isEmpty ? config.colors.accent : config.colors.icon
+        guard let rgb = parseRgb(hex) else { return .nord }
+        return IconPreset.allCases.min { lhs, rhs in
+            let ldr = rgb.0 - lhs.rgb.0, ldg = rgb.1 - lhs.rgb.1, ldb = rgb.2 - lhs.rgb.2
+            let rdr = rgb.0 - rhs.rgb.0, rdg = rgb.1 - rhs.rgb.1, rdb = rgb.2 - rhs.rgb.2
+            return (ldr * ldr + ldg * ldg + ldb * ldb) < (rdr * rdr + rdg * rdg + rdb * rdb)
+        } ?? .nord
+    }
+
+    static func applyForTheme(_ config: AnchorThemeConfig) {
+        #if canImport(UIKit)
+        let target = presetForTheme(config)
+        DispatchQueue.main.async {
+            let app = UIApplication.shared
+            guard app.supportsAlternateIcons else { return }
+            guard app.alternateIconName != target.iconName else { return }
+            app.setAlternateIconName(target.iconName) { error in
+                if let error {
+                    NSLog("[anchor] App icon switch skipped: \(error.localizedDescription)")
+                } else {
+                    NSLog("[anchor] Switched app icon to \(target.iconName ?? "AppIcon")")
+                }
+            }
+        }
+        #endif
+    }
+
+    private static func parseRgb(_ hex: String) -> (Int, Int, Int)? {
+        let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 7, trimmed.first == "#",
+              let value = Int(trimmed.dropFirst(), radix: 16) else {
+            return nil
+        }
+        return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
     }
 }
