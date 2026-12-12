@@ -1,24 +1,132 @@
 package org.anchor.sdk
 
+import com.google.protobuf.ByteString
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.anchor.sdk.v2.CapabilityOpened
 import org.anchor.sdk.v2.CapabilityClose
+import org.anchor.sdk.v2.CapabilityRecord
 import org.anchor.sdk.v2.ControlEnvelope
 import org.anchor.sdk.v2.DatagramFlowOpened
 import org.anchor.sdk.v2.EndpointAdvertisement
 import org.anchor.sdk.v2.NodeId
 import org.anchor.sdk.v2.PairingApprove
 import org.anchor.sdk.v2.PeerDisplayInfo
+import org.anchor.sdk.v2.Ping
 import org.anchor.sdk.v2.ProtocolVersion
 import org.anchor.sdk.v2.SessionHello
 import org.anchor.sdk.v2.SessionReady
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AnchorSessionRoutingTest {
+    @Test
+    fun idleReadersKeepRoutingVideoFilesClipboardAndHeartbeatAcrossStreamTransitions() = runBlocking {
+        val transport = ScriptedTransport()
+        val endpoint = ScreenProtocol.endpointAdvertisement().toBuilder()
+            .addCapabilities(FilesProtocol.advertisement())
+            .addCapabilities(ClipboardProtocol.advertisement())
+            .addCapabilities(InputProtocol.advertisement()).build()
+        val session = connectSession(transport, endpoint)
+        val screen = session.openCapability(endpoint.endpointId, ScreenProtocol.CAPABILITY_NAME, 1)
+        val flow = screen.openDatagramFlow(ScreenProtocol.FRAME_TYPE_URL)
+        val files = session.openCapability(endpoint.endpointId, FilesProtocol.CAPABILITY_NAME, 1)
+        val clipboard = session.openCapability(endpoint.endpointId, ClipboardProtocol.CAPABILITY_NAME, 1)
+        val input = session.openCapability(endpoint.endpointId, InputProtocol.CAPABILITY_NAME, 1)
+        val header = StreamHeaderFraming.encode(files.sessionId, FilesProtocol.CONTENT_STREAM_TYPE_URL)
+        val packets = VideoFrameProtocol.fragment(
+            VideoFrameProtocol.KIND_SCREEN, 0, screen.sessionId, flow.flowId, 1, 0, 1, ByteArray(1500) { it.toByte() },
+        )
+        val publish = CapabilityRecord.newBuilder().setCapabilitySessionId(clipboard.sessionId)
+            .setTypeUrl(ClipboardProtocol.PUBLISH_TYPE_URL)
+            .setPayload(ByteString.copyFrom(ClipboardProtocol.encodeText(ByteArray(32), 1, "hello")))
+        val control = ControlFraming.encode(ControlEnvelope.newBuilder().setCapabilityRecord(publish).build(), false) +
+            ControlFraming.encode(ControlEnvelope.newBuilder().setPing(Ping.newBuilder().setNonce(42)).build(), false)
+
+        withTimeout(2_000) {
+            // Both readers are already waiting when the screen starts, just as on Android.
+            var streaming = false
+            val acceptActive = CompletableDeferred<Unit>()
+            val receiveActive = CompletableDeferred<Unit>()
+            val file = async(start = CoroutineStart.UNDISPATCHED) {
+                session.acceptStream(1) {
+                    if (streaming) acceptActive.complete(Unit)
+                    streaming
+                }
+            }
+            val video = async(start = CoroutineStart.UNDISPATCHED) {
+                flow.receive(1) {
+                    if (streaming) receiveActive.complete(Unit)
+                    streaming
+                }
+            }
+            streaming = true
+            acceptActive.await()
+            receiveActive.await()
+            transport.enqueue(QuicEvent.StreamData(41, header.copyOf(1), false))
+            transport.enqueue(QuicEvent.Datagram(packets.first()))
+            transport.enqueue(QuicEvent.StreamData(1, control, false))
+            transport.enqueue(QuicEvent.StreamData(41, header.drop(1).toByteArray() + byteArrayOf(1, 2), false))
+            transport.enqueue(QuicEvent.Datagram(packets.last()))
+            transport.enqueue(QuicEvent.StreamData(41, byteArrayOf(3, 4), true))
+
+            val record = session.nextEvent() as AnchorSessionEvent.CapabilityRecord
+            assertEquals("hello", ClipboardProtocol.decodePublish(record.payload).text)
+            val ping = session.nextEvent() as AnchorSessionEvent.Ping
+            session.sendPong(ping.nonce)
+            assertEquals(42L, transport.sentEnvelopes.last().pong.nonce)
+            input.sendRecord(InputProtocol.KEY_TYPE_URL, InputProtocol.encodeKey(4, true))
+            assertEquals(input.sessionId, transport.sentEnvelopes.last().capabilityRecord.capabilitySessionId)
+            assertArrayEquals(packets.first(), video.await())
+            assertArrayEquals(packets.last(), flow.receive(1))
+            val accepted = file.await()
+            assertEquals(files.sessionId, accepted.capabilitySessionId)
+            val first = accepted.stream.receive()
+            val last = accepted.stream.receive()
+            assertFalse(first.finished)
+            assertTrue(last.finished)
+            assertArrayEquals(byteArrayOf(1, 2, 3, 4), first.bytes + last.bytes)
+
+            // Stop video while the next file accept is pending. No reconnect needed.
+            val inactive = CompletableDeferred<Unit>()
+            val nextFile = async(start = CoroutineStart.UNDISPATCHED) {
+                session.acceptStream(1) {
+                    if (!streaming) inactive.complete(Unit)
+                    streaming
+                }
+            }
+            streaming = false
+            inactive.await()
+            transport.enqueue(QuicEvent.StreamData(45, header + byteArrayOf(5), true))
+            assertArrayEquals(byteArrayOf(5), nextFile.await().stream.receive().bytes)
+            val queues = session.queueMetrics()
+            assertEquals(0L, queues.droppedDatagrams)
+            assertEquals(queues.enqueuedItems, queues.dequeuedItems)
+        }
+    }
+
+    @Test
+    fun cancellingAnIdleVideoReadDoesNotStrandAWaitingFileReader() = runBlocking {
+        val transport = ScriptedTransport()
+        val session = connectSession(transport, ScreenProtocol.endpointAdvertisement())
+        val screen = session.openCapability(ScreenProtocol.ENDPOINT_ID, ScreenProtocol.CAPABILITY_NAME, 1)
+        val flow = screen.openDatagramFlow(ScreenProtocol.FRAME_TYPE_URL)
+        withTimeout(2_000) {
+            val accept = async(start = CoroutineStart.UNDISPATCHED) { expectSessionFailure { session.acceptStream(1) } }
+            val video = async(start = CoroutineStart.UNDISPATCHED) { flow.receive(1) }
+            video.cancelAndJoin()
+            transport.enqueue(QuicEvent.Closed(0, "peer closed"))
+            assertEquals("QUIC transport closed", accept.await().message)
+        }
+    }
+
     @Test
     fun remotelyClosedCapabilityHandleCannotSendAnotherRecord() = runBlocking {
         val transport = ScriptedTransport()

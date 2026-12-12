@@ -43,6 +43,12 @@ Keyboard input works when your Wayland compositor exposes the virtual-keyboard p
 
 To mirror a physical monitor instead of creating a virtual one, select the monitor in the **Output** list and click **Start streaming**.
 
+## Reduce desktop CPU use
+
+**Low CPU streaming** is on by default. Anchor sends each frame's packets to QUIC as a batch
+instead of waiting between packets. If motion becomes less smooth on your Wi-Fi, turn it off
+under **Settings → Display & Encoding** and restart the stream to use paced sending.
+
 ## Stop and remove the display
 
 1. Click **Stop streaming** on the desktop (or tap **Stop stream** on the phone).
