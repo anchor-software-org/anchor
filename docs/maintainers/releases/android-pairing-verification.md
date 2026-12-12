@@ -37,25 +37,37 @@ MsQuic/OpenSSL cannot load.
 Run the Android CI entrypoint with the documented Android SDK/NDK and JDK:
 
 ```sh
-bash scripts/ci/android.sh
+CI_MSQUIC_ABIS="arm64-v8a armeabi-v7a x86_64" bash scripts/ci/android.sh
 ```
 
-It runs app and SDK unit tests, builds debug and minified release APKs, checks
-that the release DEX files still define the crypto implementation classes
-under their reflection-visible names, and checks packaged native libraries.
+It runs app and SDK unit tests in both variants, builds debug and minified
+release APKs, and checks native libraries in both. The release DEX check
+verifies the crypto provider, JNI event classes and Protobuf Lite fields.
 The DEX check can also be run independently:
 
 ```sh
-python3 scripts/ci/verify-android-pairing.py path/to/release.apk
+python3 scripts/ci/verify-android-pairing.py path/to/release.apk \
+  --mapping anchor/app/build/outputs/mapping/release/mapping.txt
 ```
 
 This is a structural guard, not a substitute for the device smoke test below.
+
+## Protocol v2: connection fails after QUIC connects
+
+`Field major_ ... not found` after ALPN negotiation means R8 renamed a
+generated field used by Protobuf Lite. The old app rule covered only v1. The
+SDK's consumer rules keep fields for all generated Anchor message classes,
+including capability subpackages. The class names themselves may be shortened.
+Use the R8 mapping from the **same build** to check the field IDs in DEX;
+checking for the string `major_` alone misses the failure. Without a mapping
+the verifier only checks provider and JNI classes.
 
 ## Fresh-install device smoke test
 
 1. Use a dedicated emulator or test phone with no existing Anchor identity.
 2. Install the minified release APK, using a test signing key when appropriate.
-3. Run the released desktop AppImage on the target desktop session.
+3. Run a matching desktop AppImage on the target desktop session. Android 2.x
+   requires the Protocol v2 desktop; a 1.x desktop cannot pair with it.
 4. Request pairing from Android, approve the desktop prompt, and confirm the
    Android status becomes **Connected**. Test nearby discovery when the phone
    and desktop share a multicast-capable network; direct-address pairing is

@@ -864,7 +864,9 @@ class NetworkPlugin(
         sdkEventJob = processScope.launch(Dispatchers.IO) {
             val streamJob = launch {
                 while (isActive) {
-                    val accepted = runCatching { session.acceptStream() }.getOrNull() ?: break
+                    val accepted = runCatching {
+                        session.acceptStream(1, videoPlugin.pollingBackoffActive)
+                    }.getOrNull() ?: break
                     onSdkStreamAccepted(accepted)
                 }
             }

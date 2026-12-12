@@ -116,7 +116,9 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Android APKs and verify release pairing providers
+      - name: Verify Android APKs, release R8 schemas and all F-Droid ABIs
+        env:
+          CI_MSQUIC_ABIS: arm64-v8a armeabi-v7a x86_64
         working-directory: .
         run: bash scripts/ci/android.sh
 

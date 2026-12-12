@@ -31,6 +31,7 @@ private const val PROTOCOL_MINOR = AnchorProtocol.PROTOCOL_MINOR
 private const val NODE_ID_BYTES = 32
 private const val MAX_CONTROL_RECORD_BYTES = 1024 * 1024
 private const val MAX_QUEUED_DATAGRAMS = 8192
+private const val DEFAULT_IDLE_POLLS = 32
 private val CONTROL_MAGIC = byteArrayOf('A'.code.toByte(), 'N'.code.toByte(), 'C'.code.toByte(), 'R'.code.toByte())
 
 data class SessionIdentity(
@@ -204,7 +205,13 @@ class AnchorSession private constructor(
     }
 
     /** Accept the next peer-opened data stream whose in-band `StreamHeader` is valid. */
-    suspend fun acceptStream(): AcceptedAnchorStream {
+    suspend fun acceptStream(): AcceptedAnchorStream = acceptStream(DEFAULT_IDLE_POLLS)
+
+    /** Apply a shorter empty-poll budget while [backoffActive] is true. The
+     * predicate runs outside the session locks, including during a pending accept. */
+    @JvmOverloads
+    suspend fun acceptStream(idlePollLimit: Int, backoffActive: () -> Boolean = { true }): AcceptedAnchorStream {
+        require(idlePollLimit in 1..DEFAULT_IDLE_POLLS)
         var idlePolls = 0
         while (true) {
             synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
@@ -214,7 +221,7 @@ class AnchorSession private constructor(
             synchronized(queueLock) { acceptedInboundStreams.takeFirstOrNull() }?.let { return it }
             failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
-            if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
+            if (polled > 0) idlePolls = 0 else waitOnEmptyPoll(++idlePolls, idlePollLimit, backoffActive)
         }
     }
 
@@ -391,7 +398,19 @@ class AnchorSession private constructor(
         }
     }
 
-    internal suspend fun readDatagram(flowId: Long): ByteArray {
+    private suspend fun waitOnEmptyPoll(emptyPolls: Int, limit: Int, backoffActive: () -> Boolean) {
+        if (emptyPolls >= DEFAULT_IDLE_POLLS || (emptyPolls >= limit && backoffActive())) {
+            delay(1)
+        } else {
+            yield()
+        }
+    }
+
+    internal suspend fun readDatagram(
+        flowId: Long,
+        idlePollLimit: Int = DEFAULT_IDLE_POLLS,
+        backoffActive: () -> Boolean = { true },
+    ): ByteArray {
         var idlePolls = 0
         while (true) {
             takeQueuedDatagram(flowId)?.let { return it }
@@ -401,7 +420,7 @@ class AnchorSession private constructor(
             takeQueuedDatagram(flowId)?.let { return it }
             failedReason?.let { throw AnchorSessionException(it) }
             if (closedReason != null) throw AnchorSessionException("QUIC transport closed")
-            if (polled > 0) idlePolls = 0 else if (++idlePolls < 32) yield() else delay(1)
+            if (polled > 0) idlePolls = 0 else waitOnEmptyPoll(++idlePolls, idlePollLimit, backoffActive)
         }
     }
 
@@ -772,6 +791,13 @@ class AnchorDatagramFlow internal constructor(
     }
 
     suspend fun receive(): ByteArray = session.readDatagram(flowId)
+
+    /** Suspend for 1 ms after [idlePollLimit] empty polls while [backoffActive] is true. */
+    @JvmOverloads
+    suspend fun receive(idlePollLimit: Int, backoffActive: () -> Boolean = { true }): ByteArray {
+        require(idlePollLimit in 1..DEFAULT_IDLE_POLLS)
+        return session.readDatagram(flowId, idlePollLimit, backoffActive)
+    }
 
     suspend fun close() {
         check(!closed) { "datagram flow is closed" }

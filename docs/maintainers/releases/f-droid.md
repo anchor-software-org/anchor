@@ -11,7 +11,23 @@ source Anchor companion. The phone communicates directly with a paired peer;
 there is no Anchor-hosted service. This is not a `NonFreeNet` or `TetheredNet`
 dependency.
 
-## Before opening the F-Droid data merge request
+## Publishing an update
+
+[Anchor's F-Droid metadata](https://gitlab.com/fdroid/fdroiddata/-/blob/master/metadata/com.anchor.software.yml)
+tracks stable `vX.Y.Z` Git tags and reads the version from `anchor/app/build.gradle.kts`.
+F-Droid builds and signs its own APK. A GitHub release upload alone does not
+trigger this workflow.
+
+1. Bump `versionName` and `versionCode` and write the matching Fastlane changelog.
+2. Run the [minified APK checks](android-pairing-verification.md) with all three
+   ABIs. Open the release PR against `main` with the `build-artifacts` label.
+3. After checks and merge, tag the merged commit with an annotated `vX.Y.Z`
+   tag. For a protocol-major change, make compatible Linux builds available
+   alongside the tag and include upgrade instructions in the changelog.
+4. Check `fdroiddata` for the new version and commit, then the F-Droid listing.
+   Only submit a manual metadata change if the build recipe needs updating.
+
+## Initial F-Droid data submission
 
 1. Finish the Android release version in `anchor/app/build.gradle.kts` and its
    Fastlane changelog at `fastlane/metadata/android/en-US/changelogs/`.
@@ -41,8 +57,8 @@ an exception.
 ## Metadata template
 
 Replace every `RELEASE_*` placeholder for each release. The `ndk` value matches the
-`ndkVersion` declared by the Android app. `protoc` is required to generate the
-checked-in Protocol v1 schemas during Gradle compilation.
+`ndkVersion` declared by the Android app. `protoc` generates the Protocol v2
+classes during Gradle compilation.
 
 ```yaml
 Categories:

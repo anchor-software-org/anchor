@@ -175,7 +175,11 @@ fn run_capture_and_stream(
     let target_fps = sys_settings.encode_fps.clamp(15, 120);
     let target_bitrate = (sys_settings.encode_bitrate_mbps.clamp(2, 60) as usize) * 1_000_000;
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let max_pacing_spread = Duration::from_millis(8).min(frame_interval / 2);
+    let max_pacing_spread = if sys_settings.batch_display_datagrams {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(8).min(frame_interval / 2)
+    };
     let mut force_idr = true;
     let mut running = true;
     let mut stats_window_start = Instant::now();

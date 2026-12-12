@@ -1,0 +1,5 @@
+Anchor 2.0.0 requires Anchor Desktop 2.0 or newer. Update your Linux desktop before updating the phone. Version 1.x devices cannot connect to version 2.
+
+• Moved device connections to Anchor Protocol v2.
+• Reduced CPU use while mirroring a desktop over Wi-Fi.
+• Fixed connection failures in optimized Android builds.

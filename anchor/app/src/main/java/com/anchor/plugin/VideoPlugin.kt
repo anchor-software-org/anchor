@@ -73,6 +73,11 @@ class VideoPlugin(
     /** Current stream state reported by desktop: idle, starting, streaming, switching, stopping, error */
     private val _streamStatus = MutableStateFlow("idle")
     val streamStatus = _streamStatus.asStateFlow()
+
+    // The datagram and incoming stream readers can wait across start/stop.
+    // Check the state after empty polls instead of restarting either reader.
+    internal val pollingBackoffActive: () -> Boolean = { _streamStatus.value == "streaming" }
+
     private val _streamError = MutableStateFlow<String?>(null)
     val streamError = _streamError.asStateFlow()
 
@@ -518,7 +523,7 @@ class VideoPlugin(
                     var lastKeyframeRequestNs = 0L
                     var lastIngressMetricsNs = 0L
                     while (true) {
-                        val datagram = datagramFlow.receive()
+                        val datagram = datagramFlow.receive(1, pollingBackoffActive)
                         val completed =
                             assembler.add(datagram, datagramFlow.flowId, capability.sessionId)
                         if (assembler.takeKeyframeRequest()) {

@@ -636,6 +636,19 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
+                                        "Low CPU streaming".into(),
+                                        "Send each frame as a batch. Applies to new streams.".into(),
+                                        Some(
+                                            toggle_pill("set-batch-display", s.batch_display_datagrams)
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.core.system.update_settings(|st| {
+                                                        st.batch_display_datagrams = !st.batch_display_datagrams;
+                                                    });
+                                                }))
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Rate control".into(),
                                         String::new(),
                                         Some(
