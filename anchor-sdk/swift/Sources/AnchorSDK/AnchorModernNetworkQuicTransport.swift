@@ -108,7 +108,8 @@ public final class AnchorModernNetworkQuicTransport: AnchorNetworkQuicTransport,
         }
 
         let quic = Network.QUIC(alpn: [AnchorV2.alpn])
-            .maxDatagramFrameSize(AnchorVideoFrameHeader.datagramBytes)
+            .idleTimeout(120_000)
+            .maxDatagramFrameSize(65535)
             .tls
             .localIdentity(identity)
             .tls

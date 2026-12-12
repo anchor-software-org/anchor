@@ -55,6 +55,7 @@ struct DesktopNotification: Identifiable, Equatable {
 enum NotificationWireMessage: Equatable {
     case availability(Bool)
     case posted(DesktopNotification)
+    case dismissed(id: String)
 }
 
 struct RemoteCommandDefinition: Identifiable, Equatable {

@@ -12,13 +12,12 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AssetSource, Image, ImageFormat, Img, IntoElement, Result, Rgba, SharedString,
-    Styled, StyledImage, Svg, img, svg,
+    AnyElement, AssetSource, Image, ImageFormat, IntoElement, Result, Rgba, SharedString, Styled,
+    Svg, svg,
 };
 
-use crate::ui::theme::spx as px;
+use crate::ui::theme::{self, spx as px};
 
-static ANCHOR_LOGO_IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
 static NOTIF_ICON_CACHE: OnceLock<Mutex<HashMap<u64, Arc<Image>>>> = OnceLock::new();
 
 /// Downscale and cache a notification app icon PNG using Lanczos3 at 48×48 (2× HiDPI
@@ -65,34 +64,19 @@ pub fn cached_notification_icon(png_bytes: &[u8]) -> Option<Arc<Image>> {
     Some(arc)
 }
 
-/// Your one canonical Anchor logo (`assets/icons/anchor_logo_ui.png`, pre-filtered
-/// 40×40 Lanczos3 from `anchor_logo_transparent.png` so thin strokes stay crisp at 16–20px).
-pub fn anchor_logo(size: f32) -> Img {
-    let data = ANCHOR_LOGO_IMAGE
-        .get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../assets/icons/anchor_logo_ui.png").to_vec(),
-            ))
-        })
-        .clone();
-    img(data)
-        .w(px(size))
-        .h(px(size))
-        .object_fit(gpui::ObjectFit::Contain)
-        .flex_none()
+/// Your one canonical Anchor logo (`assets/icons/anchor_logo.svg`, traced 1:1 from
+/// `anchor_logo_transparent.png` with `currentColor` so it scales cleanly at any
+/// UI zoom level and tints live with `theme::app_icon()`).
+pub fn anchor_logo(size: f32) -> Svg {
+    icon(IC_ANCHOR, size, theme::app_icon())
 }
 
-/// Renders `anchor_logo` when `path == IC_ANCHOR`, or a tinted Zed-style SVG otherwise.
+/// Renders any embedded Anchor SVG icon tinted with `color`.
 pub fn icon_el(path: &'static str, size: f32, color: Rgba) -> AnyElement {
-    if path == IC_ANCHOR {
-        anchor_logo(size).into_any_element()
-    } else {
-        icon(path, size, color).into_any_element()
-    }
+    icon(path, size, color).into_any_element()
 }
 
-pub const IC_ANCHOR: &str = "icons/ic_anchor.svg";
+pub const IC_ANCHOR: &str = "icons/anchor_logo.svg";
 pub const IC_ARROW_BACK: &str = "icons/ic_arrow_back.svg";
 pub const IC_ARROW_UP_RIGHT: &str = "icons/ic_arrow_up_right.svg";
 pub const IC_BELL: &str = "icons/ic_bell.svg";
@@ -128,7 +112,7 @@ pub const IC_USB: &str = "icons/ic_usb.svg";
 pub const IC_WIFI: &str = "icons/ic_wifi.svg";
 
 const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
-    (IC_ANCHOR, include_bytes!("../../assets/icons/ic_anchor.svg")),
+    (IC_ANCHOR, include_bytes!("../../assets/icons/anchor_logo.svg")),
     (IC_ARROW_BACK, include_bytes!("../../assets/icons/ic_arrow_back.svg")),
     (IC_ARROW_UP_RIGHT, include_bytes!("../../assets/icons/ic_arrow_up_right.svg")),
     (IC_BELL, include_bytes!("../../assets/icons/ic_bell.svg")),
@@ -212,7 +196,7 @@ mod tests {
                 .expect("icon must exist");
             let text = std::str::from_utf8(&bytes).expect("utf-8 svg");
             assert!(
-                text.starts_with("<svg ") && text.contains("viewBox=\"0 0 24 24\""),
+                text.starts_with("<svg ") && text.contains("viewBox=\""),
                 "invalid svg header for {path}"
             );
             assert!(

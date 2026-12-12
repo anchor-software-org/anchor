@@ -414,38 +414,65 @@ public struct AnchorScrollAccumulator {
     }
 }
 
-/// Canonical control-plane binding for a secondary QUIC stream.
+/// In-band header codec for secondary QUIC data streams (Protocol v2).
 public enum AnchorStreamBindingCodec {
-    public static func openEnvelope(
-        requestID: UInt64,
-        streamID: UInt64,
+    public static let maxHeaderBytes = 4096
+
+    public static func encodeHeader(
         capabilitySessionID: UInt64,
         payloadTypeURL: String
-    ) throws -> ANCHControlEnvelope {
-        guard requestID != 0 else { throw AnchorFeatureCodecError.invalidRequestID }
+    ) throws -> Data {
         guard capabilitySessionID != 0 else {
             throw AnchorFeatureCodecError.invalidCapabilitySessionID
         }
-        var open = ANCHStreamOpen()
-        open.quicStreamID = streamID
-        open.capabilitySessionID = capabilitySessionID
-        open.payloadTypeURL = payloadTypeURL
-        var envelope = ANCHControlEnvelope()
-        envelope.requestID = requestID
-        envelope.streamOpen = open
-        return envelope
-    }
-
-    public static func validateOpened(
-        _ envelope: ANCHControlEnvelope,
-        requestID: UInt64,
-        streamID: UInt64
-    ) throws {
-        guard envelope.responseTo == requestID,
-              case .streamOpened(let opened)? = envelope.body,
-              opened.quicStreamID == streamID else {
+        guard !payloadTypeURL.isEmpty else {
             throw AnchorFeatureCodecError.streamBindingMismatch
         }
+        var header = ANCHStreamHeader()
+        header.capabilitySessionID = capabilitySessionID
+        header.payloadTypeURL = payloadTypeURL
+        return try AnchorControlFramer.encode(try header.serializedData())
+    }
+
+    /// Decodes a varint-prefixed `ANCHStreamHeader` from the start of `data`.
+    /// Returns `nil` if more bytes are needed; otherwise returns the validated
+    /// header and any trailing application bytes from the same read chunk.
+    public static func decodeHeaderPrefix(
+        from data: Data
+    ) throws -> (header: ANCHStreamHeader, remainder: Data)? {
+        guard !data.isEmpty else { return nil }
+        var length: UInt64 = 0
+        var shift: UInt64 = 0
+        var offset = 0
+        var complete = false
+        for byte in data {
+            offset += 1
+            if shift >= 64 {
+                throw AnchorFeatureCodecError.streamBindingMismatch
+            }
+            length |= UInt64(byte & 0x7f) << shift
+            if (byte & 0x80) == 0 {
+                complete = true
+                break
+            }
+            shift += 7
+            if offset >= 10 {
+                throw AnchorFeatureCodecError.streamBindingMismatch
+            }
+        }
+        guard complete else { return nil }
+        guard length > 0, length <= UInt64(maxHeaderBytes) else {
+            throw AnchorFeatureCodecError.streamBindingMismatch
+        }
+        let headerLength = Int(length)
+        guard data.count >= offset + headerLength else { return nil }
+        let start = data.index(data.startIndex, offsetBy: offset)
+        let end = data.index(start, offsetBy: headerLength)
+        let header = try ANCHStreamHeader(serializedBytes: data[start..<end])
+        guard header.capabilitySessionID != 0, !header.payloadTypeURL.isEmpty else {
+            throw AnchorFeatureCodecError.streamBindingMismatch
+        }
+        return (header, Data(data[end...]))
     }
 }
 

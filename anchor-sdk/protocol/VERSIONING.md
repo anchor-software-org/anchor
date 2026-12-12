@@ -29,7 +29,7 @@ handshake, and how a session is established.
 
 ### 2. Per-capability major (e.g. `org.anchor.camera` major `1`)
 
-Each capability (`anchor-sdk/protocol/anchor/v1/capabilities/*.proto`)
+Each capability (`anchor-sdk/protocol/anchor/v2/capabilities/*.proto`)
 advertises its own major version, independent of the protocol major and of
 every other capability. Opening a capability requires an exact name+major
 match on both peers — there is no negotiation to an older major.

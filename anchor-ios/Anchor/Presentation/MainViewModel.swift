@@ -394,6 +394,15 @@ class MainViewModel: ObservableObject {
         return (activeScreen ?? UIScreen.main).nativeBounds.size
     }
 
+    func syncThemesToDesktop(applyOnDesktop: Bool) -> Bool {
+        guard !isPreviewMode else { return false }
+        let activeID = applyOnDesktop ? ThemeStore.shared.activeTheme.id : ""
+        return networkPlugin.sendThemeCatalog(
+            themes: ThemeStore.shared.installedThemes,
+            activeThemeID: activeID
+        )
+    }
+
     func disconnect() {
         guard !isPreviewMode else {
             connectionState = ConnectionState(status: .disconnected)

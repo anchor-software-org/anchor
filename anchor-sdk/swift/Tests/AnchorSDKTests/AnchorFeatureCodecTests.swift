@@ -272,24 +272,22 @@ final class AnchorFeatureCodecTests: XCTestCase {
         }
     }
 
-    func testStreamOpenBindingRoundTripAndMismatchRejection() throws {
-        let request = try AnchorStreamBindingCodec.openEnvelope(
-            requestID: 4,
-            streamID: 8,
+    func testStreamHeaderRoundTripAndTrailingBytesPreserved() throws {
+        let encoded = try AnchorStreamBindingCodec.encodeHeader(
             capabilitySessionID: 3,
-            payloadTypeURL: AnchorV1.TypeURL.screenFrame
+            payloadTypeURL: AnchorV1.TypeURL.fileContent
         )
-        XCTAssertEqual(request.requestID, 4)
-        XCTAssertEqual(request.streamOpen.quicStreamID, 8)
-        XCTAssertEqual(request.streamOpen.capabilitySessionID, 3)
-        XCTAssertEqual(request.streamOpen.payloadTypeURL, AnchorV1.TypeURL.screenFrame)
+        let trailing = Data("file-bytes".utf8)
+        var combined = encoded
+        combined.append(trailing)
 
-        var opened = ANCHStreamOpened(); opened.quicStreamID = 8
-        var reply = ANCHControlEnvelope(); reply.responseTo = 4; reply.streamOpened = opened
-        XCTAssertNoThrow(try AnchorStreamBindingCodec.validateOpened(reply, requestID: 4, streamID: 8))
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.validateOpened(reply, requestID: 5, streamID: 8)) {
-            XCTAssertEqual($0 as? AnchorFeatureCodecError, .streamBindingMismatch)
-        }
+        // Partial prefix returns nil until the full header arrives.
+        XCTAssertNil(try AnchorStreamBindingCodec.decodeHeaderPrefix(from: Data(encoded.prefix(encoded.count - 1))))
+
+        let decoded = try XCTUnwrap(AnchorStreamBindingCodec.decodeHeaderPrefix(from: combined))
+        XCTAssertEqual(decoded.header.capabilitySessionID, 3)
+        XCTAssertEqual(decoded.header.payloadTypeURL, AnchorV1.TypeURL.fileContent)
+        XCTAssertEqual(decoded.remainder, trailing)
     }
 
     func testScreenControlBuildersPreserveViewerPreferences() throws {

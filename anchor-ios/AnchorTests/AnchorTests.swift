@@ -583,9 +583,13 @@ final class AnchorTests: XCTestCase {
         )
         let recorder = FileMessageRecorder()
         let coordinator = FileTransferCoordinator { recorder.append($0) }
+        let streamHeader = try AnchorStreamBindingCodec.encodeHeader(
+            capabilitySessionID: 1,
+            payloadTypeURL: AnchorV1.TypeURL.fileContent
+        )
         let stream = StubFileStream(
             streamIdentifier: 27,
-            receiveChunks: [payload.prefix(5), payload.dropFirst(5)]
+            receiveChunks: [streamHeader + payload.prefix(5), payload.dropFirst(5)]
         )
 
         let accepted = await coordinator.accept(offer)
@@ -616,11 +620,15 @@ final class AnchorTests: XCTestCase {
             byteLength: UInt64(payload.count), sha256: Data(SHA256.hash(data: payload))
         )
 
+        let streamHeader = try AnchorStreamBindingCodec.encodeHeader(
+            capabilitySessionID: 1,
+            payloadTypeURL: AnchorV1.TypeURL.fileContent
+        )
         let accepted = await coordinator.accept(offer)
         XCTAssertTrue(accepted)
         await coordinator.bind(AnchorFileContentStart(transferID: transferID, quicStreamID: 31))
         await coordinator.register(StubFileStream(
-            streamIdentifier: 31, receiveChunks: [payload.prefix(2), Data()]
+            streamIdentifier: 31, receiveChunks: [streamHeader + payload.prefix(2), Data()]
         ))
 
         let failure = try await waitForFileFailure(in: recorder)

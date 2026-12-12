@@ -265,6 +265,32 @@ actor FileTransferCoordinator {
                 incoming[transferID] = state
             }
             var lastReported: UInt64 = 0
+            // Strip and validate v2's in-band varint-prefixed StreamHeader
+            // before feeding file payload bytes to FileReceiveAssembler.
+            var headerBuffer = Data()
+            var initialPayload = Data()
+            while true {
+                let chunk = try await stream.receive(maximumLength: 4096)
+                guard !chunk.isEmpty else { throw FileTransferError.unexpectedLength }
+                headerBuffer.append(chunk)
+                if let decoded = try AnchorStreamBindingCodec.decodeHeaderPrefix(from: headerBuffer) {
+                    guard decoded.header.payloadTypeURL == AnchorV1.TypeURL.fileContent else {
+                        throw AnchorFeatureCodecError.streamBindingMismatch
+                    }
+                    initialPayload = decoded.remainder
+                    break
+                }
+                if headerBuffer.count > AnchorStreamBindingCodec.maxHeaderBytes + 10 {
+                    throw AnchorFeatureCodecError.streamBindingMismatch
+                }
+            }
+            if !initialPayload.isEmpty {
+                try assembler.append(initialPayload)
+                if assembler.receivedBytes - lastReported >= 256 * 1024 || assembler.receivedBytes == offer.byteLength {
+                    lastReported = assembler.receivedBytes
+                    emit(.progress(id: id, transferredBytes: assembler.receivedBytes))
+                }
+            }
             while assembler.receivedBytes < offer.byteLength {
                 let remaining = offer.byteLength - assembler.receivedBytes
                 let chunk = try await stream.receive(maximumLength: Int(min(remaining, 256 * 1024)))

@@ -355,42 +355,27 @@ final class AnchorSideboatContractTests: XCTestCase {
         }
     }
 
-    func testStreamBindingRejectsEveryMismatchedAcknowledgementField() throws {
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.openEnvelope(
-            requestID: 0, streamID: 4, capabilitySessionID: 3,
-            payloadTypeURL: AnchorV1.TypeURL.screenFrame
-        )) {
-            XCTAssertEqual($0 as? AnchorFeatureCodecError, .invalidRequestID)
-        }
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.openEnvelope(
-            requestID: 1, streamID: 4, capabilitySessionID: 0,
+    func testStreamHeaderRejectsInvalidFieldsAndOversizedVarint() throws {
+        XCTAssertThrowsError(try AnchorStreamBindingCodec.encodeHeader(
+            capabilitySessionID: 0,
             payloadTypeURL: AnchorV1.TypeURL.screenFrame
         )) {
             XCTAssertEqual($0 as? AnchorFeatureCodecError, .invalidCapabilitySessionID)
         }
-
-        var opened = ANCHStreamOpened()
-        opened.quicStreamID = 4
-        var reply = ANCHControlEnvelope()
-        reply.responseTo = 10
-        reply.streamOpened = opened
-
-        XCTAssertNoThrow(try AnchorStreamBindingCodec.validateOpened(
-            reply, requestID: 10, streamID: 4
-        ))
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.validateOpened(
-            reply, requestID: 11, streamID: 4
-        ))
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.validateOpened(
-            reply, requestID: 10, streamID: 8
-        ))
-
-        var wrongBody = ANCHControlEnvelope()
-        wrongBody.responseTo = 10
-        wrongBody.pong = ANCHPong()
-        XCTAssertThrowsError(try AnchorStreamBindingCodec.validateOpened(
-            wrongBody, requestID: 10, streamID: 4
-        ))
+        XCTAssertThrowsError(try AnchorStreamBindingCodec.encodeHeader(
+            capabilitySessionID: 3,
+            payloadTypeURL: ""
+        )) {
+            XCTAssertEqual($0 as? AnchorFeatureCodecError, .streamBindingMismatch)
+        }
+        // Length = 0 must be rejected.
+        XCTAssertThrowsError(try AnchorStreamBindingCodec.decodeHeaderPrefix(from: Data([0x00]))) {
+            XCTAssertEqual($0 as? AnchorFeatureCodecError, .streamBindingMismatch)
+        }
+        // Length > maxHeaderBytes (4097 = 0x81 0x20) must be rejected before buffering.
+        XCTAssertThrowsError(try AnchorStreamBindingCodec.decodeHeaderPrefix(from: Data([0x81, 0x20]))) {
+            XCTAssertEqual($0 as? AnchorFeatureCodecError, .streamBindingMismatch)
+        }
     }
 
     private func makePacket(

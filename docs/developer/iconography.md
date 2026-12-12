@@ -19,7 +19,7 @@ Every UI icon across Desktop and Mobile follows the exact same vector specificat
 - **Style:** `fill="none"`, `stroke="currentColor"`, `stroke-width="1.75"`, `stroke-linecap="round"`, `stroke-linejoin="round"`
 - **Desktop source of truth:** `anchor-desktop/assets/icons/ic_*.svg` registered in `anchor-desktop/src/ui/icons.rs` (verified by `ui::icons::tests::all_embedded_icons_load_as_valid_svgs`)
 - **Android parity set:** `anchor/app/src/main/java/com/anchor/ui/AnchorIcons.kt` (matching `ImageVector` paths)
-- **iPadOS / iOS parity set:** `anchor-ios/Anchor/Theme/AnchorIcons.swift` (outlined SF Symbols at `weight: .regular` + `AnchorIcons.logo(size:)`)
+- **iPadOS / iOS parity set:** `anchor-ios/Anchor/Assets.xcassets/ic_*.imageset/` (33 vector template SVGs synced directly from `anchor-desktop/assets/icons/ic_*.svg` with `currentColor` → `#000000` for Xcode `actool`) exposed via `anchor-ios/Anchor/Theme/AnchorIcons.swift` (`AnchorIcons.symbol(_:size:)` + `AnchorIcons.logo(size:)`)
 
 ### Standard Feature-to-Icon Mapping
 

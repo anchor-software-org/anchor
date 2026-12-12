@@ -84,7 +84,7 @@ let bytes = try await session.receiveEnvelope()
 ```
 
 `sendEnvelope` and `receiveEnvelope` exchange serialized
-`anchor.v1.ControlEnvelope` bytes. Decode and construct those protobuf messages
+`anchor.v2.ControlEnvelope` bytes. Decode and construct those protobuf messages
 in the host app. The first outgoing envelope includes the `ANCR` preface; later
 envelopes use length-delimited records.
 
@@ -94,7 +94,7 @@ The codec uses the shared 1100-byte datagram size and limits a frame to 8 MiB.
 
 ## Scope of the preview
 
-This package is suitable for experimenting with Protocol v1 wire compatibility.
+This package implements Anchor Protocol v2 (`anchor/2`) wire compatibility.
 It is not a drop-in replacement for the current iOS networking code. The
 following work is still required before it can support the iOS app:
 

@@ -19,6 +19,10 @@ struct NotificationHistory {
         }
     }
 
+    mutating func remove(id: String) {
+        entries.removeAll { $0.id == id }
+    }
+
     mutating func clear() {
         entries.removeAll(keepingCapacity: true)
     }
@@ -94,6 +98,12 @@ final class NotificationPlugin: Plugin, ObservableObject {
             history.insert(notification)
             notifications = history.entries
             postSystemNotification(notification)
+        case .dismissed(let id):
+            history.remove(id: id)
+            notifications = history.entries
+            let identifier = "anchor.desktop.\(id)"
+            notificationCenter.removeDeliveredNotifications(withIdentifiers: [identifier])
+            notificationCenter.removePendingNotificationRequests(withIdentifiers: [identifier])
         }
     }
 
