@@ -588,18 +588,25 @@ impl AnchorApp {
             }
 
             UiNodeKind::Slider(sl) => {
-                let step = if sl.step > 0.0 {
+                let min = if sl.min.is_finite() { sl.min } else { 0.0 };
+                let max = if sl.max.is_finite() && sl.max > min {
+                    sl.max
+                } else {
+                    min + 1.0
+                };
+                let cur = if sl.value.is_finite() {
+                    sl.value.clamp(min, max)
+                } else {
+                    min
+                };
+                let step = if sl.step.is_finite() && sl.step > 0.0 {
                     sl.step
                 } else {
-                    ((sl.max - sl.min) / 10.0).max(1.0)
+                    ((max - min) / 10.0).max(1.0)
                 };
-                let dec_val = (sl.value - step).clamp(sl.min, sl.max);
-                let inc_val = (sl.value + step).clamp(sl.min, sl.max);
-                let frac = if sl.max > sl.min {
-                    ((sl.value - sl.min) / (sl.max - sl.min)).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
+                let dec_val = (cur - step).clamp(min, max);
+                let inc_val = (cur + step).clamp(min, max);
+                let frac = ((cur - min) / (max - min)).clamp(0.0, 1.0);
                 let ext_dec = ext_id.to_string();
                 let act_dec = sl.id.clone();
                 let ext_inc = ext_id.to_string();

@@ -4,12 +4,12 @@ Anchor supports an Android phone or tablet paired with a Linux desktop.
 
 ## Linux desktop support matrix
 
-Anchor probes the host session once at startup (`PlatformPlan`) and selects native backends with zero external CLI dependencies (`wl-copy`, `playerctl`, `dbus-monitor`, `hyprctl`, and `v4l2loopback` are not required).
+Anchor probes the host session once at startup (`PlatformPlan`) and selects native backends for clipboard (`anchor-wl-clipboard`), notifications (`zbus` `BecomeMonitor`), media (`zbus` MPRIS2), PipeWire webcam (`anchor_camera`), and XDG Desktop Portals (eliminating `wl-copy`, `playerctl`, `dbus-monitor`, and `v4l2loopback`). Virtual display management uses `swaymsg` on Sway and `hyprctl` on Hyprland, and Bluetooth call audio uses `wpctl` (`pactl` fallback).
 
 | Feature | Sway / wlroots (`labwc`, `river`, `Wayfire`) | Hyprland | KDE Plasma 6 (Wayland) | GNOME 46+ (Wayland) | X11 |
 |---|---|---|---|---|---|
 | **Screen sharing** | `wlr-screencopy` (DMA-BUF + `wl_shm`) | `wlr-screencopy` (DMA-BUF + `wl_shm`) | XDG Portal `ScreenCast` + PipeWire | XDG Portal `ScreenCast` + PipeWire | XDG Portal (if available) |
-| **Virtual display** | Sway (`swaymsg` / `wlr-output-management`) | Native Hyprland IPC (`HEADLESS-N`) | Portal `ScreenCast` virtual source | Portal `ScreenCast` virtual source | Not supported |
+| **Virtual display** | Sway (`swaymsg`) | Hyprland (`hyprctl` `HEADLESS-N`) | Portal `ScreenCast` virtual source | Portal `ScreenCast` virtual source | Not supported |
 | **Remote input** | `zwlr_virtual_pointer` + `zwp_virtual_keyboard` | `zwlr_virtual_pointer` + `zwp_virtual_keyboard` | XDG Portal `RemoteDesktop` | XDG Portal `RemoteDesktop` | XDG Portal `RemoteDesktop` |
 | **Clipboard sync** | Native `wlr-data-control` / `ext-data-control` | Native `ext-data-control` / `wlr-data-control` | Native `ext-data-control` | XWayland bridge (when `DISPLAY` is set) | Native X11 |
 | **Notifications** | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) |

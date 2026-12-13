@@ -187,10 +187,12 @@ done
     .await
     .unwrap();
 
-    // Initial catalog includes custom PNG icon and UiTree.
+    // Initial catalog includes custom PNG icon, followed by individual UiTreeUpdate.
     let catalog = ui::decode_catalog(&recv_record(&mut events, cap_id, ui::CATALOG_TYPE_URL).await).unwrap();
     assert_eq!(catalog.extensions.len(), 1);
     assert_eq!(catalog.extensions[0].icon_png, TINY_PNG);
+    let init_tree = ui::decode_tree_update(&recv_record(&mut events, cap_id, ui::TREE_UPDATE_TYPE_URL).await).unwrap();
+    assert!(init_tree.ui_tree.is_some());
 
     // Toggle round-trip over QUIC -> stdio -> UiTreeUpdate.
     session

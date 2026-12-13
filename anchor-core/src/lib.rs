@@ -123,6 +123,43 @@ impl AnchorCore {
         ))
     }
 
+    /// Start `AnchorCore` with local out-of-process extension supervision enabled
+    /// under `extensions_dir`. Other constructors leave local extension execution
+    /// disabled so headless embedders and tests never spawn user binaries.
+    pub fn start_with_extensions(
+        config: CoreConfig,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+        providers: CapabilityRegistry,
+        extensions_dir: PathBuf,
+        enabled_extensions_path: PathBuf,
+    ) -> Result<Self, EndpointError> {
+        let mut config = config;
+        if !providers.is_empty() {
+            if config.endpoint.session_identity.endpoints.is_empty() {
+                config
+                    .endpoint
+                    .session_identity
+                    .endpoints
+                    .push(anchor_sdk::v2::EndpointAdvertisement {
+                        endpoint_id: "io.anchor.node".into(),
+                        capabilities: Vec::new(),
+                    });
+            }
+            providers.merge_into_endpoint(&mut config.endpoint.session_identity.endpoints[0]);
+        }
+        let peers = PeersHandle::start(config.endpoint)?;
+        Ok(Self::from_peers_with_extensions(
+            peers,
+            config.shared_folder,
+            config.environment,
+            config.output_backend,
+            bluetooth_backend,
+            providers,
+            extensions_dir,
+            enabled_extensions_path,
+        ))
+    }
+
     pub fn from_peers(
         peers: PeersHandle,
         shared_folder: PathBuf,
@@ -164,20 +201,14 @@ impl AnchorCore {
         bluetooth_backend: Arc<dyn BluetoothBackend>,
         providers: CapabilityRegistry,
     ) -> Self {
-        let base_config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("anchor");
-        Self::from_peers_with_extensions(
+        Self::build_core(
             peers,
             shared_folder,
             environment,
             output_backend,
             bluetooth_backend,
             providers,
-            base_config.join("extensions"),
-            base_config.join("v2").join("enabled_extensions.json"),
+            None,
         )
     }
 
@@ -192,6 +223,27 @@ impl AnchorCore {
         extensions_dir: PathBuf,
         enabled_extensions_path: PathBuf,
     ) -> Self {
+        Self::build_core(
+            peers,
+            shared_folder,
+            environment,
+            output_backend,
+            bluetooth_backend,
+            providers,
+            Some((extensions_dir, enabled_extensions_path)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_core(
+        peers: PeersHandle,
+        shared_folder: PathBuf,
+        environment: EnvironmentCapabilities,
+        output_backend: Box<dyn OutputBackend>,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+        providers: CapabilityRegistry,
+        extensions_paths: Option<(PathBuf, PathBuf)>,
+    ) -> Self {
         let display = DisplayHandle::spawn(peers.clone(), output_backend);
         let input = InputHandle::spawn(peers.clone());
         let clipboard = ClipboardHandle::spawn(peers.clone());
@@ -204,12 +256,12 @@ impl AnchorCore {
         let themes = ThemesHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
         let system = SystemHandle::new(environment);
-        let extensions = ExtensionsHandle::spawn(
-            peers.clone(),
-            system.clone(),
-            extensions_dir,
-            enabled_extensions_path,
-        );
+        let extensions = match extensions_paths {
+            Some((dir, enabled_path)) => {
+                ExtensionsHandle::spawn(peers.clone(), system.clone(), dir, enabled_path)
+            }
+            None => ExtensionsHandle::disabled(),
+        };
         providers.spawn(peers.clone(), system.clone());
 
         // Stream peer lifecycle events straight into `system.logs` so the Logs

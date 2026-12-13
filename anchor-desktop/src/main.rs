@@ -128,7 +128,12 @@ fn main() {
 
     let core = {
         let _guard = rt.enter();
-        AnchorCore::start_with_bluetooth(
+        let extensions_dir = config_dir
+            .parent()
+            .unwrap_or(&config_dir)
+            .join("extensions");
+        let enabled_extensions_path = config_dir.join("enabled_extensions.json");
+        AnchorCore::start_with_extensions(
             CoreConfig {
                 endpoint: EndpointConfig {
                     bind_address: "0.0.0.0:5027".parse().unwrap(),
@@ -148,6 +153,9 @@ fn main() {
                 output_backend,
             },
             Arc::new(anchor::platform::bluetooth::LinuxBluetoothBackend),
+            anchor_core::CapabilityRegistry::new(),
+            extensions_dir,
+            enabled_extensions_path,
         )
         .expect("start AnchorCore")
     };

@@ -535,7 +535,7 @@ impl BluetoothBackend for LinuxBluetoothBackend {
     }
 
     fn probe_call_audio(&self, mac: Option<[u8; 6]>) -> CallAudioProbe {
-        let (mut hfp_active, mut a2dp_active, active_device_mac) =
+        let (hfp_active, a2dp_active, active_device_mac) =
             // Primary path: WirePlumber `wpctl` (preinstalled on Ubuntu 24/26, Fedora, Arch).
             if let Some(status) = Command::new("wpctl")
                 .args(["status", "-n"])
@@ -594,7 +594,6 @@ impl BluetoothBackend for LinuxBluetoothBackend {
                 }
                 (hfp, a2dp, active_mac)
             };
-        let _ = (&mut hfp_active, &mut a2dp_active);
 
         let (_, mic_muted) = Command::new("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])

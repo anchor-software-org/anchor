@@ -298,7 +298,9 @@ impl CapabilityRegistry {
                             endpoint_id,
                             session,
                         };
-                        provider.on_record(ctx, type_url, payload).await;
+                        tokio::spawn(async move {
+                            provider.on_record(ctx, type_url, payload).await;
+                        });
                     }
                     Ok(PeerEvent::SessionEvent {
                         peer,
@@ -312,10 +314,17 @@ impl CapabilityRegistry {
                         if let Some((_, provider)) =
                             active.remove(&(peer, generation, capability_session_id))
                         {
-                            provider.on_close(peer, generation, capability_session_id).await;
+                            tokio::spawn(async move {
+                                provider.on_close(peer, generation, capability_session_id).await;
+                            });
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        system.push_log(format!(
+                            "custom capability router lagged; dropped {skipped} peer events"
+                        ));
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                     _ => {}
                 }

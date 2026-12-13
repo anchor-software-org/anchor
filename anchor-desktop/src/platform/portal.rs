@@ -97,21 +97,32 @@ impl ActivePortalSession {
         (self.devices & DEVICE_KEYBOARD) != 0
     }
 
-    /// Duplicate the PipeWire remote fd so `pw_context_connect_fd` can take
-    /// ownership without invalidating the shared session fd.
+    /// Request a fresh PipeWire remote fd from `ScreenCast.OpenPipeWireRemote`
+    /// so each `pw_context_connect_fd` core owns an independent socket instead of
+    /// sharing a `dup()`ed byte stream.
     pub fn dup_pipewire_fd(&self) -> Result<RawFd, String> {
-        let fd = self
-            .pipewire_fd
-            .as_ref()
-            .ok_or_else(|| "portal session has no PipeWire remote fd".to_string())?;
-        let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if duped < 0 {
-            return Err(format!(
-                "failed to dup PipeWire fd: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(duped)
+        use std::os::fd::IntoRawFd;
+        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let reply = self
+            .conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some(SCREENCAST_IFACE),
+                "OpenPipeWireRemote",
+                &(
+                    ObjectPath::try_from(self.session_handle.as_str())
+                        .map_err(|e| format!("invalid portal session path: {e}"))?,
+                    opts,
+                ),
+            )
+            .map_err(|e| format!("ScreenCast.OpenPipeWireRemote failed: {e}"))?;
+        let body = reply.body();
+        let fd: OwnedFd = body
+            .deserialize::<zbus::zvariant::OwnedFd>()
+            .map_err(|e| format!("failed to deserialize PipeWire fd: {e}"))?
+            .into();
+        Ok(fd.into_raw_fd())
     }
 }
 
@@ -178,6 +189,7 @@ impl PortalSessionManager {
         let attempt = self.negotiate_session(stored_token.as_deref(), prefer_virtual);
         let sess = match attempt {
             Ok(s) => s,
+            Err(err) if err.contains("user cancelled") => return Err(err),
             Err(_) if stored_token.is_some() => {
                 // Saved restore token may have been revoked or invalidated by a compositor restart.
                 clear_restore_token();
@@ -535,13 +547,25 @@ fn load_restore_token() -> Option<String> {
 }
 
 fn save_restore_token(token: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
     let Some(path) = restore_token_path() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(path, token);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = file.write_all(token.as_bytes());
+    }
 }
 
 fn clear_restore_token() {
@@ -936,26 +960,57 @@ pub fn open_path(path: &std::path::Path, reveal_directory: bool) {
 }
 
 fn open_via_portal(path: &std::path::Path, reveal_directory: bool) -> Result<(), String> {
-    use std::collections::HashMap;
     use std::fs::File;
-    use zbus::zvariant::{Fd, Value};
+    use zbus::zvariant::{Fd, OwnedObjectPath};
 
     let file = File::open(path).map_err(|e| e.to_string())?;
     let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let unique = conn
+        .unique_name()
+        .ok_or_else(|| "missing D-Bus unique name".to_string())?;
+    static OPEN_URI_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let token = format!(
+        "anchor_open_{}",
+        OPEN_URI_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let handle_path = portal_request_path(unique.as_str(), &token);
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(PORTAL_REQUEST_IFACE)
+        .map_err(|e| e.to_string())?
+        .member("Response")
+        .map_err(|e| e.to_string())?
+        .path(handle_path.as_str())
+        .map_err(|e| e.to_string())?
+        .build();
+    let iter = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(8))
+        .map_err(|e| e.to_string())?;
+
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(token.as_str()));
     let method = if reveal_directory && path.is_file() {
         "OpenDirectory"
     } else {
         "OpenFile"
     };
-    conn.call_method(
-        Some("org.freedesktop.portal.Desktop"),
-        "/org/freedesktop/portal/desktop",
-        Some("org.freedesktop.portal.OpenURI"),
-        method,
-        &("", Fd::from(&file), options),
-    )
-    .map_err(|e| e.to_string())?;
+    let reply = conn
+        .call_method(
+            Some(PORTAL_DEST),
+            PORTAL_PATH,
+            Some("org.freedesktop.portal.OpenURI"),
+            method,
+            &("", Fd::from(&file), options),
+        )
+        .map_err(|e| e.to_string())?;
+    let actual_path: OwnedObjectPath = reply.body().deserialize().map_err(|e| e.to_string())?;
+    if actual_path.as_str() == handle_path {
+        match wait_portal_response(iter, actual_path.as_str(), method) {
+            Ok(_) => return Ok(()),
+            // User cancelled chooser — do not double-open via xdg-open.
+            Err(e) if e.contains("user cancelled") => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
     Ok(())
 }
 
@@ -999,7 +1054,6 @@ const PW_STREAM_FLAG_DRIVER: u32 = 1 << 3;
 const PW_VERSION_STREAM_EVENTS: u32 = 2;
 const PW_STREAM_STATE_ERROR: c_int = -1;
 
-const SPA_DATA_MEM_PTR: u32 = 1;
 const SPA_DATA_MEM_FD: u32 = 2;
 
 #[repr(C)]
@@ -1552,12 +1606,6 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                 } else {
                     None
                 }
-            } else if spa_data.data_type == SPA_DATA_MEM_PTR
-                && !spa_data.data.is_null()
-                && needed > 0
-            {
-                let slice = unsafe { std::slice::from_raw_parts(spa_data.data.cast::<u8>(), needed) };
-                Some(slice.to_vec())
             } else {
                 None
             };

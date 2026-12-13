@@ -142,6 +142,12 @@ struct ManagedExtension {
 }
 
 impl ExtensionsHandle {
+    pub fn disabled() -> Self {
+        let (state_tx, _rx) = watch::channel(ExtensionsState::default());
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        Self { state_tx, cmd_tx }
+    }
+
     pub fn spawn(
         peers: PeersHandle,
         system: SystemHandle,
@@ -340,7 +346,7 @@ async fn run_extensions_actor(
     let pinned_store_path = enabled_store_path.with_file_name("pinned_extensions.json");
     let mut pinned_ids = load_enabled_set(&pinned_store_path);
     let mut managed: BTreeMap<String, ManagedExtension> = BTreeMap::new();
-    let (child_tx, mut child_rx) = mpsc::unbounded_channel::<ChildMsg>();
+    let (child_tx, mut child_rx) = mpsc::channel::<ChildMsg>(256);
 
     // Active `org.anchor.ui@1` capability sessions by peer.
     let mut ui_sessions: HashMap<PeerId, u64> = HashMap::new();
@@ -545,10 +551,12 @@ async fn run_extensions_actor(
                                 let retry_run = run_id;
                                 tokio::spawn(async move {
                                     tokio::time::sleep(delay).await;
-                                    let _ = retry_tx.send(ChildMsg::RetryTimer {
-                                        id: retry_id,
-                                        run_id: retry_run,
-                                    });
+                                    let _ = retry_tx
+                                        .send(ChildMsg::RetryTimer {
+                                            id: retry_id,
+                                            run_id: retry_run,
+                                        })
+                                        .await;
                                 });
                             }
                             let rec = ext.record.clone();
@@ -604,13 +612,7 @@ async fn run_extensions_actor(
                                 .is_ok()
                             {
                                 ui_sessions.insert(peer, capability_session_id);
-                                let catalog = build_catalog(&managed);
-                                let _ = session
-                                    .send_record(
-                                        capability_session_id,
-                                        ui::CATALOG_TYPE_URL,
-                                        ui::encode_catalog(&catalog),
-                                    )
+                                send_catalog_and_trees(&session, capability_session_id, &managed)
                                     .await;
                             }
                         }
@@ -639,14 +641,12 @@ async fn run_extensions_actor(
                                     if let Ok(Some((_, session))) =
                                         peers.session_for(peer, LinkPreference::Fastest).await
                                     {
-                                        let catalog = build_catalog(&managed);
-                                        let _ = session
-                                            .send_record(
-                                                capability_session_id,
-                                                ui::CATALOG_TYPE_URL,
-                                                ui::encode_catalog(&catalog),
-                                            )
-                                            .await;
+                                        send_catalog_and_trees(
+                                            &session,
+                                            capability_session_id,
+                                            &managed,
+                                        )
+                                        .await;
                                     }
                                 }
                                 Ok(ExtensionControlAction::ExtensionControlRestart) => {
@@ -679,7 +679,7 @@ fn rescan_extensions(
     enabled_ids: &BTreeSet<String>,
     pinned_ids: &BTreeSet<String>,
     managed: &mut BTreeMap<String, ManagedExtension>,
-    child_tx: &mpsc::UnboundedSender<ChildMsg>,
+    child_tx: &mpsc::Sender<ChildMsg>,
     system: &SystemHandle,
 ) {
     let discovered = discover_manifests(dir, system);
@@ -741,6 +741,53 @@ fn rescan_extensions(
     }
 }
 
+/// Read a single newline-delimited line without buffering past `max_bytes`.
+/// Returns `Ok(None)` on EOF, `Ok(Some(Ok(line)))` for a valid line, or
+/// `Ok(Some(Err(())))` if the line exceeded `max_bytes` (the remainder of the
+/// oversized line is drained safely).
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<Result<String, ()>>> {
+    let mut out = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() && !exceeded {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if out.len() + pos > max_bytes {
+                    exceeded = true;
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = buf.len();
+        if !exceeded {
+            if out.len() + len > max_bytes {
+                exceeded = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(len);
+    }
+    if exceeded {
+        Ok(Some(Err(())))
+    } else {
+        Ok(Some(Ok(String::from_utf8_lossy(&out).into_owned())))
+    }
+}
+
 fn stop_child(ext: &mut ManagedExtension) {
     ext.run_id = ext.run_id.wrapping_add(1);
     ext.stdin_tx = None;
@@ -751,7 +798,7 @@ fn stop_child(ext: &mut ManagedExtension) {
 
 fn spawn_child(
     ext: &mut ManagedExtension,
-    child_tx: &mpsc::UnboundedSender<ChildMsg>,
+    child_tx: &mpsc::Sender<ChildMsg>,
     system: &SystemHandle,
 ) {
     ext.run_id = ext.run_id.wrapping_add(1);
@@ -816,80 +863,71 @@ fn spawn_child(
         });
     }
 
-    // Private stdout NDJSON reader task.
+    // Private stdout NDJSON reader task (bounded framing, bounded queue).
     if let Some(stdout) = stdout {
         let tx = child_tx.clone();
         let ext_id = id.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                match reader.read_line(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) if n > MAX_LINE_BYTES => {
-                        let _ = tx.send(ChildMsg::ProtocolError {
+            while let Ok(Some(line_res)) = read_bounded_line(&mut reader, MAX_LINE_BYTES).await {
+                let line = match line_res {
+                    Ok(s) => s,
+                    Err(()) => {
+                        let _ = tx.try_send(ChildMsg::ProtocolError {
                             id: ext_id.clone(),
                             run_id,
                             message: format!("stdout line exceeded {MAX_LINE_BYTES} bytes"),
                         });
                         continue;
                     }
-                    Ok(_) => {
-                        let trimmed = buf.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        match parse_extension_stdout(trimmed) {
-                            Ok(ParsedStdout::Ui(tree)) => {
-                                let _ = tx.send(ChildMsg::UiTree {
-                                    id: ext_id.clone(),
-                                    run_id,
-                                    tree,
-                                });
-                            }
-                            Ok(ParsedStdout::Toast(toast)) => {
-                                let _ = tx.send(ChildMsg::Toast {
-                                    id: ext_id.clone(),
-                                    run_id,
-                                    toast,
-                                });
-                            }
-                            Ok(ParsedStdout::Ignore) => {}
-                            Err(err) => {
-                                let _ = tx.send(ChildMsg::ProtocolError {
-                                    id: ext_id.clone(),
-                                    run_id,
-                                    message: err,
-                                });
-                            }
-                        }
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match parse_extension_stdout(trimmed) {
+                    Ok(ParsedStdout::Ui(tree)) => {
+                        let _ = tx.try_send(ChildMsg::UiTree {
+                            id: ext_id.clone(),
+                            run_id,
+                            tree,
+                        });
+                    }
+                    Ok(ParsedStdout::Toast(toast)) => {
+                        let _ = tx.try_send(ChildMsg::Toast {
+                            id: ext_id.clone(),
+                            run_id,
+                            toast,
+                        });
+                    }
+                    Ok(ParsedStdout::Ignore) => {}
+                    Err(err) => {
+                        let _ = tx.try_send(ChildMsg::ProtocolError {
+                            id: ext_id.clone(),
+                            run_id,
+                            message: err,
+                        });
                     }
                 }
             }
         });
     }
 
-    // Stderr capture task.
+    // Stderr capture task (bounded framing, bounded queue).
     if let Some(stderr) = stderr {
         let tx = child_tx.clone();
         let ext_id = id.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
-            let mut buf = String::new();
-            loop {
-                buf.clear();
-                match reader.read_line(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = buf.trim_end().to_string();
-                        if !line.is_empty() {
-                            let _ = tx.send(ChildMsg::StderrLine {
-                                id: ext_id.clone(),
-                                run_id,
-                                line,
-                            });
-                        }
+            while let Ok(Some(line_res)) = read_bounded_line(&mut reader, 8192).await {
+                if let Ok(raw) = line_res {
+                    let line = raw.trim_end().to_string();
+                    if !line.is_empty() {
+                        let _ = tx.try_send(ChildMsg::StderrLine {
+                            id: ext_id.clone(),
+                            run_id,
+                            line,
+                        });
                     }
                 }
             }
@@ -908,7 +946,7 @@ fn spawn_child(
                     Ok(s) => s.to_string(),
                     Err(e) => format!("wait error: {e}"),
                 };
-                let _ = tx.send(ChildMsg::Exited { id, run_id, status });
+                let _ = tx.send(ChildMsg::Exited { id, run_id, status }).await;
             }
         }
     });
@@ -928,20 +966,51 @@ fn publish_state(
 ) {
     let prev_rev = state_tx.borrow().revision;
     let extensions = managed.values().map(|m| m.record.clone()).collect();
-    let _ = state_tx.send(ExtensionsState {
+    state_tx.send_replace(ExtensionsState {
         extensions_dir: extensions_dir.to_path_buf(),
         extensions,
         revision: prev_rev.saturating_add(1),
     });
 }
 
-fn build_catalog(managed: &BTreeMap<String, ManagedExtension>) -> ExtensionCatalog {
+fn build_catalog_metadata(managed: &BTreeMap<String, ManagedExtension>) -> ExtensionCatalog {
     ExtensionCatalog {
         extensions: managed
             .values()
             .filter(|m| m.record.enabled)
-            .map(|m| m.record.to_descriptor())
+            .map(|m| {
+                let mut desc = m.record.to_descriptor();
+                // Send UiTrees individually via UiTreeUpdate so the aggregate
+                // ExtensionCatalog record stays well below the 1 MiB SDK cap.
+                desc.ui_tree = None;
+                desc
+            })
             .collect(),
+    }
+}
+
+async fn send_catalog_and_trees(
+    session: &anchor_sdk::Session,
+    cap_id: u64,
+    managed: &BTreeMap<String, ManagedExtension>,
+) {
+    let payload = ui::encode_catalog(&build_catalog_metadata(managed));
+    let _ = session
+        .send_record(cap_id, ui::CATALOG_TYPE_URL, payload)
+        .await;
+    for ext in managed.values().filter(|m| m.record.enabled) {
+        if ext.record.ui_tree.is_some() {
+            let update = UiTreeUpdate {
+                extension_id: ext.record.id.clone(),
+                status: ext.record.status as i32,
+                error: ext.record.error.clone(),
+                ui_tree: ext.record.ui_tree.clone(),
+                toast: None,
+            };
+            let _ = session
+                .send_record(cap_id, ui::TREE_UPDATE_TYPE_URL, ui::encode_tree_update(&update))
+                .await;
+        }
     }
 }
 
@@ -953,12 +1022,9 @@ async fn broadcast_catalog(
     if ui_sessions.is_empty() {
         return;
     }
-    let payload = ui::encode_catalog(&build_catalog(managed));
     for (&peer, &cap_id) in ui_sessions {
         if let Ok(Some((_, session))) = peers.session_for(peer, LinkPreference::Fastest).await {
-            let _ = session
-                .send_record(cap_id, ui::CATALOG_TYPE_URL, payload.clone())
-                .await;
+            send_catalog_and_trees(&session, cap_id, managed).await;
         }
     }
 }

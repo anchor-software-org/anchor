@@ -160,9 +160,11 @@ fn run_capture_and_stream(
     let mut backend: Box<dyn CaptureBackend> = capture_factory();
     if let Err(err) = backend.init() {
         system.push_log(format!("screen capture init failed: {err}"));
-        system.update_environment(|env| {
-            env.screen_capture = CapabilityStatus::unavailable(err.clone());
-        });
+        if !err.contains("user cancelled") {
+            system.update_environment(|env| {
+                env.screen_capture = CapabilityStatus::unavailable(err.clone());
+            });
+        }
         return;
     }
 

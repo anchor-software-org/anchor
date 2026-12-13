@@ -125,6 +125,20 @@ fn validate_node(node: &UiNode, depth: usize, nodes: &mut usize) -> Result<(), S
     let Some(kind) = node.kind.as_ref() else {
         return Err("UiNode missing kind".into());
     };
+    if let UiNodeKind::Slider(sl) = kind {
+        if !sl.min.is_finite() || !sl.max.is_finite() || !sl.value.is_finite() || !sl.step.is_finite() {
+            return Err(format!("slider '{}' contains non-finite bounds or value", sl.id));
+        }
+        if sl.min >= sl.max {
+            return Err(format!(
+                "slider '{}' has invalid bounds (min {} >= max {})",
+                sl.id, sl.min, sl.max
+            ));
+        }
+        if sl.step < 0.0 {
+            return Err(format!("slider '{}' has negative step {}", sl.id, sl.step));
+        }
+    }
     let children: &[UiNode] = match kind {
         UiNodeKind::Vstack(v) => &v.children,
         UiNodeKind::Hstack(h) => &h.children,

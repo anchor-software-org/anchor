@@ -29,6 +29,7 @@ class ExtensionsPlugin(private val context: android.content.Context) : Plugin {
         context.getSharedPreferences("anchor_extensions", android.content.Context.MODE_PRIVATE)
     }
 
+    private val sendDispatcher = Dispatchers.IO.limitedParallelism(1)
     private var scope: CoroutineScope? = null
     @Volatile private var sdkCapability: AnchorCapability? = null
 
@@ -148,7 +149,7 @@ class ExtensionsPlugin(private val context: android.content.Context) : Plugin {
     private fun sendEventPayload(bytes: ByteArray) {
         val cap = sdkCapability ?: return
         val s = scope ?: return
-        s.launch(Dispatchers.IO) {
+        s.launch(sendDispatcher) {
             runCatching { cap.sendRecord(UiProtocol.EVENT_TYPE_URL, bytes) }
                 .onFailure { Log.w(TAG, "Failed sending UiEvent: ${it.message}") }
         }
@@ -157,7 +158,7 @@ class ExtensionsPlugin(private val context: android.content.Context) : Plugin {
     private fun sendControl(extensionId: String, action: ExtensionControlAction) {
         val cap = sdkCapability ?: return
         val s = scope ?: return
-        s.launch(Dispatchers.IO) {
+        s.launch(sendDispatcher) {
             runCatching {
                 cap.sendRecord(
                     UiProtocol.CONTROL_TYPE_URL,

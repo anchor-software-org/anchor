@@ -123,7 +123,10 @@ impl OutputBackend for HyprlandOutputBackend {
 
         let hz = (refresh_mhz.unwrap_or(60_000) / 1000).max(30);
         let rule = format!("{},{width}x{height}@{hz},auto,1", created.name);
-        let _ = Self::run_hyprctl(["keyword", "monitor", &rule]);
+        if let Err(err) = Self::run_hyprctl(["keyword", "monitor", &rule]) {
+            let _ = Self::run_hyprctl(["output", "remove", &created.name]);
+            return Err(format!("failed to configure {}: {err}", created.name));
+        }
 
         Ok(OutputInfo {
             id: OutputId(created.name.clone()),

@@ -5,9 +5,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -219,7 +221,19 @@ private fun ExtensionCard(ext: ExtensionDescriptor, pinned: Boolean, plugin: Ext
 fun ExtensionIcon(iconName: String, iconPng: ByteArray) {
     val bitmap = remember(iconPng.contentHashCode()) {
         if (iconPng.isNotEmpty()) {
-            runCatching { BitmapFactory.decodeByteArray(iconPng, 0, iconPng.size)?.asImageBitmap() }.getOrNull()
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(iconPng, 0, iconPng.size, bounds)
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                if (maxDim <= 0 || maxDim > 1024) {
+                    null
+                } else {
+                    var sample = 1
+                    while (maxDim / sample > 96) sample *= 2
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    BitmapFactory.decodeByteArray(iconPng, 0, iconPng.size, opts)?.asImageBitmap()
+                }
+            }.getOrNull()
         } else {
             null
         }
@@ -437,9 +451,19 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
         }
         UiNode.KindCase.SLIDER -> {
             val sl = node.slider
-            val min = sl.min
-            val max = if (sl.max > sl.min) sl.max else sl.min + 1f
-            var localValue by remember(sl.id, sl.value) { mutableFloatStateOf(sl.value.coerceIn(min, max)) }
+            val min = if (sl.min.isFinite()) sl.min else 0f
+            val max = if (sl.max.isFinite() && sl.max > min) sl.max else min + 1f
+            val step = if (sl.step.isFinite() && sl.step > 0f) sl.step else 0f
+            fun quantize(v: Float): Float {
+                val clamped = v.coerceIn(min, max)
+                return if (step > 0f) {
+                    (min + kotlin.math.round((clamped - min) / step) * step).coerceIn(min, max)
+                } else {
+                    clamped
+                }
+            }
+            val initial = if (sl.value.isFinite()) quantize(sl.value) else min
+            var localValue by remember(sl.id, initial) { mutableFloatStateOf(initial) }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(sl.label, color = ActiveAnchorPalette.textPrimary, fontSize = 13.sp)
@@ -455,9 +479,12 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
                     enabled = !sl.disabled,
                     valueRange = min..max,
                     onValueChange = {
-                        localValue = it
-                        if (sl.optimistic) {
-                            plugin.sendSlider(extId, sl.id, it)
+                        val q = quantize(it)
+                        if (q != localValue) {
+                            localValue = q
+                            if (sl.optimistic) {
+                                plugin.sendSlider(extId, sl.id, q)
+                            }
                         }
                     },
                     onValueChangeFinished = {
@@ -473,7 +500,9 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
                     Text(sel.label, color = NordLight2, fontSize = 12.sp)
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     sel.optionsList.forEach { opt ->
