@@ -62,6 +62,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val desktopIp = _desktopIp.asStateFlow()
 
     fun setDesktopIp(ip: String) {
+        if (ip != _desktopIp.value) {
+            // User is manually typing a desktop address — pause auto-reconnect
+            // so the previous desktop does not hijack the screen mid-edit.
+            manualDisconnect = true
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
         _desktopIp.value = ip
         prefs.edit().putString("desktop_ip", ip).apply()
     }
@@ -300,6 +307,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             connectionState.collect { state ->
                 if (state.status == ConnectionStatus.CONNECTED) {
+                    manualDisconnect = false
                     stopDiscovery()
                 } else {
                     startDiscovery()
@@ -317,7 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (connectionState.value.status == ConnectionStatus.DISCONNECTED) {
                     pickAutoConnectTarget()?.let { target ->
                         Log.i("anchor", "Auto-connect on startup to $target")
-                        connectToPc(target)
+                        connectToPc(target, isAutoReconnect = true)
                     }
                 }
             }
@@ -342,7 +350,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    fun connectToPc(ip: String) {
+    /**
+     * Send a lightweight `ANCHOR_PROBE_V1` UDP datagram to `host:5028` so a
+     * manually-entered IP can be identified as either an alternate IP for an
+     * already-trusted desktop or a brand-new desktop that needs pairing.
+     */
+    private suspend fun probeDesktopId(host: String): String? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                java.net.DatagramSocket().use { sock ->
+                    sock.soTimeout = 800
+                    val addr = java.net.InetAddress.getByName(host)
+                    val req = "ANCHOR_PROBE_V1".toByteArray(Charsets.UTF_8)
+                    sock.send(java.net.DatagramPacket(req, req.size, addr, 5028))
+                    val buf = ByteArray(4096)
+                    val resp = java.net.DatagramPacket(buf, buf.size)
+                    sock.receive(resp)
+                    val text = String(resp.data, 0, resp.length, Charsets.UTF_8)
+                    val jsonStart = text.indexOf('{')
+                    if (jsonStart < 0) return@use null
+                    val obj = org.json.JSONObject(text.substring(jsonStart))
+                    obj.optString("device_id").ifBlank { obj.optString("node_id") }.ifBlank { null }
+                }
+            }.getOrNull()
+        }
+
+    fun connectToPc(ip: String, isAutoReconnect: Boolean = false) {
         try {
             val clean = ip.trim()
             Log.i("anchor", "Connect button requested: host=$clean")
@@ -365,24 +398,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 return
             }
-            manualDisconnect = false
+            if (!isAutoReconnect) {
+                // Keep auto-reconnect suppressed until this manual attempt actually
+                // connects so a failure/timeout never snaps back to another desktop.
+                manualDisconnect = true
+                reconnectJob?.cancel()
+                reconnectJob = null
+            }
             lastConnectedIp = clean
-            // A host/IP alone does not include the desktop identity needed for
-            // certificate-pinned QUIC. Map it to an exact saved address first,
-            // otherwise reuse the last (or only) paired desktop so entering an
-            // alternate LAN/Tailscale address reconnects instead of re-pairing.
-            val desktopId = com.anchor.data.ReconnectPolicy.manualAddressDeviceId(
-                address = clean,
-                discovered = allDiscovered(),
-                savedDeviceLastIps = trustedStore.devices.mapValues { (_, device) -> device.lastIp },
-                lastConnectedDeviceId = lastConnectedDeviceId,
-            )
-            if (desktopId == null) {
-                Log.i("anchor", "Starting direct pairing for new host=$clean")
-                networkPlugin.pairDirect(clean)
+
+            val discovered = allDiscovered()
+            val savedIps = trustedStore.devices.mapValues { (_, device) -> device.lastIp }
+            val exactId = discovered.firstOrNull {
+                it.ip == clean && it.deviceId != null && it.deviceId in savedIps
+            }?.deviceId ?: savedIps.entries.firstOrNull { (_, lastIp) -> lastIp == clean }?.key
+
+            if (exactId != null) {
+                networkPlugin.connect(clean, exactId)
                 return
             }
-            networkPlugin.connect(clean, desktopId)
+
+            if (isAutoReconnect) {
+                val fallbackId = com.anchor.data.ReconnectPolicy.manualAddressDeviceId(
+                    address = clean,
+                    discovered = discovered,
+                    savedDeviceLastIps = savedIps,
+                    lastConnectedDeviceId = lastConnectedDeviceId,
+                )
+                if (fallbackId != null) {
+                    networkPlugin.connect(clean, fallbackId)
+                }
+                return
+            }
+
+            // Unknown IP entered manually: probe UDP 5028 first to distinguish
+            // an alternate IP for a paired desktop from a brand-new desktop.
+            viewModelScope.launch {
+                val probedId = probeDesktopId(clean)
+                if (probedId != null) {
+                    if (probedId in savedIps) {
+                        Log.i("anchor", "Probed $clean as trusted desktop=$probedId")
+                        networkPlugin.connect(clean, probedId)
+                    } else {
+                        Log.i("anchor", "Probed $clean as new desktop=$probedId; starting direct pairing")
+                        networkPlugin.pairDirect(clean)
+                    }
+                    return@launch
+                }
+                val fallbackId = com.anchor.data.ReconnectPolicy.manualAddressDeviceId(
+                    address = clean,
+                    discovered = allDiscovered(),
+                    savedDeviceLastIps = trustedStore.devices.mapValues { (_, d) -> d.lastIp },
+                    lastConnectedDeviceId = lastConnectedDeviceId,
+                )
+                if (fallbackId == null) {
+                    Log.i("anchor", "Starting direct pairing for new host=$clean")
+                    networkPlugin.pairDirect(clean)
+                } else {
+                    networkPlugin.connect(clean, fallbackId)
+                }
+            }
         } catch (e: Exception) {
             Log.e("anchor", "connectToPc failed: ${e.message}", e)
             broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
@@ -428,7 +503,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.i("anchor", "Auto-reconnect: no target available (attempt $attempt)")
                 } else {
                     Log.i("anchor", "Auto-reconnect attempt $attempt to $target")
-                    connectToPc(target)
+                    connectToPc(target, isAutoReconnect = true)
                 }
                 delay(delayMs)
                 delayMs = (delayMs * 2).coerceAtMost(30_000)
