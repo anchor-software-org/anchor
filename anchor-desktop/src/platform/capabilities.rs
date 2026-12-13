@@ -39,7 +39,7 @@ use crate::{
         camera,
         hyprland::HyprlandOutputBackend,
         portal::{
-            PipeWireLib, PortalCaptureBackend, PortalOutputBackend, PortalRemoteDesktopInput,
+            PortalCaptureBackend, PortalOutputBackend, PortalRemoteDesktopInput,
             PortalSessionManager,
         },
         sway::SwayOutputBackend,
@@ -143,7 +143,7 @@ impl HostProbe {
             hyprctl: find_in_path("hyprctl"),
             v4l2loopback_device: camera::detect_loopback_device().is_some(),
             pkexec: find_in_path("pkexec"),
-            pipewire_lib: PipeWireLib::is_available(),
+            pipewire_lib: anchor_pipewire::is_available(),
         };
 
         Self {

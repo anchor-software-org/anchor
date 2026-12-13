@@ -861,7 +861,7 @@ fn warmup_device(fd: RawFd, width: u32, height: u32) {
 
 enum CameraFrameSink {
     V4l2(RawFd),
-    PipeWire(crate::platform::portal::PipeWireCameraSink),
+    PipeWire(anchor_pipewire::PipeWireCameraSink),
 }
 
 impl CameraFrameSink {
@@ -876,7 +876,7 @@ impl CameraFrameSink {
 }
 
 fn spawn_pipewire_decoder() -> Result<SyncSender<Vec<u8>>, String> {
-    let pw = crate::platform::portal::PipeWireCameraSink::new(
+    let pw = anchor_pipewire::PipeWireCameraSink::new(
         OUTPUT_WIDTH as u32,
         OUTPUT_HEIGHT as u32,
     )?;
