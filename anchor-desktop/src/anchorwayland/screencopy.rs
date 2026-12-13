@@ -322,10 +322,14 @@ impl CaptureBackend for WaylandScreencopyBackend {
             return Err("No displays available for capture".to_string());
         }
 
-        // Verify DMA-BUF protocol is available (needed for GPU zero-copy)
-        if self.wao.state.zwlr_linux_dmabuf.is_none() {
+        // Verify at least one buffer sharing protocol is available:
+        // DMA-BUF for zero-copy GPU capture, or wl_shm for software/VM compositors.
+        let has_dmabuf = self.wao.state.zwlr_linux_dmabuf.is_some();
+        let has_shm = self.wao.state.wl_shm.is_some();
+        if !has_dmabuf && !has_shm {
             return Err(
-                "DMA-BUF protocol (zwp_linux_dmabuf_v1) not available — GPU buffer sharing not supported".to_string(),
+                "Neither DMA-BUF (zwp_linux_dmabuf_v1) nor wl_shm is available for screen capture"
+                    .to_string(),
             );
         }
 
@@ -340,8 +344,22 @@ impl CaptureBackend for WaylandScreencopyBackend {
         // Wait for buffer parameters from compositor
         self.wait_for_buffer_params()?;
 
-        // Setup wl_buffer
-        self.try_setup_buffer()?;
+        // Setup wl_buffer: prefer DMA-BUF zero-copy when advertised, otherwise
+        // fall back cleanly to reusable wl_shm CPU capture.
+        if has_dmabuf && self.wao.state.dmabuf_params.buffer_width > 0 {
+            if let Err(dmabuf_err) = self.try_setup_buffer() {
+                if has_shm {
+                    log::warn!(
+                        "DMA-BUF capture buffer setup failed ({dmabuf_err}); falling back to wl_shm"
+                    );
+                    self.setup_cpu_buffer()?;
+                } else {
+                    return Err(dmabuf_err);
+                }
+            }
+        } else {
+            self.setup_cpu_buffer()?;
+        }
 
         self.initialized = true;
         self.current_output_index = 0; // Initialized for output 0

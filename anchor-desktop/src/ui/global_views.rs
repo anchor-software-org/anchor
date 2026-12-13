@@ -463,6 +463,7 @@ impl AnchorApp {
                     .into_any_element()
             }
             GlobalView::Commands => self.render_commands_view(None, cx),
+            GlobalView::Extensions => self.render_extensions_view(cx),
             GlobalView::Themes => self.themes_panel.clone().into_any_element(),
             GlobalView::Settings => {
                 let sys = self.core.system.state();
@@ -585,11 +586,22 @@ impl AnchorApp {
                                     .flex()
                                     .flex_col()
                                     .child(list_row(
-                                        "Compositor".into(),
+                                        "Session".into(),
                                         format!(
-                                            "{} · virtual displays: {}",
-                                            sys.env.compositor,
-                                            if sys.env.virtual_displays { "supported" } else { "unavailable" }
+                                            "{} · capture: {} · virtual displays: {}",
+                                            sys.env.compositor_label(),
+                                            sys.env.screen_capture.summary(),
+                                            sys.env.virtual_displays.summary()
+                                        ),
+                                        None,
+                                    ))
+                                    .child(list_row(
+                                        "Input & Clipboard".into(),
+                                        format!(
+                                            "pointer: {} · keyboard: {} · clipboard: {}",
+                                            sys.env.pointer_input.summary(),
+                                            sys.env.keyboard_input.summary(),
+                                            sys.env.clipboard.summary()
                                         ),
                                         None,
                                     ))

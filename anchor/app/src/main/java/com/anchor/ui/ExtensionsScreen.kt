@@ -1,0 +1,524 @@
+package com.anchor.ui
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.anchor.R
+import com.anchor.plugin.ExtensionsPlugin
+import com.anchor.ui.theme.*
+import org.anchor.sdk.v2.capabilities.ui.*
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExtensionsScreen(
+    extensionsPlugin: ExtensionsPlugin,
+    isConnected: Boolean,
+    focusedExtensionId: String? = null,
+    onBack: () -> Unit,
+    onMenuClick: () -> Unit,
+) {
+    val extensions by extensionsPlugin.extensions.collectAsState()
+    val pinnedIds by extensionsPlugin.pinnedIds.collectAsState()
+    val lastToast by extensionsPlugin.lastToast.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val visibleExtensions = remember(extensions, focusedExtensionId) {
+        if (focusedExtensionId != null) {
+            extensions.filter { it.id == focusedExtensionId }
+        } else {
+            extensions
+        }
+    }
+    val topTitle = remember(visibleExtensions, focusedExtensionId) {
+        if (focusedExtensionId != null) {
+            visibleExtensions.firstOrNull()?.name ?: "Extension"
+        } else {
+            "Extensions"
+        }
+    }
+
+    LaunchedEffect(isConnected) {
+        if (isConnected) extensionsPlugin.refresh()
+    }
+
+    LaunchedEffect(lastToast) {
+        val toast = lastToast ?: return@LaunchedEffect
+        if (toast.message.isNotEmpty()) {
+            snackbarHostState.showSnackbar(toast.message)
+        }
+        extensionsPlugin.clearToast()
+    }
+
+    Scaffold(
+        containerColor = NordDark0,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = { Text(topTitle, color = ActiveAnchorPalette.textPrimary, fontWeight = FontWeight.SemiBold) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_arrow_back),
+                            contentDescription = "Back",
+                            tint = ActiveAnchorPalette.textPrimary,
+                        )
+                    }
+                },
+                actions = {
+                    if (isConnected) {
+                        TextButton(onClick = { extensionsPlugin.refresh() }) {
+                            Text("Refresh", color = AnchorSky)
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = NordDark0),
+            )
+        },
+    ) { padding ->
+        if (!isConnected) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(padding),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("Connect to a desktop to use extensions.", color = NordLight2, fontSize = 14.sp)
+            }
+            return@Scaffold
+        }
+
+        if (visibleExtensions.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxSize().padding(padding).padding(24.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "No desktop extensions enabled. Enable an extension in Anchor Desktop -> Extensions.",
+                    color = NordLight2,
+                    fontSize = 14.sp,
+                )
+            }
+            return@Scaffold
+        }
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(visibleExtensions, key = { it.id }) { ext ->
+                ExtensionCard(
+                    ext = ext,
+                    pinned = pinnedIds.contains(ext.id),
+                    plugin = extensionsPlugin,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExtensionCard(ext: ExtensionDescriptor, pinned: Boolean, plugin: ExtensionsPlugin) {
+    val (statusLabel, statusColor) = when (ext.status) {
+        ExtensionStatus.EXTENSION_STATUS_RUNNING -> "Running" to ActiveAnchorPalette.connected
+        ExtensionStatus.EXTENSION_STATUS_ERROR -> "Error" to ActiveAnchorPalette.danger
+        ExtensionStatus.EXTENSION_STATUS_CRASH_LOOP -> "Crash loop" to ActiveAnchorPalette.danger
+        else -> "Stopped" to ActiveAnchorPalette.textFaint
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(NordDark1)
+            .border(1.dp, NordDark2)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                ExtensionIcon(iconName = ext.iconName, iconPng = ext.iconPng.toByteArray())
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(ext.name, color = ActiveAnchorPalette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text(
+                            statusLabel,
+                            color = statusColor,
+                            fontSize = 11.sp,
+                            modifier = Modifier.background(NordDark0).padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                    if (ext.description.isNotEmpty()) {
+                        Text(ext.description, color = NordLight2, fontSize = 12.sp)
+                    }
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { plugin.togglePinned(ext.id) }) {
+                    Text(
+                        if (pinned) "Unpin" else "Pin",
+                        color = if (pinned) AnchorSky else NordLight2,
+                        fontSize = 12.sp,
+                    )
+                }
+                if (ext.status == ExtensionStatus.EXTENSION_STATUS_ERROR ||
+                    ext.status == ExtensionStatus.EXTENSION_STATUS_CRASH_LOOP
+                ) {
+                    TextButton(onClick = { plugin.restartExtension(ext.id) }) {
+                        Text("Restart", color = AnchorSky, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        if (ext.error.isNotEmpty()) {
+            Text(
+                text = ext.error,
+                color = ActiveAnchorPalette.danger,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(NordDark0)
+                    .padding(10.dp),
+            )
+        }
+
+        if (ext.hasUiTree() && ext.uiTree.hasRoot()) {
+            HorizontalDivider(thickness = 1.dp, color = NordDark2)
+            RenderUiNode(extId = ext.id, node = ext.uiTree.root, plugin = plugin)
+        }
+    }
+}
+
+@Composable
+fun ExtensionIcon(iconName: String, iconPng: ByteArray) {
+    val bitmap = remember(iconPng.contentHashCode()) {
+        if (iconPng.isNotEmpty()) {
+            runCatching { BitmapFactory.decodeByteArray(iconPng, 0, iconPng.size)?.asImageBitmap() }.getOrNull()
+        } else {
+            null
+        }
+    }
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = iconName,
+            modifier = Modifier.size(22.dp),
+        )
+        return
+    }
+    val resId = when (iconName.trim().lowercase()) {
+        "bell", "notif", "notifications" -> R.drawable.ic_bell
+        "camera", "video" -> R.drawable.ic_camera
+        "clipboard", "copy" -> R.drawable.ic_clipboard
+        "folder", "files" -> R.drawable.ic_folder
+        "message", "chat" -> R.drawable.ic_message
+        "monitor", "display", "screen" -> R.drawable.ic_monitor
+        "mouse", "pointer" -> R.drawable.ic_mouse_pointer
+        "music", "audio", "media" -> R.drawable.ic_music
+        "palette", "color", "lightbulb", "light", "lamp" -> R.drawable.ic_palette
+        "play", "power", "bolt" -> R.drawable.ic_play
+        "send" -> R.drawable.ic_send
+        "terminal", "shell", "cpu", "code" -> R.drawable.ic_terminal
+        else -> R.drawable.ic_sliders
+    }
+    Icon(
+        painter = painterResource(resId),
+        contentDescription = iconName,
+        tint = AnchorSky,
+        modifier = Modifier.size(20.dp),
+    )
+}
+
+private fun toneColor(tone: UiTone): Color = when (tone) {
+    UiTone.UI_TONE_PRIMARY -> ActiveAnchorPalette.accent
+    UiTone.UI_TONE_SUCCESS -> ActiveAnchorPalette.connected
+    UiTone.UI_TONE_WARNING -> ActiveAnchorPalette.warning
+    UiTone.UI_TONE_DANGER -> ActiveAnchorPalette.danger
+    UiTone.UI_TONE_MUTED -> ActiveAnchorPalette.textFaint
+    else -> ActiveAnchorPalette.textPrimary
+}
+
+@Composable
+private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) {
+    when (node.kindCase) {
+        UiNode.KindCase.VSTACK -> {
+            val v = node.vstack
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(v.gap.coerceIn(2, 24).dp),
+            ) {
+                v.childrenList.forEach { RenderUiNode(extId, it, plugin) }
+            }
+        }
+        UiNode.KindCase.HSTACK -> {
+            val h = node.hstack
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(h.gap.coerceIn(2, 24).dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                h.childrenList.forEach {
+                    Box(modifier = Modifier.weight(1f, fill = false)) {
+                        RenderUiNode(extId, it, plugin)
+                    }
+                }
+            }
+        }
+        UiNode.KindCase.GRID -> {
+            val g = node.grid
+            val cols = if (g.columns in 1..4) g.columns else 2
+            val gap = g.gap.coerceIn(4, 20).dp
+            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+                g.childrenList.chunked(cols).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                    ) {
+                        rowItems.forEach { child ->
+                            Box(modifier = Modifier.weight(1f)) {
+                                RenderUiNode(extId, child, plugin)
+                            }
+                        }
+                        repeat(cols - rowItems.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+        UiNode.KindCase.CARD -> {
+            val c = node.card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(NordDark0)
+                    .border(1.dp, NordDark2)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (c.title.isNotEmpty()) {
+                    Text(c.title, color = ActiveAnchorPalette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                }
+                if (c.subtitle.isNotEmpty()) {
+                    Text(c.subtitle, color = NordLight2, fontSize = 12.sp)
+                }
+                c.childrenList.forEach { RenderUiNode(extId, it, plugin) }
+            }
+        }
+        UiNode.KindCase.TEXT -> {
+            val t = node.text
+            val size = when (t.emphasis) {
+                UiEmphasis.UI_EMPHASIS_TITLE -> 16.sp
+                UiEmphasis.UI_EMPHASIS_SUBTITLE -> 14.sp
+                UiEmphasis.UI_EMPHASIS_CAPTION -> 11.sp
+                else -> 13.sp
+            }
+            val weight = when (t.emphasis) {
+                UiEmphasis.UI_EMPHASIS_TITLE -> FontWeight.SemiBold
+                UiEmphasis.UI_EMPHASIS_SUBTITLE -> FontWeight.Medium
+                else -> FontWeight.Normal
+            }
+            Text(
+                text = t.text,
+                color = toneColor(t.tone),
+                fontSize = size,
+                fontWeight = weight,
+                fontFamily = if (t.emphasis == UiEmphasis.UI_EMPHASIS_MONO) FontFamily.Monospace else FontFamily.Default,
+            )
+        }
+        UiNode.KindCase.BADGE -> {
+            val b = node.badge
+            val col = toneColor(b.tone)
+            Text(
+                text = b.text,
+                color = col,
+                fontSize = 11.sp,
+                modifier = Modifier
+                    .background(NordDark1)
+                    .border(1.dp, col)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
+        UiNode.KindCase.PROGRESS -> {
+            val p = node.progress
+            val v = p.value.coerceIn(0f, 1f)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(p.label, color = NordLight2, fontSize = 12.sp)
+                    Text("${(v * 100).toInt()}%", color = ActiveAnchorPalette.textPrimary, fontSize = 12.sp)
+                }
+                LinearProgressIndicator(
+                    progress = { v },
+                    modifier = Modifier.fillMaxWidth().height(6.dp),
+                    color = toneColor(p.tone),
+                    trackColor = NordDark2,
+                )
+            }
+        }
+        UiNode.KindCase.METRIC -> {
+            val m = node.metric
+            Column(
+                modifier = Modifier.fillMaxWidth().background(NordDark1).padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(m.label, color = NordLight2, fontSize = 11.sp)
+                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(m.value, color = toneColor(m.tone), fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                    if (m.unit.isNotEmpty()) {
+                        Text(m.unit, color = NordLight2, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        UiNode.KindCase.DIVIDER -> {
+            HorizontalDivider(thickness = 1.dp, color = NordDark2)
+        }
+        UiNode.KindCase.BUTTON -> {
+            val btn = node.button
+            val bg = if (btn.tone == UiTone.UI_TONE_PRIMARY || btn.tone == UiTone.UI_TONE_SUCCESS) {
+                toneColor(btn.tone)
+            } else {
+                NordDark2
+            }
+            val fg = if (btn.tone == UiTone.UI_TONE_PRIMARY || btn.tone == UiTone.UI_TONE_SUCCESS) {
+                NordDark0
+            } else {
+                toneColor(btn.tone)
+            }
+            Button(
+                onClick = { plugin.sendClick(extId, btn.id) },
+                enabled = !btn.disabled,
+                shape = RectangleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = bg, contentColor = fg),
+            ) {
+                Text(btn.label, fontSize = 13.sp)
+            }
+        }
+        UiNode.KindCase.TOGGLE -> {
+            val tog = node.toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(tog.label, color = ActiveAnchorPalette.textPrimary, fontSize = 14.sp)
+                Switch(
+                    checked = tog.checked,
+                    enabled = !tog.disabled,
+                    onCheckedChange = { plugin.sendToggle(extId, tog.id, it) },
+                )
+            }
+        }
+        UiNode.KindCase.SLIDER -> {
+            val sl = node.slider
+            val min = sl.min
+            val max = if (sl.max > sl.min) sl.max else sl.min + 1f
+            var localValue by remember(sl.id, sl.value) { mutableFloatStateOf(sl.value.coerceIn(min, max)) }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(sl.label, color = ActiveAnchorPalette.textPrimary, fontSize = 13.sp)
+                    Text(
+                        "${localValue.toInt()}${sl.unit}",
+                        color = AnchorSky,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                    )
+                }
+                Slider(
+                    value = localValue,
+                    enabled = !sl.disabled,
+                    valueRange = min..max,
+                    onValueChange = {
+                        localValue = it
+                        if (sl.optimistic) {
+                            plugin.sendSlider(extId, sl.id, it)
+                        }
+                    },
+                    onValueChangeFinished = {
+                        plugin.sendSlider(extId, sl.id, localValue)
+                    },
+                )
+            }
+        }
+        UiNode.KindCase.SELECT -> {
+            val sel = node.select
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (sel.label.isNotEmpty()) {
+                    Text(sel.label, color = NordLight2, fontSize = 12.sp)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    sel.optionsList.forEach { opt ->
+                        val active = opt.value == sel.selected
+                        Text(
+                            text = opt.label,
+                            color = if (active) NordDark0 else ActiveAnchorPalette.textPrimary,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .background(if (active) AnchorSky else NordDark2)
+                                .clickable(enabled = !sel.disabled) {
+                                    plugin.sendSelect(extId, sel.id, opt.value)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
+            }
+        }
+        UiNode.KindCase.TEXT_INPUT -> {
+            val inp = node.textInput
+            var draft by remember(inp.id, inp.value) { mutableStateOf(inp.value) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    enabled = !inp.disabled,
+                    singleLine = true,
+                    placeholder = { Text(inp.placeholder, color = NordLight2) },
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = { plugin.sendText(extId, inp.id, draft) },
+                    enabled = !inp.disabled,
+                    shape = RectangleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = AnchorSky, contentColor = NordDark0),
+                ) {
+                    Text(inp.submitLabel.ifEmpty { "Send" })
+                }
+            }
+        }
+        else -> {}
+    }
+}

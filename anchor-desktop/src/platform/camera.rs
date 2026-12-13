@@ -243,12 +243,22 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                 None
             }
         },
-        None => {
-            core.system.push_log(
-                "camera: no v4l2loopback device detected (virtual webcam disabled)".to_string(),
-            );
-            None
-        }
+        None => match spawn_pipewire_decoder() {
+            Ok(tx) => {
+                core.camera
+                    .set_loopback_device(Some(PathBuf::from("pipewire://anchor_camera")));
+                core.system.push_log(
+                    "camera: PipeWire virtual webcam ready (Anchor Camera — no v4l2loopback required)",
+                );
+                Some(tx)
+            }
+            Err(err) => {
+                core.system.push_log(format!(
+                    "camera: no v4l2loopback device and PipeWire webcam unavailable ({err})"
+                ));
+                None
+            }
+        },
     };
 
     rt.spawn(run_camera_actor(core, frame_tx));
@@ -849,6 +859,40 @@ fn warmup_device(fd: RawFd, width: u32, height: u32) {
 
 // ── FFmpeg H.264 decoder + V4L2 writer thread ───────────────────────────────
 
+enum CameraFrameSink {
+    V4l2(RawFd),
+    PipeWire(crate::platform::portal::PipeWireCameraSink),
+}
+
+impl CameraFrameSink {
+    fn write_i420(&self, canvas: &[u8]) {
+        match self {
+            Self::V4l2(fd) => {
+                let _ = unsafe { libc::write(*fd, canvas.as_ptr().cast(), canvas.len()) };
+            }
+            Self::PipeWire(pw) => pw.push_i420_frame(canvas),
+        }
+    }
+}
+
+fn spawn_pipewire_decoder() -> Result<SyncSender<Vec<u8>>, String> {
+    let pw = crate::platform::portal::PipeWireCameraSink::new(
+        OUTPUT_WIDTH as u32,
+        OUTPUT_HEIGHT as u32,
+    )?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+    thread::Builder::new()
+        .name("anchor-camera-pipewire".into())
+        .spawn(move || {
+            if let Err(err) = decoder_loop(CameraFrameSink::PipeWire(pw), rx) {
+                log::error!("[camera] PipeWire decoder loop error: {err}");
+            }
+            log::info!("[camera] PipeWire virtual webcam thread exited");
+        })
+        .map_err(|e| format!("failed to spawn PipeWire camera thread: {e}"))?;
+    Ok(tx)
+}
+
 fn spawn_v4l2_decoder(device_path: &Path) -> Option<SyncSender<Vec<u8>>> {
     let fd = open_v4l2_device(device_path)?;
     set_v4l2_format(fd, OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32);
@@ -860,7 +904,7 @@ fn spawn_v4l2_decoder(device_path: &Path) -> Option<SyncSender<Vec<u8>>> {
     if thread::Builder::new()
         .name("anchor-camera-v4l2".into())
         .spawn(move || {
-            if let Err(err) = decoder_loop(fd, rx) {
+            if let Err(err) = decoder_loop(CameraFrameSink::V4l2(fd), rx) {
                 log::error!("[camera] decoder loop error: {err}");
             }
             unsafe { libc::close(fd) };
@@ -1001,7 +1045,7 @@ fn clamp_canvas_columns(
     }
 }
 
-fn decoder_loop(fd: RawFd, rx: Receiver<Vec<u8>>) -> Result<(), String> {
+fn decoder_loop(sink: CameraFrameSink, rx: Receiver<Vec<u8>>) -> Result<(), String> {
     static FFMPEG_INIT: Once = Once::new();
     FFMPEG_INIT.call_once(|| {
         let _ = ffmpeg::init();
@@ -1292,7 +1336,7 @@ fn decoder_loop(fd: RawFd, rx: Receiver<Vec<u8>>) -> Result<(), String> {
                     );
                 }
 
-                let _ = libc::write(fd, canvas.as_ptr().cast(), canvas_total);
+                sink.write_i420(&canvas[..canvas_total]);
                 ffi::av_frame_unref(frame);
             }
         }

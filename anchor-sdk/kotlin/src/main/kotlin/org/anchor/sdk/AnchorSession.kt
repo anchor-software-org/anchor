@@ -9,6 +9,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import org.anchor.sdk.v2.CapabilityAdvertisement
 import org.anchor.sdk.v2.CapabilityClose
 import org.anchor.sdk.v2.CapabilityOpen
 import org.anchor.sdk.v2.CapabilityOpened
@@ -58,7 +59,30 @@ data class SessionPeer(
     val displayName: String,
     val deviceKindValue: Int,
     val endpoints: List<EndpointAdvertisement>,
-)
+) {
+    /** Return the `(endpointId, CapabilityAdvertisement)` if this peer offers `(capabilityName, capabilityMajor)`. */
+    fun findCapability(
+        endpointId: String?,
+        capabilityName: String,
+        capabilityMajor: Int,
+    ): Pair<String, CapabilityAdvertisement>? {
+        for (endpoint in endpoints) {
+            if (endpointId != null && endpoint.endpointId != endpointId) continue
+            val cap = endpoint.capabilitiesList.firstOrNull {
+                it.name == capabilityName && it.major == capabilityMajor
+            }
+            if (cap != null) return endpoint.endpointId to cap
+        }
+        return null
+    }
+
+    /** Return true if this peer advertises `(capabilityName, capabilityMajor)` on `endpointId` (or any endpoint when null). */
+    fun advertises(
+        endpointId: String?,
+        capabilityName: String,
+        capabilityMajor: Int,
+    ): Boolean = findCapability(endpointId, capabilityName, capabilityMajor) != null
+}
 
 sealed interface AnchorSessionEvent {
     data class CapabilityOpenRequested(
@@ -136,6 +160,17 @@ class AnchorSession private constructor(
     )
 
     suspend fun nextEvent(): AnchorSessionEvent = readEvent()
+
+    suspend fun openCapabilityIfAdvertised(
+        endpointId: String,
+        capabilityName: String,
+        capabilityMajor: Int,
+    ): AnchorCapability? {
+        if (!peer.advertises(endpointId, capabilityName, capabilityMajor)) {
+            return null
+        }
+        return openCapability(endpointId, capabilityName, capabilityMajor)
+    }
 
     suspend fun openCapability(endpointId: String, capabilityName: String, capabilityMajor: Int): AnchorCapability {
         val advertisement = peer.endpoints.firstOrNull { it.endpointId == endpointId }

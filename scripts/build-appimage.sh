@@ -104,9 +104,9 @@ if [ "${APPIMAGE_PACKAGE_ONLY:-0}" = "1" ]; then
 else
 
 # -- Build release application --------------------------------------------
-echo "==> Building Anchor (release profile)..."
+echo "==> Building Anchor (release profile, static FFmpeg)..."
 cd "$DESKTOP_DIR"
-cargo build --release --locked --bin anchor
+cargo build --release --locked --features ffmpeg-vendor --bin anchor
 
 # -- Prepare AppDir -------------------------------------------------------
 echo "==> Preparing AppDir..."
@@ -132,13 +132,15 @@ if ldd "$APPDIR/usr/bin/anchor" | grep -q '/nix/store'; then
     exit 1
 fi
 
-# FFmpeg is static, but libx264 is dynamically linked. Preserve the exact
-# SONAME used by this build so the AppImage does not depend on the host's x264
-# ABI version.
-X264_PATH="$(ldd "$APPDIR/usr/bin/anchor" | awk '$1 ~ /^libx264\.so/ { print $3; exit }')"
-if [ -n "$X264_PATH" ]; then
-    cp -L "$X264_PATH" "$APPDIR/usr/lib/$(basename "$X264_PATH")"
-fi
+# FFmpeg is static, but libx264, libva/libva-drm, and GPUI's X11/XKB helpers
+# are dynamically linked and absent on minimal Wayland installs (e.g. Ubuntu 26.04).
+# Bundle their exact SONAMEs so the AppImage launches cleanly across distros.
+for lib_pattern in '^libx264\.so' '^libva\.so\.' '^libva-drm\.so\.' '^libxkbcommon-x11\.so\.' '^libxcb-xkb\.so\.'; do
+    LIB_PATH="$(ldd "$APPDIR/usr/bin/anchor" | awk -v pat="$lib_pattern" '$1 ~ pat { print $3; exit }')"
+    if [ -n "$LIB_PATH" ] && [ -f "$LIB_PATH" ]; then
+        cp -L "$LIB_PATH" "$APPDIR/usr/lib/$(basename "$LIB_PATH")"
+    fi
+done
 
 # Desktop entry
 cat > "$APPDIR/usr/share/applications/anchor.desktop" << 'EOF'

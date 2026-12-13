@@ -155,7 +155,56 @@ impl AnchorApp {
                                     }))
                                     .child(icons::icon_el(view.icon_path(), 13.5, fg))
                                     .child(view.label())
-                            })),
+                            }))
+                            .children(
+                                self.core
+                                    .extensions
+                                    .watch()
+                                    .borrow()
+                                    .extensions
+                                    .iter()
+                                    .filter(|e| e.enabled && e.pinned)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .map(|ext| {
+                                        let active = self.route == Route::Extension(ext.id.clone());
+                                        let fg = if active {
+                                            theme::splash()
+                                        } else {
+                                            theme::rock_highlight()
+                                        };
+                                        let ext_id = ext.id.clone();
+                                        div()
+                                            .id(SharedString::from(format!("top-ext-{}", ext.id)))
+                                            .h_full()
+                                            .px(px(10.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .border_b_2()
+                                            .border_color(if active {
+                                                theme::sky()
+                                            } else {
+                                                theme::ink()
+                                            })
+                                            .text_size(px(12.5))
+                                            .text_color(fg)
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(theme::splash()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.route = Route::Extension(ext_id.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(icons::extension_icon_el(
+                                                &ext.icon_name,
+                                                &ext.icon_png,
+                                                14.0,
+                                                fg,
+                                            ))
+                                            .child(ext.name)
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -310,7 +359,9 @@ impl AnchorApp {
                     .absolute()
                     .bottom(px(18.0))
                     .right(px(20.0))
-                    .max_w(px(360.0))
+                    .w(px(380.0))
+                    .max_w(px(380.0))
+                    .overflow_hidden()
                     .p(px(12.0))
                     .bg(theme::surface())
                     .border_1()
@@ -321,16 +372,23 @@ impl AnchorApp {
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .text_size(px(12.5))
                             .text_color(theme::splash())
                             .child(err),
                     )
-                    .child(quiet_btn("bt-err-dismiss", "Dismiss").on_click(cx.listener(
-                        |this, _, _, _| {
-                            let bt = this.core.bluetooth.clone();
-                            this.rt.spawn(async move { bt.clear_error().await });
-                        },
-                    )))
+                    .child(
+                        div().flex_shrink_0().child(
+                            quiet_btn("bt-err-dismiss", "Dismiss").on_click(cx.listener(
+                                |this, _, _, _| {
+                                    let bt = this.core.bluetooth.clone();
+                                    this.rt.spawn(async move { bt.clear_error().await });
+                                },
+                            )),
+                        ),
+                    )
                     .into_any_element(),
             );
         };

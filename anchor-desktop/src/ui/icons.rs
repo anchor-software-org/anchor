@@ -76,6 +76,44 @@ pub fn icon_el(path: &'static str, size: f32, color: Rgba) -> AnyElement {
     icon(path, size, color).into_any_element()
 }
 
+/// Resolve a semantic extension icon name to a built-in embedded SVG icon.
+pub fn extension_svg_path(icon_name: &str) -> &'static str {
+    match icon_name.trim().to_ascii_lowercase().as_str() {
+        "bell" | "notif" | "notifications" => IC_BELL,
+        "bluetooth" | "ble" => IC_BLUETOOTH,
+        "camera" | "video" => IC_CAMERA,
+        "clipboard" | "copy" => IC_CLIPBOARD,
+        "folder" | "files" => IC_FOLDER,
+        "globe" | "web" | "home" => IC_GLOBE,
+        "message" | "chat" => IC_MESSAGE,
+        "monitor" | "display" | "screen" => IC_MONITOR,
+        "mouse" | "pointer" => IC_MOUSE_POINTER,
+        "music" | "audio" | "media" => IC_MUSIC,
+        "palette" | "color" | "lightbulb" | "light" | "lamp" => IC_PALETTE,
+        "play" | "power" | "bolt" => IC_PLAY,
+        "send" => IC_SEND,
+        "sliders" | "controls" | "mixer" => IC_SLIDERS,
+        "terminal" | "shell" | "cpu" | "code" => IC_TERMINAL,
+        "usb" => IC_USB,
+        "wifi" | "network" => IC_WIFI,
+        _ => IC_SLIDERS,
+    }
+}
+
+/// Renders an extension icon: uses the custom PNG icon if provided in
+/// `manifest.json`, otherwise renders the mapped semantic SVG icon tinted with
+/// `color`.
+pub fn extension_icon_el(icon_name: &str, icon_png: &[u8], size: f32, color: Rgba) -> AnyElement {
+    if let Some(img_arc) = cached_notification_icon(icon_png) {
+        return gpui::img(img_arc)
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .into_any_element();
+    }
+    icon_el(extension_svg_path(icon_name), size, color)
+}
+
 pub const IC_ANCHOR: &str = "icons/anchor_logo.svg";
 pub const IC_ARROW_BACK: &str = "icons/ic_arrow_back.svg";
 pub const IC_ARROW_UP_RIGHT: &str = "icons/ic_arrow_up_right.svg";

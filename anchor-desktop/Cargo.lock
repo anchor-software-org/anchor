@@ -68,6 +68,7 @@ version = "2.0.0"
 dependencies = [
  "anchor-core",
  "anchor-sdk",
+ "anchor-wl-clipboard",
  "base64",
  "dirs 6.0.0",
  "drm",
@@ -104,6 +105,8 @@ dependencies = [
  "bytes",
  "libc",
  "prost",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
  "tokio",
@@ -124,6 +127,19 @@ dependencies = [
  "socket2 0.6.5",
  "thiserror 2.0.20",
  "tokio",
+]
+
+[[package]]
+name = "anchor-wl-clipboard"
+version = "0.1.0"
+source = "git+https://github.com/anchor-software-org/anchor-wl-clipboard?rev=a76c760f6abc057d04662da8cc9a8bb28f3de13e#a76c760f6abc057d04662da8cc9a8bb28f3de13e"
+dependencies = [
+ "log",
+ "os_pipe",
+ "wayland-client",
+ "wayland-protocols-wlr",
+ "wl-clipboard-rs",
+ "x11-clipboard",
 ]
 
 [[package]]
@@ -4131,6 +4147,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os_pipe"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
+dependencies = [
+ "libc",
+ "windows-sys 0.48.0",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6443,6 +6469,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tree_magic_mini"
+version = "3.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8765b90061cba6c22b5831f675da109ae5561588290f9fa2317adab2714d5a6"
+dependencies = [
+ "memchr",
+ "nom 8.0.0",
+ "petgraph",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7770,6 +7807,24 @@ dependencies = [
  "serde_json",
  "unicode-xid",
  "wasmparser",
+]
+
+[[package]]
+name = "wl-clipboard-rs"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "959c7ac3b8afde864f7a7448ac16f29b2b83350b7eccbf77fb781c3999aa6848"
+dependencies = [
+ "libc",
+ "log",
+ "os_pipe",
+ "rustix 1.1.4",
+ "thiserror 2.0.20",
+ "tree_magic_mini",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols 0.32.12",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

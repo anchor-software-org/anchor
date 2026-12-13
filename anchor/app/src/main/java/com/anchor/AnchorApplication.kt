@@ -20,6 +20,7 @@ import com.anchor.plugin.CallsPlugin
 import com.anchor.plugin.CameraPlugin
 import com.anchor.plugin.ClipboardPlugin
 import com.anchor.plugin.CommandsPlugin
+import com.anchor.plugin.ExtensionsPlugin
 import com.anchor.plugin.FileTransferPlugin
 import com.anchor.plugin.InputPlugin
 import com.anchor.plugin.MediaPlugin
@@ -92,13 +93,18 @@ class AnchorApplication : Application() {
             },
             onSdkSmsReady = { capability -> smsPlugin.attachSdkSession(capability) },
             onSdkCommandsReady = { capability -> commandsPlugin.attachSdkSession(capability) },
+            onSdkExtensionsReady = { capability -> extensionsPlugin.attachSdkSession(capability) },
             onSdkFilesReady = { capability -> fileTransferPlugin.attachSdkSession(capability) },
-            onSdkTransportStopped = { fileTransferPlugin.onTransportStopped() },
+            onSdkTransportStopped = {
+                fileTransferPlugin.onTransportStopped()
+                extensionsPlugin.onTransportStopped()
+            },
             onSdkRecord = { event ->
                 clipboardPlugin.handleSdkRecord(event)
                 fileTransferPlugin.handleSdkEvent(event)
                 smsPlugin.handleSdkRecord(event)
                 commandsPlugin.handleSdkRecord(event)
+                extensionsPlugin.handleSdkRecord(event)
                 cameraPlugin.handleSdkRecord(event)
                 if (event is org.anchor.sdk.AnchorSessionEvent.CapabilityRecord) {
                     callsPlugin.handleSdkRecord(event)
@@ -123,6 +129,7 @@ class AnchorApplication : Application() {
     val mediaPlugin by lazy { MediaPlugin(broker, this) }
     val callsPlugin by lazy { CallsPlugin(this) }
     val commandsPlugin by lazy { CommandsPlugin(broker) }
+    val extensionsPlugin by lazy { ExtensionsPlugin(this) }
     val fileTransferPlugin by lazy { FileTransferPlugin(broker, this) }
 
     // --- Connection state (process-scoped, survives ViewModel death) ---
@@ -188,6 +195,7 @@ class AnchorApplication : Application() {
         mediaPlugin.start(processScope)
         callsPlugin.start(processScope)
         commandsPlugin.start(processScope)
+        extensionsPlugin.start(processScope)
         fileTransferPlugin.start(processScope)
 
         // Debug hook for emulator verification: `adb shell am broadcast -a com.anchor.TEST_SEND_SMS_ATTACHMENT --es hint mms_part_test_123 --es content "hello"`

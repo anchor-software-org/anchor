@@ -7,11 +7,8 @@ use std::{
     },
 };
 
-use anchor_core::{AnchorCore, CoreConfig, EnvironmentCapabilities, VirtualOutputBackend};
-use anchor_sdk::{
-    EndpointConfig, EndpointIdentity, SessionIdentity, TrustedPeer, calls, camera, clipboard,
-    commands, device, files, input, media, notifications, screen, sms, v2,
-};
+use anchor_core::{AnchorCore, CoreConfig};
+use anchor_sdk::{EndpointConfig, EndpointIdentity, SessionIdentity, TrustedPeer, v2};
 use gpui::{
     AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -20,10 +17,11 @@ use sha2::{Digest, Sha256};
 
 use anchor::{
     platform::{
-        AppCommand, camera as v4l_camera, clipboard as wl_clipboard, discovery, display_stream,
-        input as wl_input, media as mpris_media, notifications as desktop_notifications,
+        AppCommand, camera as v4l_camera,
+        capabilities::{PlatformPlan, WindowControl},
+        clipboard as wl_clipboard, discovery, display_stream, input as wl_input,
+        media as mpris_media, notifications as desktop_notifications,
         single_instance::{self, SingleInstanceOutcome},
-        sway::SwayOutputBackend,
         tray,
     },
     ui::AnchorApp,
@@ -117,16 +115,16 @@ fn main() {
     let (identity, node_id) = load_or_create_identity(&config_dir);
     let local_cert_der = identity.certificate_der().expect("local cert der");
     let display_name = hostname_or_default();
-    let compositor = std::env::var("XDG_CURRENT_DESKTOP")
-        .or_else(|_| std::env::var("SWAYSOCK").map(|_| "sway".to_string()))
-        .unwrap_or_else(|_| "wayland".to_string());
-
-    let has_sway = std::env::var_os("SWAYSOCK").is_some();
-    let output_backend: Box<dyn anchor_core::OutputBackend> = if has_sway {
-        Box::new(SwayOutputBackend)
-    } else {
-        Box::new(VirtualOutputBackend::default())
-    };
+    let plan = PlatformPlan::detect();
+    let advertised_capabilities = plan.advertised_capabilities();
+    let PlatformPlan {
+        selection: _,
+        capabilities: environment,
+        output_backend,
+        capture_factory,
+        input_factory,
+        window_control,
+    } = plan;
 
     let core = {
         let _guard = rt.enter();
@@ -141,30 +139,12 @@ fn main() {
                         device_kind: v2::DeviceKind::Desktop as i32,
                         endpoints: vec![v2::EndpointAdvertisement {
                             endpoint_id: "io.anchor.desktop".into(),
-                            capabilities: vec![
-                                device::advertisement(),
-                                screen::advertisement(),
-                                input::advertisement(),
-                                camera::advertisement(),
-                                clipboard::advertisement(),
-                                files::advertisement(),
-                                notifications::advertisement(),
-                                sms::advertisement(),
-                                media::advertisement(),
-                                calls::advertisement(),
-                                commands::advertisement(),
-                            ],
+                            capabilities: advertised_capabilities,
                         }],
                     },
                 },
                 shared_folder,
-                environment: EnvironmentCapabilities {
-                    compositor,
-                    screen_sharing: true,
-                    virtual_displays: has_sway,
-                    pointer_input: true,
-                    keyboard_input: true,
-                },
+                environment,
                 output_backend,
             },
             Arc::new(anchor::platform::bluetooth::LinuxBluetoothBackend),
@@ -338,13 +318,26 @@ fn main() {
     let _ = log::set_boxed_logger(Box::new(SystemLogBridge(core.system.clone())));
     log::set_max_level(log::LevelFilter::Info);
 
+    {
+        let env_caps = core.system.state().env;
+        core.system.push_log(format!(
+            "platform: {} | capture={} | virtual={} | pointer={} | keyboard={} | clipboard={}",
+            env_caps.compositor_label(),
+            env_caps.screen_capture.summary(),
+            env_caps.virtual_displays.summary(),
+            env_caps.pointer_input.summary(),
+            env_caps.keyboard_input.summary(),
+            env_caps.clipboard.summary(),
+        ));
+    }
+
     // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy)
     // AND watch local Wayland clipboard -> auto-send to connected peers (loop-free).
     wl_clipboard::spawn_bridge(core.clone(), rt_handle.clone());
 
-    // Start live Wayland screencopy + H.264 VAAPI/x264 display streaming + virtual input.
-    display_stream::spawn(core.clone(), rt_handle.clone());
-    wl_input::spawn(core.clone(), rt_handle.clone());
+    // Start display streaming + virtual input using the backends selected by PlatformPlan.
+    display_stream::spawn(core.clone(), rt_handle.clone(), capture_factory);
+    wl_input::spawn(core.clone(), rt_handle.clone(), input_factory);
     v4l_camera::spawn(core.clone(), rt_handle.clone());
     mpris_media::spawn(core.clone(), rt_handle.clone());
 
@@ -408,7 +401,7 @@ fn main() {
                         if quitting_for_close.load(Ordering::SeqCst) {
                             return true;
                         }
-                        hide_main_window(window, &hidden_for_close);
+                        hide_main_window(window, &hidden_for_close, window_control);
                         false
                     });
                     cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx))
@@ -423,22 +416,22 @@ fn main() {
                 match cmd {
                     AppCommand::Show => {
                         let _ = window_handle.update(cx, |_view, window, cx| {
-                            show_main_window(window, &hidden_for_cmd);
+                            show_main_window(window, &hidden_for_cmd, window_control);
                             cx.notify();
                         });
                     }
                     AppCommand::Hide => {
                         let _ = window_handle.update(cx, |_view, window, _cx| {
-                            hide_main_window(window, &hidden_for_cmd);
+                            hide_main_window(window, &hidden_for_cmd, window_control);
                         });
                     }
                     AppCommand::ToggleVisibility => {
                         let _ = window_handle.update(cx, |_view, window, cx| {
                             if hidden_for_cmd.load(Ordering::SeqCst) {
-                                show_main_window(window, &hidden_for_cmd);
+                                show_main_window(window, &hidden_for_cmd, window_control);
                                 cx.notify();
                             } else {
-                                hide_main_window(window, &hidden_for_cmd);
+                                hide_main_window(window, &hidden_for_cmd, window_control);
                             }
                         });
                     }
@@ -462,26 +455,15 @@ fn main() {
     drop(instance_guard);
 }
 
-fn hide_main_window(window: &mut gpui::Window, hidden: &AtomicBool) {
+fn hide_main_window(window: &mut gpui::Window, hidden: &AtomicBool, ctl: WindowControl) {
     hidden.store(true, Ordering::SeqCst);
     window.minimize_window();
-    if std::env::var_os("SWAYSOCK").is_some() {
-        let _ = std::process::Command::new("swaymsg")
-            .args([format!(r#"[app_id="{APP_ID}"] move scratchpad"#)])
-            .spawn();
-    }
+    ctl.hide(APP_ID);
 }
 
-fn show_main_window(window: &mut gpui::Window, hidden: &AtomicBool) {
+fn show_main_window(window: &mut gpui::Window, hidden: &AtomicBool, ctl: WindowControl) {
     let was_hidden = hidden.swap(false, Ordering::SeqCst);
-    if std::env::var_os("SWAYSOCK").is_some() {
-        let cmd = if was_hidden {
-            format!(r#"[app_id="{APP_ID}"] scratchpad show; [app_id="{APP_ID}"] focus"#)
-        } else {
-            format!(r#"[app_id="{APP_ID}"] focus"#)
-        };
-        let _ = std::process::Command::new("swaymsg").arg(cmd).spawn();
-    }
+    ctl.show(APP_ID, was_hidden);
     window.activate_window();
 }
 

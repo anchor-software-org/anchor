@@ -1042,7 +1042,8 @@ impl AnchorApp {
     ) -> gpui::AnyElement {
         let dstate = self.core.display.state();
         let sys_env = self.core.system.state().env;
-        let virtual_supported = sys_env.virtual_displays;
+        let capture_supported = sys_env.screen_capture.is_usable();
+        let virtual_supported = sys_env.virtual_displays.is_usable();
         let cfg = self.resolve_virtual_config(fixed_peer, &dstate);
         let active_outputs: Vec<(String, bool)> = dstate
             .sessions
@@ -1102,12 +1103,43 @@ impl AnchorApp {
                     .flex()
                     .items_start()
                     .gap(px(16.0))
-                    .child(self.render_outputs_panel(
-                        &dstate,
-                        fixed_peer,
-                        cfg.target_peer.clone(),
-                        cx,
-                    ))
+                    .child(if capture_supported {
+                        self.render_outputs_panel(
+                            &dstate,
+                            fixed_peer,
+                            cfg.target_peer.clone(),
+                            cx,
+                        )
+                    } else {
+                        panel_card("Screen sharing unavailable").flex_1().child(
+                            div()
+                                .p(px(16.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme::rock_highlight())
+                                        .child(format!(
+                                            "Screen capture is unavailable on {}.",
+                                            sys_env.compositor_label()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme::rock())
+                                        .child(
+                                            sys_env
+                                                .screen_capture
+                                                .detail()
+                                                .unwrap_or("No compatible capture backend was detected.")
+                                                .to_string(),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(if virtual_supported {
                         self.render_builder_panel(fixed_peer, &cfg, cx)
                     } else {
@@ -1123,14 +1155,20 @@ impl AnchorApp {
                                             .text_color(theme::rock_highlight())
                                             .child(format!(
                                                 "{} does not support creating virtual outputs.",
-                                                sys_env.compositor
+                                                sys_env.compositor_label()
                                             )),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(theme::rock())
-                                            .child("You can still mirror any physical output on the left. Virtual displays require Hyprland or Sway."),
+                                            .child(
+                                                sys_env
+                                                    .virtual_displays
+                                                    .detail()
+                                                    .unwrap_or("Virtual displays are unavailable in this session.")
+                                                    .to_string(),
+                                            ),
                                     ),
                             )
                     }),

@@ -19,6 +19,7 @@ The website publishes them under `/docs`
 `developer/` contains repository and implementation guidance:
 
 - `development-environment.md` — set up a local development environment.
+- `extensions.md` — local out-of-process extensions (`org.anchor.ui@1`) and custom `CapabilityProvider` development.
 - `architecture/` — current networking and Wayland capture architecture.
 - `protocol/` — the current transport contract.
 

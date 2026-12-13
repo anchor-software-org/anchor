@@ -4,8 +4,10 @@
 //! zero `Arc<Mutex<_>>` exposed to UI or CLI callers.
 
 pub mod bluetooth;
+pub mod capabilities;
 pub mod clipboard;
 pub mod display;
+pub mod extensions;
 pub mod files;
 pub mod input;
 pub mod services;
@@ -24,21 +26,28 @@ pub use bluetooth::{
     UUID_A2DP_SINK, UUID_A2DP_SOURCE, UUID_HFP_AG, UUID_HFP_HF, format_mac, load_peer_bindings,
     parse_mac, save_peer_bindings,
 };
+pub use capabilities::{
+    BoxFuture, CapabilityContext, CapabilityProvider, CapabilityRegistry, RegistryError,
+    open_peer_capability,
+};
 pub use clipboard::{ClipboardError, ClipboardHandle, ClipboardItem, ClipboardState};
 pub use display::{
     CaptureMetrics, DisplayError, DisplayHandle, DisplayMode, DisplaySession, DisplaySessionState,
     DisplayState, DisplayStreamEvent, OutputBackend, OutputInfo, PeerDisplayInfo,
     VirtualOutputBackend,
 };
+pub use extensions::{
+    ExtensionManifest, ExtensionRecord, ExtensionsHandle, ExtensionsState, validate_manifest,
+};
 pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferRecord};
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
-    CameraHandle, CameraState, CommandError, CommandsHandle, CommandsState, DesktopSettings,
-    EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState, MediaTarget, MediaTrack,
-    NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog,
-    RunningCommand, SavedCommand, SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle,
-    SmsState, SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState,
-    ThemesHandle, ThemesState,
+    CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
+    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
+    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
+    RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
+    SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
+    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -58,6 +67,7 @@ pub struct AnchorCore {
     pub commands: CommandsHandle,
     pub themes: ThemesHandle,
     pub bluetooth: BluetoothHandle,
+    pub extensions: ExtensionsHandle,
     pub system: SystemHandle,
 }
 
@@ -77,13 +87,39 @@ impl AnchorCore {
         config: CoreConfig,
         bluetooth_backend: Arc<dyn BluetoothBackend>,
     ) -> Result<Self, EndpointError> {
+        Self::start_with_providers(config, bluetooth_backend, CapabilityRegistry::new())
+    }
+
+    /// Start `AnchorCore` with custom [`CapabilityProvider`]s registered in
+    /// `providers`. Each provider's capability advertisement is automatically
+    /// merged into the node's primary endpoint advertisement before the QUIC
+    /// endpoint begins accepting peers.
+    pub fn start_with_providers(
+        mut config: CoreConfig,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+        providers: CapabilityRegistry,
+    ) -> Result<Self, EndpointError> {
+        if !providers.is_empty() {
+            if config.endpoint.session_identity.endpoints.is_empty() {
+                config
+                    .endpoint
+                    .session_identity
+                    .endpoints
+                    .push(anchor_sdk::v2::EndpointAdvertisement {
+                        endpoint_id: "io.anchor.node".into(),
+                        capabilities: Vec::new(),
+                    });
+            }
+            providers.merge_into_endpoint(&mut config.endpoint.session_identity.endpoints[0]);
+        }
         let peers = PeersHandle::start(config.endpoint)?;
-        Ok(Self::from_peers_with_bluetooth(
+        Ok(Self::from_peers_with_providers(
             peers,
             config.shared_folder,
             config.environment,
             config.output_backend,
             bluetooth_backend,
+            providers,
         ))
     }
 
@@ -93,12 +129,13 @@ impl AnchorCore {
         environment: EnvironmentCapabilities,
         output_backend: Box<dyn OutputBackend>,
     ) -> Self {
-        Self::from_peers_with_bluetooth(
+        Self::from_peers_with_providers(
             peers,
             shared_folder,
             environment,
             output_backend,
             Arc::new(NoopBluetoothBackend),
+            CapabilityRegistry::new(),
         )
     }
 
@@ -108,6 +145,52 @@ impl AnchorCore {
         environment: EnvironmentCapabilities,
         output_backend: Box<dyn OutputBackend>,
         bluetooth_backend: Arc<dyn BluetoothBackend>,
+    ) -> Self {
+        Self::from_peers_with_providers(
+            peers,
+            shared_folder,
+            environment,
+            output_backend,
+            bluetooth_backend,
+            CapabilityRegistry::new(),
+        )
+    }
+
+    pub fn from_peers_with_providers(
+        peers: PeersHandle,
+        shared_folder: PathBuf,
+        environment: EnvironmentCapabilities,
+        output_backend: Box<dyn OutputBackend>,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+        providers: CapabilityRegistry,
+    ) -> Self {
+        let base_config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("anchor");
+        Self::from_peers_with_extensions(
+            peers,
+            shared_folder,
+            environment,
+            output_backend,
+            bluetooth_backend,
+            providers,
+            base_config.join("extensions"),
+            base_config.join("v2").join("enabled_extensions.json"),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_peers_with_extensions(
+        peers: PeersHandle,
+        shared_folder: PathBuf,
+        environment: EnvironmentCapabilities,
+        output_backend: Box<dyn OutputBackend>,
+        bluetooth_backend: Arc<dyn BluetoothBackend>,
+        providers: CapabilityRegistry,
+        extensions_dir: PathBuf,
+        enabled_extensions_path: PathBuf,
     ) -> Self {
         let display = DisplayHandle::spawn(peers.clone(), output_backend);
         let input = InputHandle::spawn(peers.clone());
@@ -121,6 +204,13 @@ impl AnchorCore {
         let themes = ThemesHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
         let system = SystemHandle::new(environment);
+        let extensions = ExtensionsHandle::spawn(
+            peers.clone(),
+            system.clone(),
+            extensions_dir,
+            enabled_extensions_path,
+        );
+        providers.spawn(peers.clone(), system.clone());
 
         // Stream peer lifecycle events straight into `system.logs` so the Logs
         // page always reflects live AnchorCore activity, and approve
@@ -261,6 +351,7 @@ impl AnchorCore {
             commands,
             themes,
             bluetooth,
+            extensions,
             system,
         }
     }

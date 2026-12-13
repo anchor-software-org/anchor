@@ -378,7 +378,7 @@ impl MessagesPanel {
             }
             for (tid, path) in completed_paths {
                 self.pending_open_attachments.remove(&tid);
-                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                crate::platform::portal::open_path(std::path::Path::new(&path), false);
             }
         }
         self.rebuild_filtered_indices();
@@ -393,7 +393,7 @@ impl MessagesPanel {
     ) {
         let transfer_id = attachment_transfer_id(part_id);
         if let Some(path) = find_downloaded_attachment(&self.files_state, &transfer_id) {
-            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+            crate::platform::portal::open_path(std::path::Path::new(&path), false);
             return;
         }
         if !self.pending_open_attachments.insert(transfer_id.clone()) {

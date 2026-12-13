@@ -26,6 +26,7 @@ pub mod quinn_transport;
 pub mod screen;
 pub mod session;
 pub mod sms;
+pub mod ui;
 pub mod video_frame;
 
 pub use endpoint::{

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use anchor_core::{
-    AnchorCore, CoreConfig, DisplayMode, DisplaySessionState, EnvironmentCapabilities, FileError,
-    MediaTrack, OperationId, OperationState, VirtualOutputBackend,
+    AnchorCore, CapabilityStatus, CoreConfig, DisplayMode, DisplaySessionState,
+    EnvironmentCapabilities, FileError, MediaTrack, OperationId, OperationState, SessionKind,
+    VirtualOutputBackend,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
@@ -49,11 +50,15 @@ impl Node {
             },
             shared_folder: dir.path().to_path_buf(),
             environment: EnvironmentCapabilities {
-                compositor: "sway".into(),
-                screen_sharing: true,
-                virtual_displays: true,
-                pointer_input: true,
-                keyboard_input: true,
+                session: SessionKind::Wayland {
+                    compositor: "sway".into(),
+                },
+                screen_capture: CapabilityStatus::available("wlr-screencopy"),
+                virtual_displays: CapabilityStatus::available("swaymsg"),
+                pointer_input: CapabilityStatus::available("wlr-virtual-pointer"),
+                keyboard_input: CapabilityStatus::available("zwp-virtual-keyboard"),
+                clipboard: CapabilityStatus::available("wl-clipboard"),
+                webcam_sink: CapabilityStatus::available("v4l2loopback"),
             },
             output_backend: Box::new(VirtualOutputBackend::default()),
         })

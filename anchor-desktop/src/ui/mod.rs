@@ -1,5 +1,6 @@
 mod chrome;
 mod display_view;
+mod extensions_view;
 mod global_views;
 pub mod icons;
 pub mod messages;
@@ -23,10 +24,11 @@ use gpui::{
 use text_input::{TextFieldKeyOutcome, TextFieldOpts, TextFieldState};
 use tokio::runtime::Handle as TokioHandle;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum Route {
     Peer { id: PeerId, tab: PeerTab },
     Global(GlobalView),
+    Extension(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -112,6 +114,7 @@ enum GlobalView {
     Clipboard,
     Transfers,
     Commands,
+    Extensions,
     Themes,
     Settings,
     System,
@@ -124,6 +127,7 @@ impl GlobalView {
         GlobalView::Clipboard,
         GlobalView::Transfers,
         GlobalView::Commands,
+        GlobalView::Extensions,
         GlobalView::Themes,
         GlobalView::Settings,
         GlobalView::System,
@@ -136,6 +140,7 @@ impl GlobalView {
             GlobalView::Clipboard => "Clipboard",
             GlobalView::Transfers => "Transfers",
             GlobalView::Commands => "Commands",
+            GlobalView::Extensions => "Extensions",
             GlobalView::Themes => "Themes",
             GlobalView::Settings => "Settings",
             GlobalView::System => "Logs",
@@ -149,6 +154,7 @@ impl GlobalView {
             GlobalView::Clipboard => icons::IC_CLIPBOARD,
             GlobalView::Transfers => icons::IC_FOLDER,
             GlobalView::Commands => icons::IC_TERMINAL,
+            GlobalView::Extensions => icons::IC_GLOBE,
             GlobalView::Themes => icons::IC_PALETTE,
             GlobalView::Settings => icons::IC_SLIDERS,
             GlobalView::System => icons::IC_FILE_TEXT,
@@ -226,6 +232,7 @@ impl AnchorApp {
         let mut commands_watch = core.commands.watch();
         let mut themes_watch = core.themes.watch();
         let mut bluetooth_watch = core.bluetooth.watch();
+        let mut extensions_watch = core.extensions.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
@@ -251,6 +258,7 @@ impl AnchorApp {
                     res = commands_watch.changed() => { if res.is_err() { break; } None },
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
                     res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
+                    res = extensions_watch.changed() => { if res.is_err() { break; } None },
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
@@ -314,7 +322,7 @@ impl AnchorApp {
                     PeerTab::Overview
                 }
             }
-            Route::Global(_) => PeerTab::Overview,
+            Route::Global(_) | Route::Extension(_) => PeerTab::Overview,
         };
         self.route = Route::Peer {
             id: peer.id,
@@ -511,7 +519,7 @@ impl Render for AnchorApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let peers = self.core.peers.peers();
 
-        let right = match self.route {
+        let right = match self.route.clone() {
             Route::Peer { id, tab } => {
                 if let Some(peer) = peers.iter().find(|p| p.id == id) {
                     self.render_peer_workspace(peer, tab, cx).into_any_element()
@@ -521,6 +529,9 @@ impl Render for AnchorApp {
                 }
             }
             Route::Global(view) => self.render_global_workspace(view, cx).into_any_element(),
+            Route::Extension(ext_id) => self
+                .render_single_extension_workspace(&ext_id, cx)
+                .into_any_element(),
         };
 
         div()

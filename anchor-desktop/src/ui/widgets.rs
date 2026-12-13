@@ -505,14 +505,18 @@ pub(super) fn render_transfer_row(
     let actions = if t.state == OperationState::Completed && (file_exists || folder_exists) {
         let mut row = div().flex().items_center().gap(px(6.0));
         if folder_exists {
-            let dir = folder_path.clone();
+            let target = if file_exists {
+                file_path.clone()
+            } else {
+                folder_path.clone()
+            };
             row = row.child(
                 icon_btn(
                     gpui::SharedString::from(format!("{id_prefix}-dir-{}", t.id.0)),
                     icons::IC_FOLDER,
                 )
                 .on_click(move |_, _, _| {
-                    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                    crate::platform::portal::open_path(&target, true);
                 }),
             );
         }
@@ -524,7 +528,7 @@ pub(super) fn render_transfer_row(
                     icons::IC_ARROW_UP_RIGHT,
                 )
                 .on_click(move |_, _, _| {
-                    let _ = std::process::Command::new("xdg-open").arg(&fp).spawn();
+                    crate::platform::portal::open_path(&fp, false);
                 }),
             );
         }
