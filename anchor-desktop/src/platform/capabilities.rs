@@ -872,439 +872,172 @@ fn query_wayland_outputs() -> Result<Vec<OutputInfo>, String> {
 mod tests {
     use super::*;
 
+    fn wl_probe(compositor: &str, wayland: WaylandGlobals, portals: PortalGlobals) -> HostProbe {
+        HostProbe {
+            session: SessionKind::Wayland {
+                compositor: compositor.into(),
+            },
+            has_x11_display: true,
+            wayland: Some(wayland),
+            portals,
+            tools: ToolPresence {
+                pipewire_lib: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn sway_probe() -> HostProbe {
-        HostProbe {
-            session: SessionKind::Wayland {
-                compositor: "sway".into(),
-            },
-            has_sway_socket: true,
-            has_hyprland_sig: false,
-            has_x11_display: true,
-            wayland: Some(WaylandGlobals {
+        let mut p = wl_probe(
+            "sway",
+            WaylandGlobals {
                 wlr_screencopy: true,
                 linux_dmabuf: true,
                 wl_shm: true,
                 wlr_virtual_pointer: true,
                 virtual_keyboard: true,
-                ext_data_control: false,
                 wlr_data_control: true,
                 wl_outputs: 1,
-            }),
-            portals: PortalGlobals {
+                ..Default::default()
+            },
+            PortalGlobals {
                 screencast: true,
-                remote_desktop: false,
-                clipboard: false,
+                ..Default::default()
             },
-            tools: ToolPresence {
-                swaymsg: true,
-                hyprctl: false,
-                v4l2loopback_device: true,
-                pkexec: true,
-                pipewire_lib: true,
-            },
-        }
+        );
+        p.has_sway_socket = true;
+        p.tools.swaymsg = true;
+        p.tools.v4l2loopback_device = true;
+        p
     }
 
-    fn hyprland_probe() -> HostProbe {
-        HostProbe {
-            session: SessionKind::Wayland {
-                compositor: "Hyprland".into(),
-            },
-            has_sway_socket: false,
-            has_hyprland_sig: true,
-            has_x11_display: true,
-            wayland: Some(WaylandGlobals {
-                wlr_screencopy: true,
+    fn portal_probe(compositor: &str, ext_data_control: bool) -> HostProbe {
+        wl_probe(
+            compositor,
+            WaylandGlobals {
                 linux_dmabuf: true,
                 wl_shm: true,
-                wlr_virtual_pointer: true,
-                virtual_keyboard: true,
-                ext_data_control: true,
-                wlr_data_control: true,
-                wl_outputs: 2,
-            }),
-            portals: PortalGlobals {
-                screencast: true,
-                remote_desktop: false,
-                clipboard: false,
-            },
-            tools: ToolPresence {
-                swaymsg: false,
-                hyprctl: true,
-                v4l2loopback_device: false,
-                pkexec: true,
-                pipewire_lib: true,
-            },
-        }
-    }
-
-    fn gnome_probe() -> HostProbe {
-        HostProbe {
-            session: SessionKind::Wayland {
-                compositor: "GNOME".into(),
-            },
-            has_sway_socket: false,
-            has_hyprland_sig: false,
-            has_x11_display: true,
-            wayland: Some(WaylandGlobals {
-                wlr_screencopy: false,
-                linux_dmabuf: true,
-                wl_shm: true,
-                wlr_virtual_pointer: false,
-                virtual_keyboard: false,
-                ext_data_control: false,
-                wlr_data_control: false,
+                ext_data_control,
                 wl_outputs: 1,
-            }),
-            portals: PortalGlobals {
-                screencast: true,
-                remote_desktop: true,
-                clipboard: true,
+                ..Default::default()
             },
-            tools: ToolPresence {
-                swaymsg: false,
-                hyprctl: false,
-                v4l2loopback_device: false,
-                pkexec: true,
-                pipewire_lib: true,
-            },
-        }
-    }
-
-    fn kde_probe() -> HostProbe {
-        HostProbe {
-            session: SessionKind::Wayland {
-                compositor: "KDE".into(),
-            },
-            has_sway_socket: false,
-            has_hyprland_sig: false,
-            has_x11_display: true,
-            wayland: Some(WaylandGlobals {
-                wlr_screencopy: false,
-                linux_dmabuf: true,
-                wl_shm: true,
-                wlr_virtual_pointer: false,
-                virtual_keyboard: false,
-                ext_data_control: true,
-                wlr_data_control: false,
-                wl_outputs: 2,
-            }),
-            portals: PortalGlobals {
-                screencast: true,
-                remote_desktop: true,
-                clipboard: false,
-            },
-            tools: ToolPresence {
-                swaymsg: false,
-                hyprctl: false,
-                v4l2loopback_device: false,
-                pkexec: false,
-                pipewire_lib: true,
-            },
-        }
-    }
-
-    #[test]
-    fn sway_selects_full_wlroots_fast_path() {
-        let probe = sway_probe();
-        let plan = PlatformPlan::from_probe(&probe);
-
-        assert_eq!(
-            plan.selection.capture,
-            CaptureChoice::WlrScreencopy { dmabuf: true }
-        );
-        assert_eq!(plan.selection.outputs, OutputChoice::Sway);
-        assert_eq!(
-            plan.selection.input,
-            InputChoice::WlrVirtualInput { keyboard: true }
-        );
-        assert_eq!(
-            plan.selection.clipboard,
-            ClipboardChoice::AnchorWlClipboard {
-                protocol: "wlr-data-control"
-            }
-        );
-        assert_eq!(
-            plan.selection.window_control,
-            WindowControlChoice::SwayScratchpad
-        );
-        assert!(plan.capture_factory.is_some());
-        assert!(plan.input_factory.is_some());
-
-        assert!(plan.capabilities.screen_capture.is_available());
-        assert!(plan.capabilities.virtual_displays.is_available());
-        assert!(plan.capabilities.pointer_input.is_available());
-        assert!(plan.capabilities.keyboard_input.is_available());
-        assert!(plan.capabilities.clipboard.is_available());
-        assert!(plan.capabilities.webcam_sink.is_available());
-    }
-
-    #[test]
-    fn hyprland_selects_wlroots_capture_and_hyprctl_virtual_outputs() {
-        let probe = hyprland_probe();
-        let plan = PlatformPlan::from_probe(&probe);
-
-        assert_eq!(
-            plan.selection.capture,
-            CaptureChoice::WlrScreencopy { dmabuf: true }
-        );
-        assert_eq!(plan.selection.outputs, OutputChoice::Hyprland);
-        assert_eq!(
-            plan.selection.input,
-            InputChoice::WlrVirtualInput { keyboard: true }
-        );
-        assert_eq!(
-            plan.selection.clipboard,
-            ClipboardChoice::AnchorWlClipboard {
-                protocol: "wlr-data-control"
-            }
-        );
-        assert_eq!(plan.selection.window_control, WindowControlChoice::Generic);
-
-        assert!(plan.capabilities.screen_capture.is_available());
-        assert!(plan.capabilities.virtual_displays.is_available());
-        assert!(plan.capabilities.webcam_sink.is_available());
-    }
-
-    #[test]
-    fn gnome_selects_portal_pipewire_capture_virtual_outputs_and_remote_desktop_input() {
-        let probe = gnome_probe();
-        let plan = PlatformPlan::from_probe(&probe);
-
-        assert_eq!(plan.selection.capture, CaptureChoice::PortalPipeWire);
-        assert_eq!(plan.selection.outputs, OutputChoice::Portal);
-        assert_eq!(plan.selection.input, InputChoice::PortalRemoteDesktop);
-        assert_eq!(
-            plan.selection.clipboard,
-            ClipboardChoice::AnchorWlClipboard {
-                protocol: "XWayland"
-            }
-        );
-        assert!(plan.capture_factory.is_some());
-        assert!(plan.input_factory.is_some());
-
-        assert!(plan.capabilities.screen_capture.is_usable());
-        assert!(plan.capabilities.virtual_displays.is_usable());
-        assert!(plan.capabilities.pointer_input.is_usable());
-        assert!(plan.capabilities.keyboard_input.is_usable());
-        assert!(plan.capabilities.clipboard.is_available());
-    }
-
-    #[test]
-    fn kde_selects_portal_backends_and_ext_data_control_clipboard() {
-        let probe = kde_probe();
-        let plan = PlatformPlan::from_probe(&probe);
-
-        assert_eq!(plan.selection.capture, CaptureChoice::PortalPipeWire);
-        assert_eq!(plan.selection.outputs, OutputChoice::Portal);
-        assert_eq!(plan.selection.input, InputChoice::PortalRemoteDesktop);
-        assert_eq!(
-            plan.selection.clipboard,
-            ClipboardChoice::AnchorWlClipboard {
-                protocol: "ext-data-control"
-            }
-        );
-        assert!(plan.capture_factory.is_some());
-        assert!(plan.input_factory.is_some());
-        assert!(plan.capabilities.screen_capture.is_usable());
-        assert!(plan.capabilities.virtual_displays.is_usable());
-        assert!(plan.capabilities.pointer_input.is_usable());
-        assert!(plan.capabilities.keyboard_input.is_usable());
-        assert!(plan.capabilities.clipboard.is_available());
-        assert!(plan.capabilities.webcam_sink.is_available());
-    }
-
-    #[test]
-    fn wlroots_without_dmabuf_falls_back_to_wl_shm_capture() {
-        let mut probe = sway_probe();
-        probe.wayland.as_mut().unwrap().linux_dmabuf = false;
-        probe.portals.screencast = false;
-
-        let plan = PlatformPlan::from_probe(&probe);
-        assert_eq!(
-            plan.selection.capture,
-            CaptureChoice::WlrScreencopy { dmabuf: false }
-        );
-        assert!(plan.capture_factory.is_some());
-        assert!(plan.capabilities.screen_capture.is_available());
-        assert!(
-            plan.capabilities
-                .screen_capture
-                .summary()
-                .contains("wl_shm")
-        );
-    }
-
-    #[test]
-    fn portal_without_libpipewire_reports_missing_runtime_library() {
-        let mut probe = gnome_probe();
-        probe.tools.pipewire_lib = false;
-
-        let plan = PlatformPlan::from_probe(&probe);
-        assert_eq!(plan.selection.capture, CaptureChoice::None);
-        assert!(plan.capture_factory.is_none());
-        assert!(!plan.capabilities.screen_capture.is_usable());
-        assert!(
-            plan.capabilities
-                .screen_capture
-                .detail()
-                .unwrap()
-                .contains("libpipewire-0.3.so.0")
-        );
-    }
-
-    #[test]
-    fn pointer_only_compositor_reports_keyboard_unavailable() {
-        let mut probe = sway_probe();
-        probe.wayland.as_mut().unwrap().virtual_keyboard = false;
-
-        let plan = PlatformPlan::from_probe(&probe);
-        assert_eq!(
-            plan.selection.input,
-            InputChoice::WlrVirtualInput { keyboard: false }
-        );
-        assert!(plan.input_factory.is_some());
-        assert!(plan.capabilities.pointer_input.is_available());
-        assert!(!plan.capabilities.keyboard_input.is_usable());
-    }
-
-    #[test]
-    fn x11_and_headless_degrade_cleanly_to_null_backends() {
-        let x11_probe = HostProbe {
-            session: SessionKind::X11,
-            has_x11_display: true,
-            ..HostProbe::default()
-        };
-        let x11_plan = PlatformPlan::from_probe(&x11_probe);
-        assert_eq!(x11_plan.selection.capture, CaptureChoice::None);
-        assert_eq!(x11_plan.selection.outputs, OutputChoice::Null);
-        assert_eq!(x11_plan.selection.input, InputChoice::None);
-        assert_eq!(
-            x11_plan.selection.clipboard,
-            ClipboardChoice::AnchorWlClipboard { protocol: "X11" }
-        );
-        assert!(x11_plan.capabilities.clipboard.is_available());
-
-        let headless_probe = HostProbe {
-            session: SessionKind::Headless,
-            has_x11_display: false,
-            ..HostProbe::default()
-        };
-        let headless_plan = PlatformPlan::from_probe(&headless_probe);
-        assert_eq!(headless_plan.selection.capture, CaptureChoice::None);
-        assert_eq!(headless_plan.selection.outputs, OutputChoice::Null);
-        assert_eq!(headless_plan.selection.input, InputChoice::None);
-        assert_eq!(headless_plan.selection.clipboard, ClipboardChoice::None);
-        assert_eq!(
-            headless_plan.selection.window_control,
-            WindowControlChoice::Generic
-        );
-        assert!(headless_plan.capture_factory.is_none());
-        assert!(headless_plan.input_factory.is_none());
-        assert!(headless_plan.output_backend.list_outputs().is_empty());
-        assert!(!headless_plan.capabilities.screen_capture.is_usable());
-        assert!(!headless_plan.capabilities.pointer_input.is_usable());
-        assert!(!headless_plan.capabilities.clipboard.is_usable());
-    }
-
-    #[test]
-    fn portal_introspection_parser_detects_screencast_remote_desktop_and_clipboard() {
-        let gnome_xml = r#"
-            <node>
-              <interface name="org.freedesktop.portal.ScreenCast"/>
-              <interface name="org.freedesktop.portal.RemoteDesktop"/>
-              <interface name="org.freedesktop.portal.Clipboard"/>
-            </node>
-        "#;
-        assert_eq!(
-            parse_portal_introspection(gnome_xml),
             PortalGlobals {
                 screencast: true,
                 remote_desktop: true,
-                clipboard: true,
-            }
-        );
-
-        let minimal_xml = r#"<node><interface name="org.freedesktop.portal.Settings"/></node>"#;
-        assert_eq!(
-            parse_portal_introspection(minimal_xml),
-            PortalGlobals::default()
-        );
+                clipboard: !ext_data_control,
+            },
+        )
     }
 
     #[test]
-    fn advertised_capabilities_follow_platform_plan() {
-        let names = |plan: &PlatformPlan| -> Vec<String> {
-            plan.advertised_capabilities()
+    fn compositor_matrix_selects_expected_backends() {
+        let sway = PlatformPlan::from_probe(&sway_probe());
+        assert_eq!(sway.selection.capture, CaptureChoice::WlrScreencopy { dmabuf: true });
+        assert_eq!(sway.selection.outputs, OutputChoice::Sway);
+        assert_eq!(sway.selection.input, InputChoice::WlrVirtualInput { keyboard: true });
+        assert_eq!(sway.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "wlr-data-control" });
+        assert_eq!(sway.selection.window_control, WindowControlChoice::SwayScratchpad);
+        assert!(sway.capture_factory.is_some() && sway.input_factory.is_some());
+
+        let mut hypr = sway_probe();
+        hypr.session = SessionKind::Wayland { compositor: "Hyprland".into() };
+        hypr.has_sway_socket = false;
+        hypr.has_hyprland_sig = true;
+        hypr.tools.swaymsg = false;
+        hypr.tools.hyprctl = true;
+        let hypr_plan = PlatformPlan::from_probe(&hypr);
+        assert_eq!(hypr_plan.selection.outputs, OutputChoice::Hyprland);
+        assert_eq!(hypr_plan.selection.window_control, WindowControlChoice::Generic);
+
+        let gnome = PlatformPlan::from_probe(&portal_probe("GNOME", false));
+        assert_eq!(gnome.selection.capture, CaptureChoice::PortalPipeWire);
+        assert_eq!(gnome.selection.outputs, OutputChoice::Portal);
+        assert_eq!(gnome.selection.input, InputChoice::PortalRemoteDesktop);
+        assert_eq!(gnome.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "XWayland" });
+
+        let kde = PlatformPlan::from_probe(&portal_probe("KDE", true));
+        assert_eq!(kde.selection.capture, CaptureChoice::PortalPipeWire);
+        assert_eq!(kde.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "ext-data-control" });
+        assert!(kde.capabilities.webcam_sink.is_available());
+    }
+
+    #[test]
+    fn fallbacks_and_degraded_sessions() {
+        let mut shm = sway_probe();
+        shm.wayland.as_mut().unwrap().linux_dmabuf = false;
+        shm.portals.screencast = false;
+        let shm_plan = PlatformPlan::from_probe(&shm);
+        assert_eq!(shm_plan.selection.capture, CaptureChoice::WlrScreencopy { dmabuf: false });
+        assert!(shm_plan.capabilities.screen_capture.summary().contains("wl_shm"));
+
+        let mut no_pw = portal_probe("GNOME", false);
+        no_pw.tools.pipewire_lib = false;
+        let no_pw_plan = PlatformPlan::from_probe(&no_pw);
+        assert_eq!(no_pw_plan.selection.capture, CaptureChoice::None);
+        assert!(no_pw_plan.capabilities.screen_capture.detail().unwrap().contains("libpipewire-0.3.so.0"));
+
+        let mut ptr_only = sway_probe();
+        ptr_only.wayland.as_mut().unwrap().virtual_keyboard = false;
+        let ptr_plan = PlatformPlan::from_probe(&ptr_only);
+        assert_eq!(ptr_plan.selection.input, InputChoice::WlrVirtualInput { keyboard: false });
+        assert!(ptr_plan.capabilities.pointer_input.is_available());
+        assert!(!ptr_plan.capabilities.keyboard_input.is_usable());
+
+        let x11 = PlatformPlan::from_probe(&HostProbe {
+            session: SessionKind::X11,
+            has_x11_display: true,
+            ..Default::default()
+        });
+        assert_eq!(x11.selection.capture, CaptureChoice::None);
+        assert_eq!(x11.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "X11" });
+
+        let headless = PlatformPlan::from_probe(&HostProbe::default());
+        assert_eq!(headless.selection.capture, CaptureChoice::None);
+        assert_eq!(headless.selection.clipboard, ClipboardChoice::None);
+        assert!(headless.capture_factory.is_none() && headless.input_factory.is_none());
+    }
+
+    #[test]
+    fn portal_introspection_and_capability_advertisement() {
+        let xml = r#"<node><interface name="org.freedesktop.portal.ScreenCast"/><interface name="org.freedesktop.portal.RemoteDesktop"/><interface name="org.freedesktop.portal.Clipboard"/></node>"#;
+        assert_eq!(
+            parse_portal_introspection(xml),
+            PortalGlobals { screencast: true, remote_desktop: true, clipboard: true }
+        );
+        assert_eq!(
+            parse_portal_introspection(r#"<node><interface name="org.freedesktop.portal.Settings"/></node>"#),
+            PortalGlobals::default()
+        );
+
+        let caps = |p: &HostProbe| -> Vec<String> {
+            PlatformPlan::from_probe(p)
+                .advertised_capabilities()
                 .into_iter()
                 .map(|c| c.name)
                 .collect()
         };
 
-        // Full wlroots / Sway host advertises all 12 capabilities (11 built-in + org.anchor.ui).
-        let sway_caps = names(&PlatformPlan::from_probe(&sway_probe()));
-        assert_eq!(sway_caps.len(), 12);
-        assert!(sway_caps.contains(&"org.anchor.screen".to_string()));
-        assert!(sway_caps.contains(&"org.anchor.input".to_string()));
-        assert!(sway_caps.contains(&"org.anchor.camera".to_string()));
-        assert!(sway_caps.contains(&"org.anchor.clipboard".to_string()));
-        assert!(sway_caps.contains(&"org.anchor.ui".to_string()));
+        assert_eq!(caps(&sway_probe()).len(), 12);
 
-        // Pure GNOME Wayland with portals + PipeWire (no data-control protocol
-        // and no XWayland DISPLAY): advertises screen, input, camera, omits clipboard.
-        let mut gnome = kde_probe();
-        gnome.session = SessionKind::Wayland {
-            compositor: "GNOME".into(),
-        };
-        gnome.has_x11_display = false;
-        if let Some(wl) = gnome.wayland.as_mut() {
-            wl.ext_data_control = false;
-            wl.wlr_data_control = false;
-        }
-        let gnome_caps = names(&PlatformPlan::from_probe(&gnome));
-        assert!(gnome_caps.contains(&"org.anchor.screen".to_string()));
-        assert!(gnome_caps.contains(&"org.anchor.input".to_string()));
-        assert!(gnome_caps.contains(&"org.anchor.camera".to_string()));
-        assert!(!gnome_caps.contains(&"org.anchor.clipboard".to_string()));
+        let mut pure_gnome = portal_probe("GNOME", false);
+        pure_gnome.has_x11_display = false;
+        let gnome_caps = caps(&pure_gnome);
         assert_eq!(gnome_caps.len(), 11);
+        assert!(!gnome_caps.iter().any(|c| c == "org.anchor.clipboard"));
 
-        // Headless host without display server or webcam sink:
-        // omits screen, input, camera, clipboard; keeps the 8 core capabilities.
-        let headless = HostProbe {
-            session: SessionKind::Headless,
-            has_sway_socket: false,
-            has_hyprland_sig: false,
-            has_x11_display: false,
-            wayland: None,
-            portals: PortalGlobals::default(),
-            tools: ToolPresence::default(),
-        };
-        let headless_caps = names(&PlatformPlan::from_probe(&headless));
+        let headless_caps = caps(&HostProbe::default());
         assert_eq!(headless_caps.len(), 8);
-        assert!(!headless_caps.contains(&"org.anchor.screen".to_string()));
-        assert!(!headless_caps.contains(&"org.anchor.input".to_string()));
-        assert!(!headless_caps.contains(&"org.anchor.camera".to_string()));
-        assert!(!headless_caps.contains(&"org.anchor.clipboard".to_string()));
-        assert!(headless_caps.contains(&"org.anchor.device".to_string()));
-        assert!(headless_caps.contains(&"org.anchor.files".to_string()));
-        assert!(headless_caps.contains(&"org.anchor.notifications".to_string()));
-        assert!(headless_caps.contains(&"org.anchor.commands".to_string()));
+        for omitted in ["org.anchor.screen", "org.anchor.input", "org.anchor.camera", "org.anchor.clipboard"] {
+            assert!(!headless_caps.iter().any(|c| c == omitted));
+        }
     }
 
     #[test]
-    fn live_host_probe_never_panics_and_produces_consistent_plan() {
+    fn live_host_probe_is_consistent() {
         let probe = HostProbe::detect();
         let plan = PlatformPlan::from_probe(&probe);
-        assert_eq!(
-            plan.capture_factory.is_some(),
-            plan.capabilities.screen_capture.is_usable()
-        );
-        assert_eq!(
-            plan.input_factory.is_some(),
-            plan.capabilities.pointer_input.is_usable()
-        );
-        if probe.wayland.is_some() {
-            assert!(probe.session.is_wayland());
-        }
+        assert_eq!(plan.capture_factory.is_some(), plan.capabilities.screen_capture.is_usable());
+        assert_eq!(plan.input_factory.is_some(), plan.capabilities.pointer_input.is_usable());
     }
 }

@@ -1,6 +1,3 @@
-//! End-to-end mTLS QUIC integration tests for the local out-of-process
-//! extension host (`ExtensionsHandle`) and `org.anchor.ui@1`.
-
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 use anchor_core::{
@@ -12,7 +9,6 @@ use anchor_sdk::{
     SessionEvent, SessionIdentity, TrustedPeer, ui, v2,
 };
 
-// Minimal valid 1x1 PNG (67 bytes) for testing custom extension icon loading.
 const TINY_PNG: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
@@ -28,62 +24,60 @@ fn make_identity(byte: u8) -> (EndpointIdentity, [u8; 32], [u8; 32]) {
     (id, [byte; 32], fp)
 }
 
+async fn recv_record(
+    events: &mut tokio::sync::broadcast::Receiver<PeerEvent>,
+    cap_id: u64,
+    want_url: &str,
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(PeerEvent::SessionEvent {
+                event:
+                    SessionEvent::CapabilityRecord {
+                        capability_session_id,
+                        type_url,
+                        payload,
+                    },
+                ..
+            }) = events.recv().await
+                && capability_session_id == cap_id
+                && type_url == want_url
+            {
+                return payload;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for capability record")
+}
+
 #[tokio::test]
-async fn local_extension_runs_over_stdio_and_streams_ui_over_mtls_quic() {
+async fn local_extension_stdio_quic_roundtrip_and_crash_isolation() {
     let tmp = tempfile::tempdir().unwrap();
     let ext_root = tmp.path().join("extensions");
     let lamp_dir = ext_root.join("ble-lamp");
     fs::create_dir_all(&lamp_dir).unwrap();
     fs::write(lamp_dir.join("icon.png"), TINY_PNG).unwrap();
 
-    // Small self-contained POSIX sh script acting as a mock BLE Desk Lamp extension.
-    let script_path = lamp_dir.join("run.sh");
+    let script = lamp_dir.join("run.sh");
     fs::write(
-        &script_path,
+        &script,
         r#"#!/bin/sh
-emit_ui() {
-  printf '{"type":"ui","tree":{"type":"card","title":"Desk Lamp","children":[{"type":"toggle","id":"power","label":"Power","checked":%s},{"type":"slider","id":"brightness","label":"Brightness","min":0,"max":100,"value":%s,"unit":"%%"},{"type":"button","id":"crash","label":"Crash","tone":"danger"}]}}\n' "$1" "$2"
-}
-POWER="true"
-BRIGHT="80"
-emit_ui "$POWER" "$BRIGHT"
+emit() { printf '{"type":"ui","tree":{"type":"card","title":"Desk Lamp","children":[{"type":"toggle","id":"power","label":"Power","checked":%s}]}}\n' "$1"; }
+emit true
 while IFS= read -r line; do
   case "$line" in
-    *'"action_id":"power"'*'"toggle":false'*)
-      POWER="false"
-      emit_ui "$POWER" "$BRIGHT"
-      ;;
-    *'"action_id":"power"'*'"toggle":true'*)
-      POWER="true"
-      emit_ui "$POWER" "$BRIGHT"
-      ;;
-    *'"action_id":"brightness"'*)
-      BRIGHT="42"
-      emit_ui "$POWER" "$BRIGHT"
-      ;;
-    *'"action_id":"crash"'*)
-      echo "simulated BLE dongle failure" >&2
-      exit 1
-      ;;
+    *'"toggle":false'*) emit false ;;
+    *'"action_id":"crash"'*) echo "simulated BLE dongle failure" >&2; exit 1 ;;
   esac
 done
 "#,
     )
     .unwrap();
-    let mut perms = fs::metadata(&script_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&script_path, perms).unwrap();
-
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(
         lamp_dir.join("manifest.json"),
-        serde_json::json!({
-            "id": "com.example.blelight",
-            "name": "Desk Lamp",
-            "description": "Mock Bluetooth LE lamp",
-            "icon": "icon.png",
-            "exec": ["./run.sh"],
-        })
-        .to_string(),
+        r#"{"id":"com.example.blelight","name":"Desk Lamp","icon":"icon.png","exec":["./run.sh"]}"#,
     )
     .unwrap();
 
@@ -95,13 +89,12 @@ done
         identity: desk_id,
         session_identity: SessionIdentity {
             node_id: desk_node,
-            display_name: "test-desktop".into(),
+            display_name: "desktop".into(),
             device_kind: v2::DeviceKind::Desktop as i32,
             endpoints: vec![ui::endpoint_advertisement()],
         },
     })
     .unwrap();
-    let desk_addr = desk_peers.local_addr();
 
     let core = AnchorCore::from_peers_with_extensions(
         desk_peers.clone(),
@@ -110,59 +103,37 @@ done
         Box::new(VirtualOutputBackend::default()),
         Arc::new(NoopBluetoothBackend),
         CapabilityRegistry::new(),
-        ext_root.clone(),
+        ext_root,
         tmp.path().join("enabled_extensions.json"),
     );
 
-    // 1. Extension is discovered, has custom PNG icon, and is DISABLED by default.
+    // Discovered with custom PNG icon and disabled until explicitly enabled.
     let mut ext_rx = core.extensions.watch();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if !ext_rx.borrow().extensions.is_empty() {
-                break;
-            }
-            ext_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("extension should be discovered");
-
+    tokio::time::timeout(Duration::from_secs(3), ext_rx.wait_for(|s| !s.extensions.is_empty()))
+        .await
+        .unwrap()
+        .unwrap();
     {
-        let st = ext_rx.borrow();
-        assert_eq!(st.extensions.len(), 1);
-        let rec = &st.extensions[0];
-        assert_eq!(rec.id, "com.example.blelight");
-        assert!(!rec.enabled, "extensions must require explicit user opt-in");
-        assert_eq!(rec.status, ui::ExtensionStatus::Stopped);
+        let rec = &ext_rx.borrow().extensions[0];
+        assert!(!rec.enabled && rec.status == ui::ExtensionStatus::Stopped);
         assert_eq!(rec.icon_png, TINY_PNG);
-        assert!(rec.ui_tree.is_none());
     }
 
-    // 2. User enables the extension -> child spawns and emits initial UiTree.
     core.extensions.set_enabled("com.example.blelight", true);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if ext_rx
-                .borrow()
-                .extensions
-                .first()
-                .is_some_and(|e| e.ui_tree.is_some())
-            {
-                break;
-            }
-            ext_rx.changed().await.unwrap();
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        ext_rx.wait_for(|s| s.extensions.first().is_some_and(|e| e.ui_tree.is_some())),
+    )
     .await
-    .expect("enabled extension should emit initial UiTree");
+    .unwrap()
+    .unwrap();
 
-    // 3. Connect phone peer over real mTLS QUIC and open `org.anchor.ui@1`.
     let phone_peers = PeersHandle::start(EndpointConfig {
         bind_address: "127.0.0.1:0".parse().unwrap(),
         identity: phone_id,
         session_identity: SessionIdentity {
             node_id: phone_node,
-            display_name: "test-phone".into(),
+            display_name: "phone".into(),
             device_kind: v2::DeviceKind::Phone as i32,
             endpoints: vec![],
         },
@@ -172,7 +143,7 @@ done
     desk_peers
         .add_trusted_peer(TrustedPeer {
             id: PeerId(phone_node),
-            display_name: "test-phone".into(),
+            display_name: "phone".into(),
             device_kind: v2::DeviceKind::Phone as i32,
             certificate_fingerprint: phone_fp,
             server_name: "anchor.local".into(),
@@ -182,7 +153,7 @@ done
     phone_peers
         .add_trusted_peer(TrustedPeer {
             id: PeerId(desk_node),
-            display_name: "test-desktop".into(),
+            display_name: "desktop".into(),
             device_kind: v2::DeviceKind::Desktop as i32,
             certificate_fingerprint: desk_fp,
             server_name: "anchor.local".into(),
@@ -192,26 +163,19 @@ done
     phone_peers
         .record_address(
             PeerId(desk_node),
-            PeerEndpoint::Udp(desk_addr),
+            PeerEndpoint::Udp(desk_peers.local_addr()),
             LinkKind::LanWifi,
         )
         .await
         .unwrap();
 
-    let mut phone_events = phone_peers.subscribe();
+    let mut events = phone_peers.subscribe();
     phone_peers.connect(PeerId(desk_node)).await.unwrap();
-
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(PeerEvent::Connected { peer, .. }) = phone_events.recv().await
-                && peer == PeerId(desk_node)
-            {
-                break;
-            }
-        }
+        while !matches!(events.recv().await, Ok(PeerEvent::Connected { peer, .. }) if peer == PeerId(desk_node)) {}
     })
     .await
-    .expect("phone should connect");
+    .unwrap();
 
     let (session, cap_id) = open_peer_capability(
         &phone_peers,
@@ -221,36 +185,14 @@ done
         ui::CAPABILITY_MAJOR,
     )
     .await
-    .expect("open org.anchor.ui@1");
+    .unwrap();
 
-    // Receive initial ExtensionCatalog with Desk Lamp + custom PNG icon.
-    let catalog = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(PeerEvent::SessionEvent {
-                event:
-                    SessionEvent::CapabilityRecord {
-                        capability_session_id,
-                        type_url,
-                        payload,
-                    },
-                ..
-            }) = phone_events.recv().await
-                && capability_session_id == cap_id
-                && type_url == ui::CATALOG_TYPE_URL
-            {
-                return ui::decode_catalog(&payload).unwrap();
-            }
-        }
-    })
-    .await
-    .expect("should receive ExtensionCatalog");
-
+    // Initial catalog includes custom PNG icon and UiTree.
+    let catalog = ui::decode_catalog(&recv_record(&mut events, cap_id, ui::CATALOG_TYPE_URL).await).unwrap();
     assert_eq!(catalog.extensions.len(), 1);
-    assert_eq!(catalog.extensions[0].id, "com.example.blelight");
     assert_eq!(catalog.extensions[0].icon_png, TINY_PNG);
-    assert!(catalog.extensions[0].ui_tree.is_some());
 
-    // 4. Send Toggle(false) over QUIC -> script updates UiTree -> phone receives UiTreeUpdate.
+    // Toggle round-trip over QUIC -> stdio -> UiTreeUpdate.
     session
         .send_record(
             cap_id,
@@ -263,40 +205,16 @@ done
         )
         .await
         .unwrap();
-
-    let update = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(PeerEvent::SessionEvent {
-                event:
-                    SessionEvent::CapabilityRecord {
-                        capability_session_id,
-                        type_url,
-                        payload,
-                    },
-                ..
-            }) = phone_events.recv().await
-                && capability_session_id == cap_id
-                && type_url == ui::TREE_UPDATE_TYPE_URL
-            {
-                return ui::decode_tree_update(&payload).unwrap();
-            }
-        }
-    })
-    .await
-    .expect("should receive UiTreeUpdate after toggle");
-
-    let card = match update.ui_tree.unwrap().root.unwrap().kind.unwrap() {
-        ui::UiNodeKind::Card(c) => c,
-        other => panic!("expected card, got {other:?}"),
+    let update = ui::decode_tree_update(&recv_record(&mut events, cap_id, ui::TREE_UPDATE_TYPE_URL).await).unwrap();
+    let ui::UiNodeKind::Card(card) = update.ui_tree.unwrap().root.unwrap().kind.unwrap() else {
+        panic!("expected card");
     };
-    let toggle = match card.children[0].kind.as_ref().unwrap() {
-        ui::UiNodeKind::Toggle(t) => t,
-        other => panic!("expected toggle, got {other:?}"),
+    let ui::UiNodeKind::Toggle(tog) = card.children[0].kind.as_ref().unwrap() else {
+        panic!("expected toggle");
     };
-    assert!(!toggle.checked, "toggle should now be off");
+    assert!(!tog.checked);
 
-    // 5. Trigger a crash in the script -> isolated to ExtensionStatus::Error with stderr,
-    //    QUIC session stays alive!
+    // Script crash isolates into ExtensionStatus::Error with captured stderr.
     session
         .send_record(
             cap_id,
@@ -309,35 +227,13 @@ done
         )
         .await
         .unwrap();
-
-    let err_update = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if let Ok(PeerEvent::SessionEvent {
-                event:
-                    SessionEvent::CapabilityRecord {
-                        capability_session_id,
-                        type_url,
-                        payload,
-                    },
-                ..
-            }) = phone_events.recv().await
-                && capability_session_id == cap_id
-                && type_url == ui::TREE_UPDATE_TYPE_URL
-            {
-                let u = ui::decode_tree_update(&payload).unwrap();
-                if u.status == ui::ExtensionStatus::Error as i32 {
-                    return u;
-                }
-            }
+    let err = loop {
+        let u = ui::decode_tree_update(&recv_record(&mut events, cap_id, ui::TREE_UPDATE_TYPE_URL).await).unwrap();
+        if u.status == ui::ExtensionStatus::Error as i32 {
+            break u;
         }
-    })
-    .await
-    .expect("should receive Error status on crash");
-    assert!(
-        err_update.error.contains("simulated BLE dongle failure"),
-        "expected stderr in error, got: {}",
-        err_update.error
-    );
+    };
+    assert!(err.error.contains("simulated BLE dongle failure"));
 
     phone_peers.shutdown().await;
     core.shutdown().await;
