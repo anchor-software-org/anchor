@@ -24,7 +24,7 @@ anchor-pipewire = { git = "https://github.com/anchor-software-org/anchor-pipewir
 anchor-wl-clipboard = { git = "https://github.com/anchor-software-org/anchor-wl-clipboard", rev = "a76c760f6abc057d04662da8cc9a8bb28f3de13e" }
 ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
 base64 = "0.22"
-dirs = "6.0.0"
+dirs = "7.0.0"
 drm = "0.14.1"
 ffmpeg-next = { git = "https://github.com/zmwangx/rust-ffmpeg", rev = "3751e2800d5d2f0215d69031285aadebac5db8fc", default-features = false, features = ["codec", "filter", "format", "software-scaling"] }
 ffmpeg-sys-next = { git = "https://github.com/anchor-software-org/rust-ffmpeg-sys", rev = "8bb5358f19acd12447ee1f8ea773046d95ed87aa", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"] }
