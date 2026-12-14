@@ -1,5 +1,7 @@
 package com.anchor
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -94,7 +96,8 @@ class AnchorConnectionService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_anchor)
+            .setColor(com.anchor.ui.theme.ActiveAnchorPalette.accent.toArgb())
             .setContentTitle("Anchor")
             .setContentText("Connected to $host")
             .setOngoing(true)

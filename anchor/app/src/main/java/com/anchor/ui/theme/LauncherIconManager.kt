@@ -17,12 +17,17 @@ import android.util.Log
 object LauncherIconManager {
     private const val TAG = "anchor"
 
-    enum class IconPreset(val aliasSuffix: String, val themeId: String, val rgb: Triple<Int, Int, Int>) {
-        NORD("com.anchor.AnchorLauncherNord", "anchor-nord", Triple(0x5B, 0x9B, 0xEA)),
-        CATPPUCCIN("com.anchor.AnchorLauncherCatppuccin", "catppuccin-mocha", Triple(0x89, 0xB4, 0xFA)),
-        TOKYO("com.anchor.AnchorLauncherTokyo", "tokyo-night", Triple(0x7A, 0xA2, 0xF7)),
-        GRUVBOX("com.anchor.AnchorLauncherGruvbox", "gruvbox-dark", Triple(0x83, 0xA5, 0x98)),
-        EVERFOREST("com.anchor.AnchorLauncherEverforest", "everforest-dark", Triple(0x7F, 0xBB, 0xB3)),
+    enum class IconPreset(
+        val aliasSuffix: String,
+        val shareAliasSuffix: String,
+        val themeId: String,
+        val rgb: Triple<Int, Int, Int>,
+    ) {
+        NORD("com.anchor.AnchorLauncherNord", "com.anchor.AnchorShareNord", "anchor-nord", Triple(0x5B, 0x9B, 0xEA)),
+        CATPPUCCIN("com.anchor.AnchorLauncherCatppuccin", "com.anchor.AnchorShareCatppuccin", "catppuccin-mocha", Triple(0x89, 0xB4, 0xFA)),
+        TOKYO("com.anchor.AnchorLauncherTokyo", "com.anchor.AnchorShareTokyo", "tokyo-night", Triple(0x7A, 0xA2, 0xF7)),
+        GRUVBOX("com.anchor.AnchorLauncherGruvbox", "com.anchor.AnchorShareGruvbox", "gruvbox-dark", Triple(0x83, 0xA5, 0x98)),
+        EVERFOREST("com.anchor.AnchorLauncherEverforest", "com.anchor.AnchorShareEverforest", "everforest-dark", Triple(0x7F, 0xBB, 0xB3)),
     }
 
     @Volatile
@@ -50,21 +55,29 @@ object LauncherIconManager {
         val pm = context.packageManager
         val pkg = context.packageName
 
-        // Check if target is already the sole enabled alias to avoid redundant launcher refreshes.
+        // Check if target is already the sole enabled launcher + share alias.
         val targetComp = ComponentName(pkg, target.aliasSuffix)
+        val targetShareComp = ComponentName(pkg, target.shareAliasSuffix)
         val alreadyActive = runCatching {
-            val targetEnabled = isAliasEnabled(pm, targetComp, defaultEnabled = target == IconPreset.NORD)
+            val targetEnabled = isAliasEnabled(pm, targetComp, defaultEnabled = target == IconPreset.NORD) &&
+                isAliasEnabled(pm, targetShareComp, defaultEnabled = target == IconPreset.NORD)
             val othersDisabled = IconPreset.entries.filter { it != target }.all { other ->
-                !isAliasEnabled(pm, ComponentName(pkg, other.aliasSuffix), defaultEnabled = other == IconPreset.NORD)
+                !isAliasEnabled(pm, ComponentName(pkg, other.aliasSuffix), defaultEnabled = other == IconPreset.NORD) &&
+                    !isAliasEnabled(pm, ComponentName(pkg, other.shareAliasSuffix), defaultEnabled = other == IconPreset.NORD)
             }
             targetEnabled && othersDisabled
         }.getOrDefault(false)
         if (alreadyActive) return
 
         runCatching {
-            // Enable the new alias FIRST so the launcher never sees zero launcher activities.
+            // Enable the new aliases FIRST so the launcher/share sheet never sees zero entries.
             pm.setComponentEnabledSetting(
                 targetComp,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP,
+            )
+            pm.setComponentEnabledSetting(
+                targetShareComp,
                 PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
                 PackageManager.DONT_KILL_APP,
             )
@@ -75,9 +88,14 @@ object LauncherIconManager {
                         PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                         PackageManager.DONT_KILL_APP,
                     )
+                    pm.setComponentEnabledSetting(
+                        ComponentName(pkg, other.shareAliasSuffix),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP,
+                    )
                 }
             }
-            Log.i(TAG, "Switched launcher icon alias to ${target.aliasSuffix}")
+            Log.i(TAG, "Switched launcher & share icon aliases to ${target.aliasSuffix}")
         }.onFailure { err ->
             Log.w(TAG, "Launcher icon switch skipped: ${err.message}")
         }

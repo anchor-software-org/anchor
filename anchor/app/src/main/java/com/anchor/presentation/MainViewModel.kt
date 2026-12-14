@@ -1,5 +1,7 @@
 package com.anchor.presentation
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.app.Application
 import android.util.Log
 import com.anchor.R
@@ -533,7 +535,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val notification = androidx.core.app.NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_anchor)
+            .setColor(com.anchor.ui.theme.ActiveAnchorPalette.accent.toArgb())
             .setContentTitle("Foghorn Test")
             .setContentText("If you see this on desktop, foghorn works!")
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_DEFAULT)

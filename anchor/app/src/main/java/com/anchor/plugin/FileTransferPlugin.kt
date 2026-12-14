@@ -1,5 +1,7 @@
 package com.anchor.plugin
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ContentValues
@@ -581,7 +583,8 @@ class FileTransferPlugin(
     private fun notify(title: String, text: String) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val n = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_anchor)
+            .setColor(com.anchor.ui.theme.ActiveAnchorPalette.accent.toArgb())
             .setContentTitle(title)
             .setContentText(text)
             .setAutoCancel(true)
