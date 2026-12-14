@@ -925,7 +925,7 @@ fn keysym_to_char(sym: xkbcommon::xkb::Keysym) -> Option<char> {
 }
 
 /// Map special key names (from Android) to evdev keycodes.
-fn special_key_to_evdev(key: &str) -> Option<u32> {
+pub(crate) fn special_key_to_evdev(key: &str) -> Option<u32> {
     Some(match key {
         "Return" | "Enter" => 28,
         "BackSpace" | "Backspace" => 14,
@@ -945,7 +945,7 @@ fn special_key_to_evdev(key: &str) -> Option<u32> {
     })
 }
 
-fn hid_usage_to_evdev(usage: u32) -> Option<u32> {
+pub(crate) fn hid_usage_to_evdev(usage: u32) -> Option<u32> {
     const LETTERS: [u32; 26] = [
         30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17,
         45, 21, 44,
@@ -995,7 +995,7 @@ fn hid_usage_to_evdev(usage: u32) -> Option<u32> {
 }
 
 /// Map modifier name to evdev keycode.
-fn modifier_to_evdev(name: &str) -> Option<u32> {
+pub(crate) fn modifier_to_evdev(name: &str) -> Option<u32> {
     Some(match name {
         "ctrl" => 29,   // KEY_LEFTCTRL
         "alt" => 56,    // KEY_LEFTALT

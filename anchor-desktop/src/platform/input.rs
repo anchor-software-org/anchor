@@ -6,11 +6,11 @@
 
 use std::{thread, time::Instant};
 
-use anchor_core::{AnchorCore, RemoteInputEvent};
+use anchor_core::{AnchorCore, CapabilityStatus, RemoteInputEvent};
 use anchor_sdk::v2::capabilities::input::PointerButton;
 use tokio::runtime::Handle as TokioHandle;
 
-use crate::anchorwayland::input::{InputBackend, WaylandInput};
+use crate::platform::capabilities::InputFactory;
 
 fn pointer_button_to_linux_code(button: i32) -> Option<u32> {
     match PointerButton::try_from(button).ok()? {
@@ -23,7 +23,21 @@ fn pointer_button_to_linux_code(button: i32) -> Option<u32> {
     }
 }
 
-pub fn spawn(core: AnchorCore, rt: TokioHandle) {
+pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFactory>) {
+    let Some(factory) = input_factory else {
+        let reason = core
+            .system
+            .state()
+            .env
+            .pointer_input
+            .detail()
+            .unwrap_or("no input backend selected")
+            .to_string();
+        core.system
+            .push_log(format!("virtual input skipped: {reason}"));
+        return;
+    };
+
     let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteInputEvent>(512);
     let system = core.system.clone();
 
@@ -31,16 +45,25 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     thread::Builder::new()
         .name("anchor-wayland-input".into())
         .spawn(move || {
-            let mut wl = match WaylandInput::new() {
-                Ok(w) => {
-                    system.push_log(format!(
-                        "virtual input ready (keyboard={})",
-                        w.has_keyboard()
-                    ));
-                    w
+            let mut backend = match factory() {
+                Ok(b) => {
+                    let has_kb = b.has_keyboard();
+                    system.push_log(format!("virtual input ready (keyboard={has_kb})"));
+                    if !has_kb {
+                        system.update_environment(|env| {
+                            env.keyboard_input = CapabilityStatus::unavailable(
+                                "input backend initialized without virtual keyboard support",
+                            );
+                        });
+                    }
+                    b
                 }
                 Err(err) => {
                     system.push_log(format!("virtual input unavailable: {err}"));
+                    system.update_environment(|env| {
+                        env.pointer_input = CapabilityStatus::unavailable(err.clone());
+                        env.keyboard_input = CapabilityStatus::unavailable(err.clone());
+                    });
                     return;
                 }
             };
@@ -53,25 +76,25 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                         y_norm,
                         target_output_name,
                     } => {
-                        wl.pointer_motion_absolute_targeted(
+                        backend.pointer_motion_absolute_targeted(
                             ts,
                             x_norm,
                             y_norm,
                             target_output_name.as_deref(),
                         );
-                        wl.pointer_frame();
-                        wl.flush();
+                        backend.pointer_frame();
+                        backend.flush();
                     }
                     RemoteInputEvent::PointerRelative { dx, dy } => {
-                        wl.pointer_motion(ts, dx, dy);
-                        wl.pointer_frame();
-                        wl.flush();
+                        backend.pointer_motion(ts, dx, dy);
+                        backend.pointer_frame();
+                        backend.flush();
                     }
                     RemoteInputEvent::PointerButton { button, pressed } => {
                         if let Some(code) = pointer_button_to_linux_code(button) {
-                            wl.pointer_button(ts, code, pressed);
-                            wl.pointer_frame();
-                            wl.flush();
+                            backend.pointer_button(ts, code, pressed);
+                            backend.pointer_frame();
+                            backend.flush();
                         }
                     }
                     RemoteInputEvent::Scroll {
@@ -79,21 +102,21 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                         vertical,
                     } => {
                         if horizontal.abs() > 0.001 {
-                            wl.pointer_axis(ts, true, horizontal * 15.0);
+                            backend.pointer_axis(ts, true, horizontal * 15.0);
                         }
                         if vertical.abs() > 0.001 {
-                            wl.pointer_axis(ts, false, vertical * 15.0);
+                            backend.pointer_axis(ts, false, vertical * 15.0);
                         }
-                        wl.pointer_frame();
-                        wl.flush();
+                        backend.pointer_frame();
+                        backend.flush();
                     }
                     RemoteInputEvent::Text(text) => {
-                        wl.type_text(ts, &text);
-                        wl.flush();
+                        backend.type_text(ts, &text);
+                        backend.flush();
                     }
                     RemoteInputEvent::KeyHid { hid_usage, pressed } => {
-                        let _ = wl.key_hid(ts, hid_usage, pressed);
-                        wl.flush();
+                        let _ = backend.key_hid(ts, hid_usage, pressed);
+                        backend.flush();
                     }
                 }
             }

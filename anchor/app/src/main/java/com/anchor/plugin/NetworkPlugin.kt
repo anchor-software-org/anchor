@@ -78,6 +78,7 @@ class NetworkPlugin(
     private val onSdkCameraReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkSmsReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkCommandsReady: (AnchorCapability) -> Unit = { _ -> },
+    private val onSdkExtensionsReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkFilesReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkTransportStopped: () -> Unit = {},
     private val onSdkRecord: suspend (AnchorSessionEvent) -> Unit = { _ -> },
@@ -642,91 +643,108 @@ class NetworkPlugin(
         trustedStore.updateLastSeen(desktopId)
         Log.i(TAG, "QUIC SDK session connected to $desktopId")
         Log.i(TAG, "SDK peer endpoint catalog: ${session.peer.endpoints.joinToString { endpoint -> endpoint.capabilitiesList.joinToString { it.name } }}")
-        val capability = session.openCapability(
+
+        suspend fun tryOpenCapability(endpointId: String, name: String, major: Int): AnchorCapability? {
+            if (!session.peer.advertises(endpointId, name, major)) {
+                Log.i(TAG, "Peer did not advertise $name@$major on $endpointId; skipping")
+                return null
+            }
+            return runCatching {
+                session.openCapability(endpointId, name, major)
+            }.onFailure { error ->
+                Log.w(TAG, "Failed to open $name@$major: ${error.message}")
+            }.getOrNull()
+        }
+
+        val clipboardCapability = tryOpenCapability(
             ClipboardProtocol.ENDPOINT_ID,
             ClipboardProtocol.CAPABILITY_NAME,
             ClipboardProtocol.CAPABILITY_MAJOR,
         )
-        val openedDeviceCapability = session.openCapability(
+        val openedDeviceCapability = tryOpenCapability(
             DeviceProtocol.ENDPOINT_ID,
             DeviceProtocol.CAPABILITY_NAME,
             DeviceProtocol.CAPABILITY_MAJOR,
         )
-        val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-        val batteryPercent = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-            .coerceIn(0, 100)
-        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val batteryStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
-            batteryStatus == BatteryManager.BATTERY_STATUS_FULL
-        // ACCESS_NETWORK_STATE is optional for the SDK device-state
-        // capability. A missing grant must not abort the whole session;
-        // report an unknown/false Wi-Fi bit and keep other capabilities
-        // usable.
-        val wifi = runCatching {
-            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
-                .activeNetwork?.let { network ->
-                    context.getSystemService(Context.CONNECTIVITY_SERVICE)
-                        .let { it as android.net.ConnectivityManager }
-                        .getNetworkCapabilities(network)
-                        ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
-                } ?: false
-        }.getOrElse { error ->
-            Log.d(TAG, "SDK device Wi-Fi state unavailable: ${error.message}")
-            false
+        if (openedDeviceCapability != null) {
+            val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val batteryPercent = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                .coerceIn(0, 100)
+            val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val batteryStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+                batteryStatus == BatteryManager.BATTERY_STATUS_FULL
+            // ACCESS_NETWORK_STATE is optional for the SDK device-state
+            // capability. A missing grant must not abort the whole session;
+            // report an unknown/false Wi-Fi bit and keep other capabilities
+            // usable.
+            val wifi = runCatching {
+                (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                    .activeNetwork?.let { network ->
+                        context.getSystemService(Context.CONNECTIVITY_SERVICE)
+                            .let { it as android.net.ConnectivityManager }
+                            .getNetworkCapabilities(network)
+                            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                    } ?: false
+            }.getOrElse { error ->
+                Log.d(TAG, "SDK device Wi-Fi state unavailable: ${error.message}")
+                false
+            }
+            val (displayWidth, displayHeight) = nativeDisplaySize()
+            val displayDpi = context.resources.displayMetrics.densityDpi
+            openedDeviceCapability.sendRecord(
+                DeviceProtocol.STATE_TYPE_URL,
+                DeviceProtocol.encodeState(
+                    batteryPercent,
+                    charging,
+                    wifi,
+                    deviceName,
+                    displayWidth,
+                    displayHeight,
+                    displayDpi,
+                ),
+            )
+            deviceCapability = openedDeviceCapability
+            Log.i(TAG, "SDK device state sent ($batteryPercent%, charging=$charging)")
         }
-        val (displayWidth, displayHeight) = nativeDisplaySize()
-        val displayDpi = context.resources.displayMetrics.densityDpi
-        openedDeviceCapability.sendRecord(
-            DeviceProtocol.STATE_TYPE_URL,
-            DeviceProtocol.encodeState(
-                batteryPercent,
-                charging,
-                wifi,
-                deviceName,
-                displayWidth,
-                displayHeight,
-                displayDpi,
-            ),
-        )
-        deviceCapability = openedDeviceCapability
-        Log.i(TAG, "SDK device state sent ($batteryPercent%, charging=$charging)")
         // Publish connected only once the live device-state capability is
-        // installed, so the application's immediate battery refresh uses
-        // the same typed channel as later broadcasts.
+        // installed (when advertised), so the application's immediate battery
+        // refresh uses the same typed channel as later broadcasts.
         broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
             """{"type":"connection_status","status":"connected","host":"$host","port":5027,"device_id":"$desktopId"}"""
         )))
-        val notificationsCapability = session.openCapability(
+        tryOpenCapability(
             NotificationsProtocol.ENDPOINT_ID,
             NotificationsProtocol.CAPABILITY_NAME,
             NotificationsProtocol.CAPABILITY_MAJOR,
-        )
-        onSdkNotificationsReady(session, notificationsCapability)
-        Log.i(TAG, "SDK notifications capability attached (session=${notificationsCapability.sessionId})")
-        val inputCapability = session.openCapability(
+        )?.let { notificationsCapability ->
+            onSdkNotificationsReady(session, notificationsCapability)
+            Log.i(TAG, "SDK notifications capability attached (session=${notificationsCapability.sessionId})")
+        }
+        tryOpenCapability(
             InputProtocol.ENDPOINT_ID,
             InputProtocol.CAPABILITY_NAME,
             InputProtocol.CAPABILITY_MAJOR,
-        )
-        onSdkInputReady(session, inputCapability)
-        Log.i(TAG, "SDK input capability attached (session=${inputCapability.sessionId})")
-        val mediaCapability = session.openCapability(
+        )?.let { inputCapability ->
+            onSdkInputReady(session, inputCapability)
+            Log.i(TAG, "SDK input capability attached (session=${inputCapability.sessionId})")
+        }
+        tryOpenCapability(
             MediaProtocol.ENDPOINT_ID,
             MediaProtocol.CAPABILITY_NAME,
             MediaProtocol.CAPABILITY_MAJOR,
-        )
-        onSdkMediaReady(session, mediaCapability)
-        Log.i(TAG, "SDK media capability attached (session=${mediaCapability.sessionId})")
-        runCatching {
-            val callsCapability = session.openCapability(
-                CallsProtocol.ENDPOINT_ID,
-                CallsProtocol.CAPABILITY_NAME,
-                CallsProtocol.CAPABILITY_MAJOR,
-            )
+        )?.let { mediaCapability ->
+            onSdkMediaReady(session, mediaCapability)
+            Log.i(TAG, "SDK media capability attached (session=${mediaCapability.sessionId})")
+        }
+        tryOpenCapability(
+            CallsProtocol.ENDPOINT_ID,
+            CallsProtocol.CAPABILITY_NAME,
+            CallsProtocol.CAPABILITY_MAJOR,
+        )?.let { callsCapability ->
             onSdkCallsReady(session, callsCapability)
             Log.i(TAG, "SDK calls capability attached (session=${callsCapability.sessionId})")
-        }.onFailure { Log.w(TAG, "Desktop did not advertise org.anchor.calls@1: ${it.message}") }
+        }
         // Open ALL capabilities sequentially before starting any background
         // stream/datagram readers (e.g. VideoPlugin / CameraPlugin) so no
         // concurrent reader can steal a CapabilityOpened response.
@@ -737,8 +755,9 @@ class NetworkPlugin(
             "org.anchor.files" to AdditionalProtocols.files,
             "org.anchor.sms" to AdditionalProtocols.sms,
             "org.anchor.commands" to AdditionalProtocols.commands,
+            "org.anchor.ui" to org.anchor.sdk.UiProtocol.advertisement(),
         ).forEach { (name, _) ->
-            val cap = session.openCapability("io.anchor.desktop", name, 1)
+            val cap = tryOpenCapability("io.anchor.desktop", name, 1) ?: return@forEach
             openedCaps[name] = cap
             Log.i(TAG, "SDK $name capability attached (session=${cap.sessionId})")
         }
@@ -748,13 +767,16 @@ class NetworkPlugin(
                 if (name == CameraProtocol.CAPABILITY_NAME) onSdkCameraReady(session, cap)
                 if (name == "org.anchor.sms") onSdkSmsReady(cap)
                 if (name == "org.anchor.commands") onSdkCommandsReady(cap)
+                if (name == "org.anchor.ui") onSdkExtensionsReady(cap)
                 if (name == "org.anchor.files") onSdkFilesReady(cap)
             }.onFailure { error ->
                 Log.w(TAG, "SDK $name attachment failed: ${error.message}")
             }
         }
-        onSdkClipboardReady(session, capability, nodeId)
-        Log.i(TAG, "SDK clipboard session connected to $desktopId")
+        if (clipboardCapability != null) {
+            onSdkClipboardReady(session, clipboardCapability, nodeId)
+            Log.i(TAG, "SDK clipboard session connected to $desktopId")
+        }
         startSdkEventRouter(session)
         startSdkLatencyProbe(session)
     }

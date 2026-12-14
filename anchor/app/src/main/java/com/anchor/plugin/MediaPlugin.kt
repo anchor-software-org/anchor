@@ -1,5 +1,7 @@
 package com.anchor.plugin
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -987,6 +989,7 @@ class MediaPlugin(
             // silhouette, so a multi-color raster like ic_launcher comes out
             // as a featureless white square.
             .setSmallIcon(R.drawable.ic_anchor)
+            .setColor(com.anchor.ui.theme.ActiveAnchorPalette.accent.toArgb())
             .setContentTitle(s.title)
             .setContentText(subtitle)
             .setSubText(s.app.ifEmpty { "Desktop" })

@@ -143,7 +143,7 @@ import kotlin.math.abs
 
 // ─── Navigation ─────────────────────────────────────────────────────────
 
-enum class Screen { Main, Sideboat, Settings, Themes, Notifications, NotificationApps, Sms, RemoteInput, Clipboard, Camera, Media, Commands, Files }
+enum class Screen { Main, Sideboat, Settings, Themes, Notifications, NotificationApps, Sms, RemoteInput, Clipboard, Camera, Media, Commands, Extensions, Files }
 
 private const val TIMING_TAG = "anchor.timing"
 private const val STREAM_TOUCH_MOTION_INTERVAL_NS = 33_000_000L
@@ -368,6 +368,7 @@ private fun Modifier.streamTouchInput(
 fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
     val viewModel = viewModel<MainViewModel>()
     var currentScreen by remember { mutableStateOf(Screen.Main) }
+    var focusedExtensionId by remember { mutableStateOf<String?>(null) }
 
     // Route deep-link intents (e.g. media notification tap) to the requested screen.
     LaunchedEffect(pendingScreen.value) {
@@ -450,9 +451,16 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     DrawerContent(
                         viewModel = viewModel,
                         currentScreen = currentScreen,
+                        focusedExtensionId = focusedExtensionId,
                         drawerState = drawerState,
                         onNavigate = { screen ->
+                            focusedExtensionId = null
                             currentScreen = screen
+                            scope.launch { drawerState.close() }
+                        },
+                        onOpenPinnedExtension = { extId ->
+                            focusedExtensionId = extId
+                            currentScreen = Screen.Extensions
                             scope.launch { drawerState.close() }
                         }
                     )
@@ -533,6 +541,16 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     onBack = { currentScreen = Screen.Main },
                     onMenuClick = { scope.launch { drawerState.open() } }
                 )
+                Screen.Extensions -> com.anchor.ui.ExtensionsScreen(
+                    extensionsPlugin = viewModel.extensionsPlugin,
+                    isConnected = connectionState.status == ConnectionStatus.CONNECTED,
+                    focusedExtensionId = focusedExtensionId,
+                    onBack = {
+                        focusedExtensionId = null
+                        currentScreen = Screen.Main
+                    },
+                    onMenuClick = { scope.launch { drawerState.open() } }
+                )
             }
             }
         }
@@ -542,15 +560,30 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
 // ─── Drawer ─────────────────────────────────────────────────────────────
 
 @Composable
-fun DrawerContent(viewModel: MainViewModel, currentScreen: Screen, drawerState: DrawerState, onNavigate: (Screen) -> Unit) {
+fun DrawerContent(
+    viewModel: MainViewModel,
+    currentScreen: Screen,
+    focusedExtensionId: String? = null,
+    drawerState: DrawerState,
+    onNavigate: (Screen) -> Unit,
+    onOpenPinnedExtension: (String) -> Unit = {},
+) {
     val connectionState by viewModel.connectionState.collectAsState()
+    val extensions by viewModel.extensionsPlugin.extensions.collectAsState()
+    val pinnedIds by viewModel.extensionsPlugin.pinnedIds.collectAsState()
+    val pinnedExtensions = remember(extensions, pinnedIds) {
+        extensions.filter { pinnedIds.contains(it.id) }
+    }
     DrawerContentLayout(
         deviceLabel = android.os.Build.MODEL,
         isConnected = connectionState.status == ConnectionStatus.CONNECTED,
         host = connectionState.host,
         currentScreen = currentScreen,
+        focusedExtensionId = focusedExtensionId,
+        pinnedExtensions = pinnedExtensions,
         drawerOpen = drawerState.isOpen,
-        onNavigate = onNavigate
+        onNavigate = onNavigate,
+        onOpenPinnedExtension = onOpenPinnedExtension,
     )
 }
 
@@ -560,8 +593,11 @@ private fun DrawerContentLayout(
     isConnected: Boolean,
     host: String,
     currentScreen: Screen = Screen.Main,
+    focusedExtensionId: String? = null,
+    pinnedExtensions: List<org.anchor.sdk.v2.capabilities.ui.ExtensionDescriptor> = emptyList(),
     drawerOpen: Boolean,
-    onNavigate: (Screen) -> Unit
+    onNavigate: (Screen) -> Unit,
+    onOpenPinnedExtension: (String) -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -684,6 +720,29 @@ private fun DrawerContentLayout(
         DrawerItem(R.drawable.ic_camera, "Camera", currentScreen == Screen.Camera) { onNavigate(Screen.Camera) }
         DrawerItem(R.drawable.ic_music, "Media", currentScreen == Screen.Media) { onNavigate(Screen.Media) }
         DrawerItem(R.drawable.ic_terminal, "Commands", currentScreen == Screen.Commands) { onNavigate(Screen.Commands) }
+        DrawerItem(R.drawable.ic_sliders, "Extensions", currentScreen == Screen.Extensions && focusedExtensionId == null) { onNavigate(Screen.Extensions) }
+        pinnedExtensions.forEach { ext ->
+            val selected = currentScreen == Screen.Extensions && focusedExtensionId == ext.id
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (selected) NordDark2 else Color.Transparent)
+                    .clickable { onOpenPinnedExtension(ext.id) }
+                    .padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                com.anchor.ui.ExtensionIcon(
+                    iconName = ext.iconName,
+                    iconPng = ext.iconPng.toByteArray(),
+                )
+                Text(
+                    text = ext.name,
+                    fontSize = 14.sp,
+                    color = if (selected) ActiveAnchorPalette.textPrimary else NordLight2,
+                )
+            }
+        }
 
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp), thickness = 1.dp, color = NordDark2)
 

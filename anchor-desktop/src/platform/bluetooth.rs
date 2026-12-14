@@ -269,6 +269,133 @@ pub fn parse_wpctl_volume(output: &str) -> (f32, bool) {
     (vol, muted)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct WpctlBluezStatus {
+    pub card_id: Option<u32>,
+    pub hfp_active: bool,
+    pub a2dp_active: bool,
+    pub active_device_mac: Option<[u8; 6]>,
+}
+
+fn apply_profile_flags(profile: &str, hfp_active: &mut bool, a2dp_active: &mut bool) {
+    let p = profile.to_ascii_lowercase();
+    if p.contains("audio-gateway") || p.contains("audio gateway") {
+        *hfp_active = true;
+        *a2dp_active = true;
+    } else if p.contains("headset") || p.contains("hfp") || p.contains("handsfree") {
+        *hfp_active = true;
+    } else if p.contains("a2dp") {
+        *a2dp_active = true;
+    }
+}
+
+/// Parse `wpctl status -n` output for BlueZ card ID and active HFP/A2DP nodes.
+pub fn parse_wpctl_status_bluez(output: &str, target_mac: Option<[u8; 6]>) -> WpctlBluezStatus {
+    let mac_needle = target_mac.map(|m| {
+        format!(
+            "{:02X}_{:02X}_{:02X}_{:02X}_{:02X}_{:02X}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    });
+
+    let mut out = WpctlBluezStatus::default();
+    let mut found_mac = None;
+
+    for line in output.lines() {
+        let trimmed = line.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '│' | '├' | '└' | '─' | '*')
+        });
+        let Some((id_str, rest)) = trimmed.split_once('.') else {
+            continue;
+        };
+        let Ok(id) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some(node) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if !node.starts_with("bluez_") {
+            continue;
+        }
+        if let Some(ref needle) = mac_needle
+            && !node.to_ascii_uppercase().contains(needle)
+        {
+            continue;
+        }
+        if found_mac.is_none()
+            && let Some(mac) = extract_mac_from_bluez_node(node)
+        {
+            found_mac = Some(mac);
+        }
+        if node.starts_with("bluez_card.") && out.card_id.is_none() {
+            out.card_id = Some(id);
+        } else {
+            let lower = node.to_ascii_lowercase();
+            if lower.contains("hfp") || lower.contains("headset") || lower.contains("handsfree") {
+                out.hfp_active = true;
+            }
+            if lower.contains("a2dp") {
+                out.a2dp_active = true;
+            }
+        }
+    }
+
+    out.active_device_mac = found_mac.or(target_mac);
+    out
+}
+
+/// Parse `wpctl get-profile <id>` output to extract the currently active (`*`) profile description.
+pub fn parse_wpctl_active_profile(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix('*') else {
+            continue;
+        };
+        let rest = rest.trim();
+        // Format: `1  Audio Gateway (A2DP Source & HSP/HFP AG) [available]  prio=10`
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let _idx = parts.next()?.parse::<u32>().ok()?;
+        let desc = parts.next()?.trim();
+        let clean = desc.split('[').next().unwrap_or(desc).trim();
+        if !clean.is_empty() {
+            return Some(clean.to_string());
+        }
+    }
+    None
+}
+
+/// Choose a profile index from `wpctl get-profile <id>` output for routing call audio.
+pub fn select_wpctl_profile_index(output: &str, route_to_pc: bool) -> Option<u32> {
+    let mut entries: Vec<(u32, String, bool)> = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim().trim_start_matches('*').trim();
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Ok(idx) = parts.next().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let rest = parts.next().unwrap_or("").trim();
+        let unavailable = rest.contains("[unavailable]");
+        let lower = rest.to_ascii_lowercase();
+        entries.push((idx, lower, !unavailable));
+    }
+
+    let wanted_terms: &[&str] = if route_to_pc {
+        &["audio gateway", "audio-gateway", "headset", "hfp", "handsfree"]
+    } else {
+        &["off", "a2dp"]
+    };
+
+    for term in wanted_terms {
+        if let Some((idx, _, _)) = entries
+            .iter()
+            .find(|(_, label, avail)| *avail && label.contains(term))
+        {
+            return Some(*idx);
+        }
+    }
+    None
+}
+
 impl BluetoothBackend for LinuxBluetoothBackend {
     fn probe_adapter(&self) -> BluetoothAdapterStatus {
         let soft_blocked = Command::new("rfkill")
@@ -332,7 +459,19 @@ impl BluetoothBackend for LinuxBluetoothBackend {
     }
 
     fn list_devices(&self) -> Result<Vec<BluetoothDeviceInfo>, String> {
-        let objects = Self::get_managed_objects()?;
+        let objects = match Self::get_managed_objects() {
+            Ok(objs) => objs,
+            Err(err)
+                if err.contains("ServiceUnknown")
+                    || err.contains("NameHasOwner")
+                    || err.contains("system D-Bus unavailable") =>
+            {
+                // BlueZ is not installed or running on this host (e.g., desktops/VMs
+                // without Bluetooth); `probe_adapter` already reports `available: false`.
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
         let mut out = Vec::new();
         for (path, ifaces) in objects {
             let Some(props) = ifaces.get(DEVICE_IFACE) else {
@@ -396,46 +535,65 @@ impl BluetoothBackend for LinuxBluetoothBackend {
     }
 
     fn probe_call_audio(&self, mac: Option<[u8; 6]>) -> CallAudioProbe {
-        let sources = Command::new("pactl")
-            .args(["list", "sources", "short"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        let sinks = Command::new("pactl")
-            .args(["list", "sinks", "short"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-
-        let (mut hfp_active, mut a2dp_active, active_device_mac) =
-            parse_pipewire_bluez_nodes(&sources, &sinks, mac);
-
-        // Phone cards in PipeWire expose `Active Profile: audio-gateway` (A2DP Source + HFP AG)
-        // which spawns dynamic `bluez_input`/`bluez_output` nodes only while audio is flowing.
-        if let Some(target_mac) = active_device_mac.or(mac) {
-            let cards = Command::new("pactl")
-                .args(["list", "cards"])
+        let (hfp_active, a2dp_active, active_device_mac) =
+            // Primary path: WirePlumber `wpctl` (preinstalled on Ubuntu 24/26, Fedora, Arch).
+            if let Some(status) = Command::new("wpctl")
+                .args(["status", "-n"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            if let Some(profile) = parse_pipewire_card_active_profile(&cards, target_mac) {
-                let p = profile.to_ascii_lowercase();
-                if p == "audio-gateway" {
-                    hfp_active = true;
-                    a2dp_active = true;
-                } else if p.contains("headset") || p.contains("hfp") {
-                    hfp_active = true;
-                } else if p.contains("a2dp") {
-                    a2dp_active = true;
+            {
+                let parsed = parse_wpctl_status_bluez(&status, mac);
+                let mut hfp = parsed.hfp_active;
+                let mut a2dp = parsed.a2dp_active;
+
+                if let Some(card_id) = parsed.card_id
+                    && let Some(profiles) = Command::new("wpctl")
+                        .args(["get-profile", &card_id.to_string()])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    && let Some(active_profile) = parse_wpctl_active_profile(&profiles)
+                {
+                    apply_profile_flags(&active_profile, &mut hfp, &mut a2dp);
                 }
-            }
-        }
+                (hfp, a2dp, parsed.active_device_mac)
+            } else {
+                // Fallback path for PulseAudio / older systems without WirePlumber `wpctl`.
+                let sources = Command::new("pactl")
+                    .args(["list", "sources", "short"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let sinks = Command::new("pactl")
+                    .args(["list", "sinks", "short"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+
+                let (mut hfp, mut a2dp, active_mac) =
+                    parse_pipewire_bluez_nodes(&sources, &sinks, mac);
+
+                if let Some(target_mac) = active_mac.or(mac) {
+                    let cards = Command::new("pactl")
+                        .args(["list", "cards"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    if let Some(profile) = parse_pipewire_card_active_profile(&cards, target_mac) {
+                        apply_profile_flags(&profile, &mut hfp, &mut a2dp);
+                    }
+                }
+                (hfp, a2dp, active_mac)
+            };
 
         let (_, mic_muted) = Command::new("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
@@ -464,6 +622,37 @@ impl BluetoothBackend for LinuxBluetoothBackend {
 
     fn set_call_audio_route(&self, mac: [u8; 6], route_to_pc: bool) -> Result<(), String> {
         let card = bluez_card_name(mac);
+
+        // Primary path: WirePlumber `wpctl` (no pulseaudio-utils / pactl required).
+        if let Some(status) = Command::new("wpctl")
+            .args(["status", "-n"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            && let Some(card_id) = parse_wpctl_status_bluez(&status, Some(mac)).card_id
+            && let Some(profiles) = Command::new("wpctl")
+                .args(["get-profile", &card_id.to_string()])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            && let Some(idx) = select_wpctl_profile_index(&profiles, route_to_pc)
+        {
+            let out = Command::new("wpctl")
+                .args(["set-profile", &card_id.to_string(), &idx.to_string()])
+                .output()
+                .map_err(|e| format!("failed to run wpctl set-profile: {e}"))?;
+            if out.status.success() {
+                return Ok(());
+            }
+            return Err(format!(
+                "wpctl set-profile {card_id} {idx} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+
+        // Fallback: pactl when available.
         let candidates: &[&str] = if route_to_pc {
             &["audio-gateway", "headset-head-unit"]
         } else {
@@ -474,7 +663,7 @@ impl BluetoothBackend for LinuxBluetoothBackend {
             let out = Command::new("pactl")
                 .args(["set-card-profile", &card, profile])
                 .output()
-                .map_err(|e| format!("failed to run pactl: {e}"))?;
+                .map_err(|e| format!("failed to run pactl (and wpctl had no matching card {card}): {e}"))?;
             if out.status.success() {
                 return Ok(());
             }
@@ -664,5 +853,38 @@ Card #3406
         assert_eq!(parse_wpctl_volume("Volume: 0.65\n"), (0.65, false));
         assert_eq!(parse_wpctl_volume("Volume: 0.40 [MUTED]\n"), (0.40, true));
         assert_eq!(parse_wpctl_volume("Volume: 1.50\n"), (1.0, false));
+    }
+
+    #[test]
+    fn parse_wpctl_status_and_profiles_handles_pipewire_without_pactl() {
+        let mac = [0x5C, 0xDC, 0x49, 0x41, 0xA1, 0x89];
+        let status = "\
+Audio
+ ├─ Devices:
+ │      47. alsa_card.pci-0000_03_00.1          [alsa]
+ │      61. bluez_card.5C_DC_49_41_A1_89        [bluez5]
+ ├─ Sinks:
+ │  *   45. auto_null                           [vol: 1.00]
+ ├─ Sources:
+ │      78. bluez_input.5C_DC_49_41_A1_89.headset-head-unit [vol: 1.00]
+";
+        let parsed = parse_wpctl_status_bluez(status, Some(mac));
+        assert_eq!(parsed.card_id, Some(61));
+        assert!(parsed.hfp_active);
+        assert!(!parsed.a2dp_active);
+        assert_eq!(parsed.active_device_mac, Some(mac));
+
+        let profiles = "\
+Profiles for device 61 (Pixel 9):
+   0  Off [available]  prio=0
+ * 1  Audio Gateway (A2DP Source & HSP/HFP AG) [available]  prio=10
+   2  Headset Head Unit (HSP/HFP) [unavailable]  prio=5
+";
+        assert_eq!(
+            parse_wpctl_active_profile(profiles).as_deref(),
+            Some("Audio Gateway (A2DP Source & HSP/HFP AG)")
+        );
+        assert_eq!(select_wpctl_profile_index(profiles, true), Some(1));
+        assert_eq!(select_wpctl_profile_index(profiles, false), Some(0));
     }
 }

@@ -1,5 +1,7 @@
 package com.anchor.plugin
 
+import androidx.compose.ui.graphics.toArgb
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ComponentName
@@ -193,7 +195,8 @@ class NotificationPlugin(
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_anchor)
+            .setColor(com.anchor.ui.theme.ActiveAnchorPalette.accent.toArgb())
             .setContentTitle("$appName — $title")
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

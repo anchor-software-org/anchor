@@ -419,6 +419,49 @@ class AnchorSessionRoutingTest {
         Unit
     }
 
+    @Test
+    fun peerCatalogLookupAndOpenIfAdvertisedSupportsCustomCapabilities() = runBlocking {
+        val customTypeUrl = "type.googleapis.com/dev.anchor.test.echo.v1.Echo"
+        val customCap = org.anchor.sdk.v2.CapabilityAdvertisement.newBuilder()
+            .setName("dev.anchor.test.echo")
+            .setMajor(1)
+            .addRecordTypeUrls(customTypeUrl)
+            .setSupportsDatagrams(false)
+            .build()
+        val endpoint = EndpointAdvertisement.newBuilder()
+            .setEndpointId("io.anchor.desktop")
+            .addCapabilities(ClipboardProtocol.advertisement())
+            .addCapabilities(customCap)
+            .build()
+        val transport = ScriptedTransport()
+        val session = connectSession(transport, endpoint)
+
+        assertTrue(session.peer.advertises("io.anchor.desktop", ClipboardProtocol.CAPABILITY_NAME, 1))
+        assertTrue(session.peer.advertises(null, "dev.anchor.test.echo", 1))
+        assertFalse(session.peer.advertises("io.anchor.desktop", "dev.anchor.test.echo", 2))
+        assertFalse(session.peer.advertises("io.anchor.other", "dev.anchor.test.echo", 1))
+        assertFalse(session.peer.advertises("io.anchor.desktop", ScreenProtocol.CAPABILITY_NAME, 1))
+
+        val envelopesBefore = transport.sentEnvelopes.size
+        val missing = session.openCapabilityIfAdvertised(
+            "io.anchor.desktop",
+            ScreenProtocol.CAPABILITY_NAME,
+            1,
+        )
+        assertEquals(null, missing)
+        assertEquals(envelopesBefore, transport.sentEnvelopes.size)
+
+        val custom = session.openCapabilityIfAdvertised(
+            "io.anchor.desktop",
+            "dev.anchor.test.echo",
+            1,
+        )
+        assertTrue(custom != null)
+        custom!!.sendRecord(customTypeUrl, byteArrayOf(1, 2, 3))
+        assertEquals(customTypeUrl, transport.sentEnvelopes.last().capabilityRecord.typeUrl)
+        assertArrayEquals(byteArrayOf(1, 2, 3), transport.sentEnvelopes.last().capabilityRecord.payload.toByteArray())
+    }
+
     private fun request() = QuicConnectRequest(
         host = "192.0.2.1",
         port = 4242,

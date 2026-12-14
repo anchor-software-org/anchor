@@ -26,6 +26,7 @@ pub use sms::{
     SmsThreadMessages, SmsThreadSummary,
 };
 pub use system::{
-    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, SystemHandle, SystemState,
+    CapabilityStatus, DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, SessionKind,
+    SystemHandle, SystemState,
 };
 pub use themes::{RemoteThemeCatalog, SyncedThemeEntry, ThemesHandle, ThemesState};

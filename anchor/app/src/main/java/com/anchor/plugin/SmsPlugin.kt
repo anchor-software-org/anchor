@@ -68,7 +68,10 @@ class SmsPlugin(
             SmsProtocol.CONVERSATION_LIST_REQUEST_TYPE_URL -> {
                 runCatching { SmsProtocol.decodeConversationListRequest(event.payload) }
                     .onFailure { Log.w(TAG, "SMS: malformed SDK conversation-list request: ${it.message}") }
-                    .onSuccess { sendAllConversationHeads() }
+                    .onSuccess {
+                        runCatching { sendAllConversationHeads() }
+                            .onFailure { Log.w(TAG, "SMS: unable to read conversations (permission not granted?): ${it.message}") }
+                    }
                 return
             }
             SmsProtocol.CONVERSATION_REQUEST_TYPE_URL -> {

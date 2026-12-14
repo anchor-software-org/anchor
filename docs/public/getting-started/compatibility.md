@@ -1,31 +1,34 @@
 # Compatibility
 
-Anchor supports an Android phone or tablet paired with a Linux desktop running Wayland.
+Anchor supports an Android phone or tablet paired with a Linux desktop.
 
-## Linux desktop
+## Linux desktop support matrix
 
-| Requirement | Support |
-|---|---|
-| Operating system | Linux |
-| Session | Wayland |
-| Screen sharing | A compositor that provides `zwlr_screencopy_manager_v1` |
-| Virtual display | Sway |
-| Video encoding | VAAPI when available, or software H.264 |
-| Phone call audio | BlueZ and PipeWire (HFP) |
+Anchor probes the host session once at startup (`PlatformPlan`) and selects native backends for clipboard (`anchor-wl-clipboard`), notifications (`zbus` `BecomeMonitor`), media (`zbus` MPRIS2), PipeWire webcam (`anchor_camera`), and XDG Desktop Portals (eliminating `wl-copy`, `playerctl`, `dbus-monitor`, and `v4l2loopback`). Virtual display management uses `swaymsg` on Sway and `hyprctl` on Hyprland, and Bluetooth call audio uses `wpctl` (`pactl` fallback).
 
-Anchor starts on any Wayland compositor. Screen sharing requires the `zwlr_screencopy_manager_v1` protocol. Most wlroots compositors provide it, including Sway, Hyprland, river, Wayfire, and labwc. If your compositor does not provide this protocol, screen sharing is not available.
+| Feature | Sway / wlroots (`labwc`, `river`, `Wayfire`) | Hyprland | KDE Plasma 6 (Wayland) | GNOME 46+ (Wayland) | X11 |
+|---|---|---|---|---|---|
+| **Screen sharing** | `wlr-screencopy` (DMA-BUF + `wl_shm`) | `wlr-screencopy` (DMA-BUF + `wl_shm`) | XDG Portal `ScreenCast` + PipeWire | XDG Portal `ScreenCast` + PipeWire | XDG Portal (if available) |
+| **Virtual display** | Sway (`swaymsg`) | Hyprland (`hyprctl` `HEADLESS-N`) | Portal `ScreenCast` virtual source | Portal `ScreenCast` virtual source | Not supported |
+| **Remote input** | `zwlr_virtual_pointer` + `zwp_virtual_keyboard` | `zwlr_virtual_pointer` + `zwp_virtual_keyboard` | XDG Portal `RemoteDesktop` | XDG Portal `RemoteDesktop` | XDG Portal `RemoteDesktop` |
+| **Clipboard sync** | Native `wlr-data-control` / `ext-data-control` | Native `ext-data-control` / `wlr-data-control` | Native `ext-data-control` | XWayland bridge (when `DISPLAY` is set) | Native X11 |
+| **Notifications** | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) | Native D-Bus (`zbus` `BecomeMonitor`) |
+| **Phone as webcam** | PipeWire `Video/Source` (`anchor_camera`) or `v4l2loopback` | PipeWire `Video/Source` (`anchor_camera`) or `v4l2loopback` | PipeWire `Video/Source` (`anchor_camera`) or `v4l2loopback` | PipeWire `Video/Source` (`anchor_camera`) or `v4l2loopback` | PipeWire `Video/Source` (`anchor_camera`) or `v4l2loopback` |
+| **Media control** | Native MPRIS2 (`zbus`) | Native MPRIS2 (`zbus`) | Native MPRIS2 (`zbus`) | Native MPRIS2 (`zbus`) | Native MPRIS2 (`zbus`) |
+| **System tray** | StatusNotifierItem (skipped if no watcher) | StatusNotifierItem (skipped if no watcher) | Native KDE StatusNotifierItem | Ubuntu AppIndicators / SNI (skipped if no watcher) | StatusNotifierItem |
+| **Call audio (BT)** | PipeWire (`wpctl`) + BlueZ HFP | PipeWire (`wpctl`) + BlueZ HFP | PipeWire (`wpctl`) + BlueZ HFP | PipeWire (`wpctl`) + BlueZ HFP | PipeWire (`wpctl`) + BlueZ HFP |
+| **Local extensions (`org.anchor.ui@1`)** | Supported | Supported | Supported | Supported | Supported |
 
-Anchor creates virtual displays with `swaymsg`, so virtual displays work only on Sway. On Hyprland, you can stream an existing output, but Anchor does not create or resize a virtual output.
+### Linux desktop notes
 
-Clipboard sync depends on your compositor:
-
-- wlroots data-control on compositors that provide it
-- `ext-data-control` on compositors that provide the standard protocol
-- XWayland on GNOME/Mutter, when XWayland is enabled and `DISPLAY` is set
-
-Other desktop features use Wayland input and output protocols. Their availability depends on what your compositor exposes.
-
-VAAPI lowers CPU usage, but it is optional. If VAAPI is not available, Anchor falls back to software H.264 encoding.
+- **Dynamic capability advertisement:** Anchor Desktop only advertises host-bound capabilities (`org.anchor.screen`, `org.anchor.input`, `org.anchor.camera`, `org.anchor.clipboard`) when a usable backend is detected on the host. Android negotiates dynamically and skips any unadvertised capability.
+- **Screen sharing & video encoding:**
+  - `wlr-screencopy` supports zero-copy DMA-BUF encoding with VAAPI and falls back to `wl_shm` + software `libx264` when DMA-BUF or hardware encoding is unavailable.
+  - KDE Plasma 6 and GNOME Wayland use XDG Desktop Portal (`ScreenCast` + `RemoteDesktop`) over PipeWire (`dlopen("libpipewire-0.3.so.0")`). Anchor saves the portal `restore_token` when supported so subsequent sessions resume without repeat permission prompts.
+  - VAAPI / NVENC / AMF hardware encoding is used when available, with automatic fallback to bundled software `libx264`.
+- **Phone as webcam:** Anchor registers an unprivileged PipeWire `Video/Source` node (`anchor_camera`) at runtime when PipeWire is available, so `v4l2loopback` and root privileges are no longer required. `v4l2loopback` remains supported when present.
+- **Clipboard on GNOME Wayland:** Mutter does not expose `ext-data-control` or `wlr-data-control`. Clipboard sync works on GNOME Wayland when XWayland is enabled (`DISPLAY` is set); pure Wayland GNOME sessions without XWayland do not advertise `org.anchor.clipboard`.
+- **Call audio:** Requires a Bluetooth adapter with BlueZ and PipeWire (`wpctl`). When `org.bluez` is not running, Anchor silently omits Bluetooth call audio with no error banner.
 
 ## Android
 
@@ -58,6 +61,5 @@ An experimental iPad version exists, but it is still in development. It connects
 ## Not supported
 
 - Windows or macOS desktop hosts
-- Linux X11 desktop sessions
-- Screen sharing on Wayland compositors without `zwlr_screencopy_manager_v1`
-- Virtual displays outside Sway
+- Virtual displays on X11 sessions
+- Clipboard sync on pure GNOME Wayland sessions without XWayland

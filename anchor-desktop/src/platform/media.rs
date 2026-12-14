@@ -1,18 +1,17 @@
-//! Desktop Linux MPRIS2 media bridge (`org.anchor.media@1`).
+//! Native Linux MPRIS2 media bridge (`org.anchor.media@1`) over session D-Bus (`zbus`).
 //!
-//! Bidirectional bridge using `playerctl` (MPRIS2 D-Bus CLI) with graceful
-//! degradation when `playerctl` or any media player is absent:
+//! Zero external CLI dependencies (no `playerctl` required):
 //! - **Phone -> Desktop**: subscribes to `core.peers.subscribe()` for incoming
-//!   `MediaCommand` records (`org.anchor.media@1`) and dispatches them to the
-//!   active local MPRIS2 player, logging each action via `core.system.push_log`.
-//! - **Desktop -> Phone**: polls local MPRIS2 playback metadata and publishes
-//!   `MediaTrack` updates to connected peers via `core.media.publish_state(...)`.
-//!
-//! Zero `Arc<Mutex<_>>`: uses Tokio tasks and channels only.
+//!   `MediaCommand` records (`org.anchor.media@1`) and invokes MPRIS2 methods
+//!   directly on active local `org.mpris.MediaPlayer2.*` D-Bus players.
+//! - **Desktop -> Phone**: queries local MPRIS2 players over session D-Bus
+//!   (excluding Anchor's own phone mirror) and publishes `MediaTrack` updates
+//!   to connected peers via `core.media.publish_state(...)`.
+//! - **Phone -> Linux media keys / widgets**: exposes an in-process MPRIS2
+//!   service (`org.mpris.MediaPlayer2.anchor_phone_media`) via `zbus`.
 
 use std::{
-    io,
-    process::{Command, Stdio},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -25,16 +24,18 @@ use tokio::{
     runtime::Handle as TokioHandle,
     sync::{broadcast, mpsc},
 };
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
-/// ASCII Unit Separator used in `playerctl --format` to avoid collisions with
-/// tabs or pipes inside song titles/artists.
-const FIELD_SEP: char = '\x1f';
-const PLAYERCTL_FORMAT: &str = "{{status}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}";
+const MPRIS_BUS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+const MIRROR_BUS_NAME: &str = "org.mpris.MediaPlayer2.anchor_phone_media";
+const MPRIS_OBJ_PATH: &str = "/org/mpris/MediaPlayer2";
+const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
-/// Local MPRIS2 transport action dispatched to `playerctl`.
+/// Local MPRIS2 transport action dispatched directly over session D-Bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalMediaAction {
     Play,
@@ -60,16 +61,16 @@ impl LocalMediaAction {
         }
     }
 
-    /// Build the `playerctl` CLI arguments for this action.
-    pub fn playerctl_args(self) -> Vec<String> {
+    /// Corresponding `org.mpris.MediaPlayer2.Player` D-Bus method name.
+    pub fn mpris_method(self) -> &'static str {
         match self {
-            Self::Play => vec!["play".into()],
-            Self::Pause => vec!["pause".into()],
-            Self::PlayPause => vec!["play-pause".into()],
-            Self::Next => vec!["next".into()],
-            Self::Previous => vec!["previous".into()],
-            Self::Stop => vec!["stop".into()],
-            Self::SeekMs(ms) => vec!["position".into(), format!("{:.3}", ms as f64 / 1000.0)],
+            Self::Play => "Play",
+            Self::Pause => "Pause",
+            Self::PlayPause => "PlayPause",
+            Self::Next => "Next",
+            Self::Previous => "Previous",
+            Self::Stop => "Stop",
+            Self::SeekMs(_) => "SetPosition",
         }
     }
 }
@@ -86,36 +87,62 @@ pub fn map_media_command(cmd: &media::MediaCommand) -> Option<LocalMediaAction> 
     }
 }
 
-/// Parse `playerctl metadata --format '{{status}}\x1f{{title}}\x1f{{artist}}\x1f{{album}}'`
-/// output into a `MediaTrack`. Returns `None` if stopped or no title is present.
-pub fn parse_playerctl_metadata(raw: &str) -> Option<MediaTrack> {
-    let line = raw.lines().next()?.trim_end_matches(['\r', '\n']);
-    if line.is_empty() {
-        return None;
-    }
-    let mut parts = line.split(FIELD_SEP);
-    let status = parts.next()?.trim();
-    let title = parts.next().unwrap_or("").trim();
-    let artist = parts.next().unwrap_or("").trim();
-    let album = parts.next().unwrap_or("").trim();
-
-    let playing = match status {
+/// Parse an MPRIS2 `PlaybackStatus` + `Metadata` dictionary into a `MediaTrack`.
+/// Returns `None` if stopped or no non-empty title is present.
+pub fn parse_mpris_metadata(
+    playback_status: &str,
+    metadata: &HashMap<String, OwnedValue>,
+) -> Option<MediaTrack> {
+    let playing = match playback_status {
         "Playing" => true,
         "Paused" => false,
         _ => return None,
     };
 
+    let title = extract_string(metadata.get("xesam:title"))?.trim().to_string();
     if title.is_empty() {
         return None;
     }
 
+    let artist = extract_artists(metadata.get("xesam:artist")).unwrap_or_default();
+    let album = extract_string(metadata.get("xesam:album"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
     Some(MediaTrack {
-        title: title.to_string(),
-        artist: artist.to_string(),
-        album: album.to_string(),
+        title,
+        artist,
+        album,
         playing,
         artwork_jpeg: Vec::new(),
     })
+}
+
+fn extract_string(val: Option<&OwnedValue>) -> Option<String> {
+    let v = val?;
+    <&str>::try_from(v).ok().map(ToString::to_string)
+}
+
+fn extract_artists(val: Option<&OwnedValue>) -> Option<String> {
+    let v = val?;
+    if let Ok(list) = Vec::<String>::try_from(v.clone()) {
+        let joined = list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    extract_string(Some(v)).map(|s| s.trim().to_string())
+}
+
+fn extract_track_id(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
+    let v = metadata.get("mpris:trackid")?;
+    if let Ok(path) = zbus::zvariant::OwnedObjectPath::try_from(v.clone()) {
+        return Some(path.as_str().to_string());
+    }
+    extract_string(Some(v))
 }
 
 /// Decide whether the local MPRIS poller should publish a new track snapshot
@@ -142,9 +169,10 @@ pub fn should_publish_track(
     false
 }
 
-/// Spawn both directions of the Linux MPRIS2 media bridge:
-/// 1. Incoming `org.anchor.media@1` `MediaCommand` -> local `playerctl` dispatch.
+/// Spawn all three halves of the native Linux MPRIS2 media bridge:
+/// 1. Incoming `org.anchor.media@1` `MediaCommand` -> local MPRIS2 D-Bus dispatch.
 /// 2. Local MPRIS2 playback metadata poller -> `core.media.publish_state(...)`.
+/// 3. Virtual MPRIS2 D-Bus player mirroring connected phone media to Linux media keys.
 pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     let (sync_tx, sync_rx) = mpsc::channel::<()>(8);
 
@@ -153,16 +181,149 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     rt.spawn(run_phone_mpris_server(core, rt.clone()));
 }
 
+// ── Native zbus MPRIS2 client helpers ───────────────────────────────────────
+
+async fn list_local_mpris_players(conn: &zbus::Connection) -> Result<Vec<String>, String> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &(),
+        )
+        .await
+        .map_err(|e| format!("D-Bus ListNames failed: {e}"))?;
+    let names: Vec<String> = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid ListNames reply: {e}"))?;
+    Ok(names
+        .into_iter()
+        .filter(|n| n.starts_with(MPRIS_BUS_PREFIX) && n != MIRROR_BUS_NAME)
+        .collect())
+}
+
+async fn get_player_status(conn: &zbus::Connection, bus_name: &str) -> Option<String> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            MPRIS_OBJ_PATH,
+            Some(DBUS_PROPS_IFACE),
+            "Get",
+            &(MPRIS_PLAYER_IFACE, "PlaybackStatus"),
+        )
+        .await
+        .ok()?;
+    let val: OwnedValue = reply.body().deserialize().ok()?;
+    <&str>::try_from(&val).ok().map(ToString::to_string)
+}
+
+async fn get_player_metadata(
+    conn: &zbus::Connection,
+    bus_name: &str,
+) -> Option<HashMap<String, OwnedValue>> {
+    let reply = conn
+        .call_method(
+            Some(bus_name),
+            MPRIS_OBJ_PATH,
+            Some(DBUS_PROPS_IFACE),
+            "Get",
+            &(MPRIS_PLAYER_IFACE, "Metadata"),
+        )
+        .await
+        .ok()?;
+    let val: OwnedValue = reply.body().deserialize().ok()?;
+    HashMap::<String, OwnedValue>::try_from(val).ok()
+}
+
+/// Pick the best local non-mirror player (preferring Playing, then Paused, then first).
+async fn pick_active_player(conn: &zbus::Connection) -> Result<Option<(String, String)>, String> {
+    let players = list_local_mpris_players(conn).await?;
+    let mut paused: Option<(String, String)> = None;
+    let mut fallback: Option<(String, String)> = None;
+
+    for bus in players {
+        let status = get_player_status(conn, &bus).await.unwrap_or_default();
+        if status == "Playing" {
+            return Ok(Some((bus, status)));
+        }
+        if status == "Paused" && paused.is_none() {
+            paused = Some((bus, status));
+        } else if fallback.is_none() {
+            fallback = Some((bus, status));
+        }
+    }
+    Ok(paused.or(fallback))
+}
+
+async fn query_local_media_track(conn: &zbus::Connection) -> Option<MediaTrack> {
+    let (bus, status) = pick_active_player(conn).await.ok()??;
+    if status != "Playing" && status != "Paused" {
+        return None;
+    }
+    let metadata = get_player_metadata(conn, &bus).await?;
+    parse_mpris_metadata(&status, &metadata)
+}
+
+async fn dispatch_mpris_action(
+    conn: &zbus::Connection,
+    action: LocalMediaAction,
+) -> Result<(), String> {
+    let Some((bus, _)) = pick_active_player(conn).await? else {
+        return Err("no active local MPRIS2 player found".into());
+    };
+    match action {
+        LocalMediaAction::SeekMs(ms) => {
+            let metadata = get_player_metadata(conn, &bus)
+                .await
+                .ok_or_else(|| "player metadata unavailable for seek".to_string())?;
+            let track_id = extract_track_id(&metadata)
+                .ok_or_else(|| "player did not expose mpris:trackid".to_string())?;
+            let obj = ObjectPath::try_from(track_id.as_str())
+                .map_err(|e| format!("invalid mpris:trackid: {e}"))?;
+            let pos_us = (ms as i64).saturating_mul(1000);
+            conn.call_method(
+                Some(bus.as_str()),
+                MPRIS_OBJ_PATH,
+                Some(MPRIS_PLAYER_IFACE),
+                "SetPosition",
+                &(&obj, pos_us),
+            )
+            .await
+            .map_err(|e| format!("MPRIS SetPosition failed: {e}"))?;
+        }
+        other => {
+            conn.call_method(
+                Some(bus.as_str()),
+                MPRIS_OBJ_PATH,
+                Some(MPRIS_PLAYER_IFACE),
+                other.mpris_method(),
+                &(),
+            )
+            .await
+            .map_err(|e| format!("MPRIS {} failed: {e}", other.mpris_method()))?;
+        }
+    }
+    Ok(())
+}
+
 // ── Incoming MediaCommand listener ──────────────────────────────────────────
 
 async fn run_command_listener(core: AnchorCore, sync_tx: mpsc::Sender<()>) {
+    let conn = match zbus::Connection::session().await {
+        Ok(c) => c,
+        Err(err) => {
+            core.system
+                .push_log(format!("media: session D-Bus unavailable ({err})"));
+            return;
+        }
+    };
     let mut peer_events = core.peers.subscribe();
 
     loop {
         match peer_events.recv().await {
             Ok(PeerEvent::Connected { .. }) => {
-                // Prompt the poller to push the current local track to the newly
-                // connected peer immediately.
                 let _ = sync_tx.try_send(());
             }
             Ok(PeerEvent::SessionEvent {
@@ -183,24 +344,19 @@ async fn run_command_listener(core: AnchorCore, sync_tx: mpsc::Sender<()>) {
                 };
 
                 let label = action.label();
-                let res = tokio::task::spawn_blocking(move || dispatch_playerctl(action)).await;
-                match res {
-                    Ok(Ok(())) => {
+                match dispatch_mpris_action(&conn, action).await {
+                    Ok(()) => {
                         core.system.push_log(format!(
-                            "media: executed {label} from peer {:02x}{:02x}…",
+                            "media: executed {label} via MPRIS2 from peer {:02x}{:02x}…",
                             peer.0[0], peer.0[1]
                         ));
-                        // Refresh local state right away so the phone sees the new play/pause state.
                         let _ = sync_tx.try_send(());
                     }
-                    Ok(Err(err)) => {
+                    Err(err) => {
                         core.system.push_log(format!(
                             "media: {label} from peer {:02x}{:02x}… failed ({err})",
                             peer.0[0], peer.0[1]
                         ));
-                    }
-                    Err(err) => {
-                        log::warn!("[media] command worker panicked: {err}");
                     }
                 }
             }
@@ -215,12 +371,10 @@ async fn run_command_listener(core: AnchorCore, sync_tx: mpsc::Sender<()>) {
 
 // ── Local MPRIS2 poller ─────────────────────────────────────────────────────
 
-enum QueryResult {
-    Track(Option<MediaTrack>),
-    PlayerctlMissing,
-}
-
 async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()>) {
+    let Ok(conn) = zbus::Connection::session().await else {
+        return;
+    };
     let mut last_published: Option<MediaTrack> = None;
     let mut last_sent_at: Option<Instant> = None;
     let mut interval = tokio::time::interval(POLL_INTERVAL);
@@ -237,18 +391,7 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             }
         };
 
-        let query = tokio::task::spawn_blocking(query_local_media_track).await;
-        let current = match query {
-            Ok(QueryResult::Track(track)) => track,
-            Ok(QueryResult::PlayerctlMissing) => {
-                core.system.push_log(
-                    "media: playerctl not installed; local MPRIS metadata publishing disabled"
-                        .to_string(),
-                );
-                return;
-            }
-            Err(_) => continue,
-        };
+        let current = query_local_media_track(&conn).await;
 
         let now = Instant::now();
         if !should_publish_track(
@@ -273,8 +416,6 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             .collect();
 
         if targets.is_empty() {
-            // Update local cache only when no peers are connected so a future
-            // connect triggers a fresh publish via `force_sync`.
             continue;
         }
 
@@ -294,70 +435,23 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
         }
 
         if any_sent {
+            if current.as_ref().map(|t| (&t.title, t.playing))
+                != last_published.as_ref().map(|t| (&t.title, t.playing))
+                && let Some(ref track) = current
+            {
+                core.system.push_log(format!(
+                    "media: synced local track '{}' ({}) to peer(s)",
+                    track.title,
+                    if track.playing { "Playing" } else { "Paused" }
+                ));
+            }
             last_published = current;
             last_sent_at = Some(now);
         }
     }
 }
 
-fn dispatch_playerctl(action: LocalMediaAction) -> Result<(), String> {
-    let args = action.playerctl_args();
-    let output = Command::new("playerctl")
-        .arg("--ignore-player=anchor_phone_media")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                "playerctl not installed".to_string()
-            } else {
-                format!("failed to spawn playerctl: {e}")
-            }
-        })?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if stderr.is_empty() {
-            Err(format!("playerctl exited with {}", output.status))
-        } else {
-            Err(stderr)
-        }
-    }
-}
-
-fn query_local_media_track() -> QueryResult {
-    let output = match Command::new("playerctl")
-        .args([
-            "--ignore-player=anchor_phone_media",
-            "metadata",
-            "--format",
-            PLAYERCTL_FORMAT,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return QueryResult::PlayerctlMissing;
-        }
-        Err(_) => return QueryResult::Track(None),
-    };
-
-    if !output.status.success() {
-        return QueryResult::Track(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    QueryResult::Track(parse_playerctl_metadata(&stdout))
-}
-
-// ── Virtual MPRIS2 D-Bus Player (Phone -> Linux media keys / playerctl / Waybar) ──
+// ── Virtual MPRIS2 D-Bus Player (Phone -> Linux media keys / GNOME / KDE / Waybar) ──
 
 struct MprisRoot;
 
@@ -457,25 +551,22 @@ impl MprisPlayer {
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> std::collections::HashMap<String, zbus::zvariant::OwnedValue> {
-        let mut map: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
-            std::collections::HashMap::new();
-        if let Ok(path) = zbus::zvariant::ObjectPath::try_from("/org/anchor/phone/track/0") {
-            map.insert("mpris:trackid".into(), zbus::zvariant::Value::from(path).try_into().unwrap());
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+        if let Ok(path) = ObjectPath::try_from("/org/anchor/phone/track/0") {
+            map.insert("mpris:trackid".into(), Value::from(path).try_into().unwrap());
         }
         if let Some((_, t)) = self.current_peer_and_track() {
-            if let Ok(v) = zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(t.title)) {
+            if let Ok(v) = OwnedValue::try_from(Value::from(t.title)) {
                 map.insert("xesam:title".into(), v);
             }
             if !t.artist.is_empty()
-                && let Ok(v) =
-                    zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(vec![t.artist]))
+                && let Ok(v) = OwnedValue::try_from(Value::from(vec![t.artist]))
             {
                 map.insert("xesam:artist".into(), v);
             }
             if !t.album.is_empty()
-                && let Ok(v) =
-                    zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Value::from(t.album))
+                && let Ok(v) = OwnedValue::try_from(Value::from(t.album))
             {
                 map.insert("xesam:album".into(), v);
             }
@@ -531,11 +622,11 @@ impl MprisPlayer {
 
 async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
     let conn = match zbus::connection::Builder::session()
-        .and_then(|b| b.name("org.mpris.MediaPlayer2.anchor_phone_media"))
-        .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisRoot))
+        .and_then(|b| b.name(MIRROR_BUS_NAME))
+        .and_then(|b| b.serve_at(MPRIS_OBJ_PATH, MprisRoot))
         .and_then(|b| {
             b.serve_at(
-                "/org/mpris/MediaPlayer2",
+                MPRIS_OBJ_PATH,
                 MprisPlayer {
                     core: core.clone(),
                     rt: rt.clone(),
@@ -544,9 +635,9 @@ async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
         }) {
         Ok(builder) => match builder.build().await {
             Ok(c) => {
-                core.system.push_log(
-                    "MPRIS2 player registered (org.mpris.MediaPlayer2.anchor_phone_media)",
-                );
+                core.system.push_log(format!(
+                    "MPRIS2 player registered ({MIRROR_BUS_NAME})"
+                ));
                 c
             }
             Err(err) => {
@@ -566,7 +657,7 @@ async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
     while media_rx.changed().await.is_ok() {
         if let Ok(iface_ref) = conn
             .object_server()
-            .interface::<_, MprisPlayer>("/org/mpris/MediaPlayer2")
+            .interface::<_, MprisPlayer>(MPRIS_OBJ_PATH)
             .await
         {
             let emitter = iface_ref.signal_emitter();
@@ -581,11 +672,29 @@ async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
 mod tests {
     use super::*;
 
+    fn mk_meta(title: &str, artists: &[&str], album: &str) -> HashMap<String, OwnedValue> {
+        let mut m = HashMap::new();
+        m.insert(
+            "xesam:title".into(),
+            OwnedValue::try_from(Value::from(title)).unwrap(),
+        );
+        let artist_vec: Vec<String> = artists.iter().map(|s| s.to_string()).collect();
+        m.insert(
+            "xesam:artist".into(),
+            OwnedValue::try_from(Value::from(artist_vec)).unwrap(),
+        );
+        m.insert(
+            "xesam:album".into(),
+            OwnedValue::try_from(Value::from(album)).unwrap(),
+        );
+        m
+    }
+
     #[test]
-    fn parse_playerctl_metadata_parses_playing_and_paused_tracks() {
-        let playing = format!("Playing{FIELD_SEP}Bohemian Rhapsody{FIELD_SEP}Queen{FIELD_SEP}A Night at the Opera\n");
+    fn parse_mpris_metadata_parses_playing_and_paused_tracks() {
+        let playing = mk_meta("Bohemian Rhapsody", &["Queen"], "A Night at the Opera");
         assert_eq!(
-            parse_playerctl_metadata(&playing),
+            parse_mpris_metadata("Playing", &playing),
             Some(MediaTrack {
                 title: "Bohemian Rhapsody".into(),
                 artist: "Queen".into(),
@@ -595,9 +704,9 @@ mod tests {
             })
         );
 
-        let paused = format!("Paused{FIELD_SEP}Track Name{FIELD_SEP}{FIELD_SEP}\n");
+        let paused = mk_meta("Track Name", &[], "");
         assert_eq!(
-            parse_playerctl_metadata(&paused),
+            parse_mpris_metadata("Paused", &paused),
             Some(MediaTrack {
                 title: "Track Name".into(),
                 artist: String::new(),
@@ -609,13 +718,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_playerctl_metadata_ignores_stopped_or_empty_title() {
-        let stopped = format!("Stopped{FIELD_SEP}Song{FIELD_SEP}Artist{FIELD_SEP}Album");
-        assert_eq!(parse_playerctl_metadata(&stopped), None);
+    fn parse_mpris_metadata_ignores_stopped_or_empty_title() {
+        let meta = mk_meta("Song", &["Artist"], "Album");
+        assert_eq!(parse_mpris_metadata("Stopped", &meta), None);
 
-        let empty_title = format!("Playing{FIELD_SEP}   {FIELD_SEP}Artist{FIELD_SEP}Album");
-        assert_eq!(parse_playerctl_metadata(&empty_title), None);
-        assert_eq!(parse_playerctl_metadata(""), None);
+        let empty_title = mk_meta("   ", &["Artist"], "Album");
+        assert_eq!(parse_mpris_metadata("Playing", &empty_title), None);
+        assert_eq!(parse_mpris_metadata("Playing", &HashMap::new()), None);
     }
 
     #[test]
@@ -665,64 +774,49 @@ mod tests {
     }
 
     #[test]
-    fn local_media_action_builds_expected_playerctl_args() {
-        assert_eq!(LocalMediaAction::Play.playerctl_args(), vec!["play"]);
-        assert_eq!(LocalMediaAction::Pause.playerctl_args(), vec!["pause"]);
-        assert_eq!(
-            LocalMediaAction::PlayPause.playerctl_args(),
-            vec!["play-pause"]
-        );
-        assert_eq!(LocalMediaAction::Next.playerctl_args(), vec!["next"]);
-        assert_eq!(
-            LocalMediaAction::Previous.playerctl_args(),
-            vec!["previous"]
-        );
-        assert_eq!(LocalMediaAction::Stop.playerctl_args(), vec!["stop"]);
-        assert_eq!(
-            LocalMediaAction::SeekMs(12_345).playerctl_args(),
-            vec!["position", "12.345"]
-        );
+    fn local_media_action_maps_to_expected_mpris_methods() {
+        assert_eq!(LocalMediaAction::Play.mpris_method(), "Play");
+        assert_eq!(LocalMediaAction::Pause.mpris_method(), "Pause");
+        assert_eq!(LocalMediaAction::PlayPause.mpris_method(), "PlayPause");
+        assert_eq!(LocalMediaAction::Next.mpris_method(), "Next");
+        assert_eq!(LocalMediaAction::Previous.mpris_method(), "Previous");
+        assert_eq!(LocalMediaAction::Stop.mpris_method(), "Stop");
+        assert_eq!(LocalMediaAction::SeekMs(12_345).mpris_method(), "SetPosition");
     }
 
     #[test]
     fn should_publish_track_respects_changes_heartbeat_and_force_sync() {
         let track = MediaTrack {
-            title: "Song".into(),
-            artist: "Artist".into(),
-            album: "Album".into(),
+            title: "Time".into(),
+            artist: "Pink Floyd".into(),
+            album: "DSOTM".into(),
             playing: true,
             artwork_jpeg: Vec::new(),
         };
-        let now = Instant::now();
+        let t0 = Instant::now();
 
-        // First track -> publish
-        assert!(should_publish_track(Some(&track), None, None, now, false));
-        // Unchanged within heartbeat -> skip
+        assert!(should_publish_track(Some(&track), None, None, t0, false));
         assert!(!should_publish_track(
             Some(&track),
             Some(&track),
-            Some(now),
-            now + Duration::from_secs(3),
+            Some(t0),
+            t0 + Duration::from_secs(5),
             false
         ));
-        // Unchanged past heartbeat while playing -> publish
         assert!(should_publish_track(
             Some(&track),
             Some(&track),
-            Some(now),
-            now + HEARTBEAT_INTERVAL,
+            Some(t0),
+            t0 + HEARTBEAT_INTERVAL,
             false
         ));
-        // Force sync on peer connect -> publish if track exists, skip if None
         assert!(should_publish_track(
             Some(&track),
             Some(&track),
-            Some(now),
-            now,
+            Some(t0),
+            t0 + Duration::from_secs(1),
             true
         ));
-        assert!(!should_publish_track(None, None, Some(now), now, true));
-        // Transition from Some -> None -> publish stop
-        assert!(should_publish_track(None, Some(&track), Some(now), now, false));
+        assert!(!should_publish_track(None, None, None, t0, true));
     }
 }

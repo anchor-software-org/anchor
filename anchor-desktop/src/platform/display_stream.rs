@@ -13,17 +13,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, DisplayStreamEvent};
+use anchor_core::{AnchorCore, CapabilityStatus, DisplayStreamEvent};
 use anchor_sdk::{
     PeerId,
     video_frame::{self, FLAG_CODEC_CONFIG, FLAG_KEYFRAME, FRAME_KIND_SCREEN},
 };
 use tokio::runtime::Handle as TokioHandle;
 
-use crate::anchorwayland::{
-    capture_backend::CaptureBackend,
-    screencopy::WaylandScreencopyBackend,
-    vaapi_encoder::{VaapiDeviceCtx, VaapiEncoder},
+use crate::{
+    anchorwayland::{
+        capture_backend::CaptureBackend,
+        vaapi_encoder::{VaapiDeviceCtx, VaapiEncoder},
+    },
+    platform::capabilities::CaptureFactory,
 };
 
 enum StreamCtrl {
@@ -71,7 +73,7 @@ fn h264_au_flags(au: &[u8]) -> u16 {
 }
 
 /// Spawn the display stream worker listening solely to `DisplayHandle::subscribe_stream_events()`.
-pub fn spawn(core: AnchorCore, rt: TokioHandle) {
+pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureFactory>) {
     crate::anchorapp::settings::init_settings();
     let rt_inner = rt.clone();
     rt.spawn(async move {
@@ -90,6 +92,19 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                     if let Some(prev) = workers.remove(&peer) {
                         let _ = prev.send(StreamCtrl::Stop);
                     }
+                    let Some(factory) = capture_factory.clone() else {
+                        let reason = core
+                            .system
+                            .state()
+                            .env
+                            .screen_capture
+                            .detail()
+                            .unwrap_or("screen capture backend unavailable")
+                            .to_string();
+                        core.system
+                            .push_log(format!("screen capture unavailable: {reason}"));
+                        continue;
+                    };
                     let (ctrl_tx, ctrl_rx) = mpsc::channel();
                     workers.insert(peer, ctrl_tx);
 
@@ -108,6 +123,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                                 cap_session_id,
                                 flow_id,
                                 output_name,
+                                factory,
                                 ctrl_rx,
                             );
                         })
@@ -138,11 +154,17 @@ fn run_capture_and_stream(
     cap_session_id: u64,
     flow_id: u64,
     output_name: String,
+    capture_factory: CaptureFactory,
     ctrl_rx: mpsc::Receiver<StreamCtrl>,
 ) {
-    let mut backend = WaylandScreencopyBackend::new();
+    let mut backend: Box<dyn CaptureBackend> = capture_factory();
     if let Err(err) = backend.init() {
         system.push_log(format!("screen capture init failed: {err}"));
+        if !err.contains("user cancelled") {
+            system.update_environment(|env| {
+                env.screen_capture = CapabilityStatus::unavailable(err.clone());
+            });
+        }
         return;
     }
 

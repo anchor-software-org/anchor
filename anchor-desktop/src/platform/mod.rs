@@ -1,11 +1,14 @@
 pub mod bluetooth;
 pub mod camera;
+pub mod capabilities;
 pub mod clipboard;
 pub mod discovery;
 pub mod display_stream;
+pub mod hyprland;
 pub mod input;
 pub mod media;
 pub mod notifications;
+pub mod portal;
 pub mod single_instance;
 pub mod sway;
 pub mod tray;

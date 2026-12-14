@@ -1,0 +1,781 @@
+//! XDG Desktop Portal integration for GNOME, KDE Plasma, and other Wayland/X11
+//! desktops using `ashpd` and `anchor-pipewire`.
+//!
+//! Provides:
+//! - [`PortalSessionManager`]: shared `RemoteDesktop` + `ScreenCast` session with
+//!   `0600`-protected `restore_token` persistence.
+//! - [`PortalCaptureBackend`]: `CaptureBackend` over `ashpd` ScreenCast +
+//!   `anchor_pipewire::PipeWireVideoStream`.
+//! - [`PortalRemoteDesktopInput`]: `InputBackend` over `ashpd` RemoteDesktop.
+//! - [`PortalOutputBackend`]: `OutputBackend` supporting Portal virtual monitors.
+//! - [`open_path`]: file/directory opener via `ashpd::desktop::open_uri` with
+//!   env-scrubbed `xdg-open` fallback.
+
+use std::{
+    env, fs,
+    future::Future,
+    io::Write,
+    os::fd::IntoRawFd,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+
+use anchor_core::{OutputBackend, OutputId, OutputInfo as CoreOutputInfo};
+use anchor_pipewire::{PipeWireVideoStream, PixelFormat as PwPixelFormat};
+use ashpd::desktop::{
+    PersistMode, Session,
+    open_uri::{OpenDirectoryRequest, OpenFileRequest},
+    remote_desktop::{DeviceType, KeyState, RemoteDesktop},
+    screencast::{CursorMode, Screencast, SourceType, Stream},
+};
+
+use crate::anchorwayland::{
+    capture_backend::{CaptureBackend, CapturedFrame, OutputInfo, PixelFormat},
+    input::{
+        InputBackend, OutputGeometry,
+        wayland::{hid_usage_to_evdev, modifier_to_evdev, special_key_to_evdev},
+    },
+};
+
+// Dedicated lightweight single-threaded tokio runtime for synchronous trait
+// methods (`CaptureBackend`, `InputBackend`, `OutputBackend`) calling `ashpd`.
+static PORTAL_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+fn block_on_portal<F: Future>(fut: F) -> F::Output {
+    let rt = PORTAL_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("portal tokio runtime")
+    });
+    rt.block_on(fut)
+}
+
+#[derive(Clone, Debug)]
+pub struct PortalStreamInfo {
+    pub node_id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub is_virtual: bool,
+}
+
+impl PortalStreamInfo {
+    fn from_stream(s: &Stream) -> Self {
+        let (w, h) = s.size().unwrap_or((1920, 1080));
+        let (x, y) = s.position().unwrap_or((0, 0));
+        Self {
+            node_id: s.pipe_wire_node_id(),
+            width: w.max(1) as u32,
+            height: h.max(1) as u32,
+            x,
+            y,
+            is_virtual: s.source_type() == Some(SourceType::Virtual),
+        }
+    }
+
+    pub fn display_name(&self, idx: usize) -> String {
+        if self.is_virtual {
+            format!("VIRTUAL-{}", idx + 1)
+        } else {
+            format!("PORTAL-{}", self.node_id)
+        }
+    }
+}
+
+enum PortalSessionKind {
+    RemoteDesktop {
+        rd: RemoteDesktop<'static>,
+        sc: Option<Screencast<'static>>,
+        session: Session<'static, RemoteDesktop<'static>>,
+    },
+    ScreencastOnly {
+        sc: Screencast<'static>,
+        session: Session<'static, Screencast<'static>>,
+    },
+}
+
+pub struct ActivePortalSession {
+    kind: PortalSessionKind,
+    pub streams: Vec<PortalStreamInfo>,
+}
+
+impl ActivePortalSession {
+    /// Request a fresh PipeWire remote fd from `ScreenCast.OpenPipeWireRemote`.
+    pub fn open_pipewire_fd(&self) -> Result<std::os::fd::RawFd, String> {
+        block_on_portal(async {
+            let fd = match &self.kind {
+                PortalSessionKind::RemoteDesktop {
+                    sc: Some(sc),
+                    session,
+                    ..
+                } => sc.open_pipe_wire_remote(session).await,
+                PortalSessionKind::ScreencastOnly { sc, session } => {
+                    sc.open_pipe_wire_remote(session).await
+                }
+                PortalSessionKind::RemoteDesktop { sc: None, .. } => {
+                    return Err("portal session has no ScreenCast proxy".into());
+                }
+            }
+            .map_err(|e| format!("ScreenCast.OpenPipeWireRemote failed: {e}"))?;
+            Ok(fd.into_raw_fd())
+        })
+    }
+
+    fn remote_desktop(&self) -> Option<(&RemoteDesktop<'static>, &Session<'static, RemoteDesktop<'static>>)> {
+        match &self.kind {
+            PortalSessionKind::RemoteDesktop { rd, session, .. } => Some((rd, session)),
+            PortalSessionKind::ScreencastOnly { .. } => None,
+        }
+    }
+}
+
+/// Coordinates a shared XDG Desktop Portal session across capture, remote input,
+/// and virtual output creation so GNOME/KDE prompt once and reuse `restore_token`.
+pub struct PortalSessionManager {
+    enable_screencast: bool,
+    enable_remote_desktop: bool,
+    active: Mutex<Option<Arc<ActivePortalSession>>>,
+}
+
+impl PortalSessionManager {
+    pub fn new(enable_screencast: bool, enable_remote_desktop: bool) -> Arc<Self> {
+        Arc::new(Self {
+            enable_screencast,
+            enable_remote_desktop,
+            active: Mutex::new(None),
+        })
+    }
+
+    pub fn current_session(&self) -> Option<Arc<ActivePortalSession>> {
+        self.active.lock().ok()?.clone()
+    }
+
+    pub fn reset_session(&self) {
+        let prev = self.active.lock().ok().and_then(|mut g| g.take());
+        if let Some(sess) = prev {
+            block_on_portal(async move {
+                match &sess.kind {
+                    PortalSessionKind::RemoteDesktop { session, .. } => {
+                        let _ = session.close().await;
+                    }
+                    PortalSessionKind::ScreencastOnly { session, .. } => {
+                        let _ = session.close().await;
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn ensure_session(&self, prefer_virtual: bool) -> Result<Arc<ActivePortalSession>, String> {
+        {
+            let guard = self.active.lock().map_err(|_| "portal mutex poisoned")?;
+            if let Some(sess) = guard.as_ref()
+                && (!prefer_virtual || sess.streams.iter().any(|s| s.is_virtual))
+            {
+                return Ok(sess.clone());
+            }
+        }
+
+        let stored = load_restore_token();
+        let sess = match self.negotiate(stored.as_deref(), prefer_virtual) {
+            Ok(s) => s,
+            Err(err) if is_cancelled(&err) => return Err(err),
+            Err(_) if stored.is_some() => {
+                clear_restore_token();
+                self.negotiate(None, prefer_virtual)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let arc = Arc::new(sess);
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = Some(arc.clone());
+        }
+        Ok(arc)
+    }
+
+    fn negotiate(
+        &self,
+        restore_token: Option<&str>,
+        prefer_virtual: bool,
+    ) -> Result<ActivePortalSession, String> {
+        block_on_portal(async {
+            let source_types = if prefer_virtual {
+                SourceType::Virtual | SourceType::Monitor
+            } else {
+                SourceType::Monitor | SourceType::Virtual
+            };
+
+            if self.enable_remote_desktop {
+                let rd = RemoteDesktop::new()
+                    .await
+                    .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
+                let session = rd
+                    .create_session()
+                    .await
+                    .map_err(|e| format!("RemoteDesktop.CreateSession failed: {e}"))?;
+
+                rd.select_devices(
+                    &session,
+                    DeviceType::Keyboard | DeviceType::Pointer,
+                    restore_token,
+                    PersistMode::ExplicitlyRevoked,
+                )
+                .await
+                .and_then(|r| r.response())
+                .map_err(|e| map_portal_err("RemoteDesktop.SelectDevices", e))?;
+
+                let sc = if self.enable_screencast {
+                    let sc = Screencast::new()
+                        .await
+                        .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
+                    // Combined RemoteDesktop+ScreenCast sessions persist via SelectDevices only.
+                    sc.select_sources(
+                        &session,
+                        CursorMode::Embedded,
+                        source_types,
+                        true,
+                        None,
+                        PersistMode::DoNot,
+                    )
+                    .await
+                    .and_then(|r| r.response())
+                    .map_err(|e| map_portal_err("ScreenCast.SelectSources", e))?;
+                    Some(sc)
+                } else {
+                    None
+                };
+
+                let selected = rd
+                    .start(&session, None)
+                    .await
+                    .and_then(|r| r.response())
+                    .map_err(|e| map_portal_err("RemoteDesktop.Start", e))?;
+
+                if let Some(tok) = selected.restore_token()
+                    && !tok.is_empty()
+                {
+                    save_restore_token(tok);
+                }
+
+                let streams = selected
+                    .streams()
+                    .map(|list| list.iter().map(PortalStreamInfo::from_stream).collect())
+                    .unwrap_or_default();
+
+                Ok(ActivePortalSession {
+                    kind: PortalSessionKind::RemoteDesktop { rd, sc, session },
+                    streams,
+                })
+            } else {
+                let sc = Screencast::new()
+                    .await
+                    .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
+                let session = sc
+                    .create_session()
+                    .await
+                    .map_err(|e| format!("ScreenCast.CreateSession failed: {e}"))?;
+
+                sc.select_sources(
+                    &session,
+                    CursorMode::Embedded,
+                    source_types,
+                    true,
+                    restore_token,
+                    PersistMode::ExplicitlyRevoked,
+                )
+                .await
+                .and_then(|r| r.response())
+                .map_err(|e| map_portal_err("ScreenCast.SelectSources", e))?;
+
+                let started = sc
+                    .start(&session, None)
+                    .await
+                    .and_then(|r| r.response())
+                    .map_err(|e| map_portal_err("ScreenCast.Start", e))?;
+
+                if let Some(tok) = started.restore_token()
+                    && !tok.is_empty()
+                {
+                    save_restore_token(tok);
+                }
+
+                let streams = started
+                    .streams()
+                    .iter()
+                    .map(PortalStreamInfo::from_stream)
+                    .collect();
+
+                Ok(ActivePortalSession {
+                    kind: PortalSessionKind::ScreencastOnly { sc, session },
+                    streams,
+                })
+            }
+        })
+    }
+}
+
+fn map_portal_err(op: &str, err: ashpd::Error) -> String {
+    if matches!(err, ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) {
+        format!("user cancelled desktop portal prompt ({op})")
+    } else {
+        format!("{op} failed: {err}")
+    }
+}
+
+fn is_cancelled(err: &str) -> bool {
+    err.contains("user cancelled")
+}
+
+fn restore_token_path() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("anchor").join("portal_restore_token"))
+}
+
+fn load_restore_token() -> Option<String> {
+    let raw = fs::read_to_string(restore_token_path()?).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn save_restore_token(token: &str) {
+    let Some(path) = restore_token_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = file.write_all(token.as_bytes());
+    }
+}
+
+fn clear_restore_token() {
+    if let Some(path) = restore_token_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// ── PortalCaptureBackend ────────────────────────────────────────────────────
+
+pub struct PortalCaptureBackend {
+    manager: Arc<PortalSessionManager>,
+    session: Option<Arc<ActivePortalSession>>,
+    stream: Option<PipeWireVideoStream>,
+    active_output_idx: usize,
+}
+
+impl PortalCaptureBackend {
+    pub fn new(manager: Arc<PortalSessionManager>) -> Self {
+        Self {
+            manager,
+            session: None,
+            stream: None,
+            active_output_idx: 0,
+        }
+    }
+
+    fn connect_output(&mut self, output_index: usize) -> Result<(), String> {
+        let sess = self
+            .session
+            .as_ref()
+            .ok_or_else(|| "portal capture backend not initialized".to_string())?;
+        let target = sess
+            .streams
+            .get(output_index)
+            .or_else(|| sess.streams.first())
+            .ok_or_else(|| "portal session has no video streams".to_string())?;
+        let fd = sess.open_pipewire_fd()?;
+        self.stream = None;
+        self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
+        self.active_output_idx = output_index;
+        Ok(())
+    }
+}
+
+fn map_pixel_format(fmt: PwPixelFormat) -> PixelFormat {
+    match fmt {
+        PwPixelFormat::Xrgb8888 => PixelFormat::Xrgb8888,
+        PwPixelFormat::Argb8888 => PixelFormat::Argb8888,
+        PwPixelFormat::Xbgr8888 => PixelFormat::Xbgr8888,
+        PwPixelFormat::Abgr8888 => PixelFormat::Abgr8888,
+    }
+}
+
+impl CaptureBackend for PortalCaptureBackend {
+    fn init(&mut self) -> Result<(), String> {
+        anchor_pipewire::ensure_loaded()?;
+        let sess = self.manager.ensure_session(false)?;
+        if sess.streams.is_empty() {
+            return Err("XDG Desktop Portal ScreenCast granted no streams".into());
+        }
+        self.session = Some(sess);
+        self.connect_output(0)
+    }
+
+    fn capture_frame(&mut self, output_index: usize) -> Result<CapturedFrame, String> {
+        if output_index != self.active_output_idx || self.stream.is_none() {
+            self.connect_output(output_index)?;
+        }
+        let frame = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| "PipeWire stream not connected".to_string())?
+            .next_frame(Duration::from_millis(500))?;
+        Ok(CapturedFrame {
+            dma_buf: None,
+            pixels: Some(frame.pixels),
+            cpu_buffer: None,
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            format: map_pixel_format(frame.format),
+            timestamp_us: 0,
+        })
+    }
+
+    fn get_outputs(&self) -> Vec<OutputInfo> {
+        let Some(sess) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        sess.streams
+            .iter()
+            .enumerate()
+            .map(|(idx, st)| OutputInfo {
+                id: idx,
+                name: st.display_name(idx),
+                description: format!("Portal stream {}", st.node_id),
+                width: st.width,
+                height: st.height,
+                refresh_rate_mhz: 60_000,
+                x: st.x,
+                y: st.y,
+            })
+            .collect()
+    }
+
+    fn supports_zero_copy_encoding(&self) -> bool {
+        false
+    }
+
+    fn prefer_cpu_capture(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn shutdown(&mut self) {
+        self.stream = None;
+        self.session = None;
+    }
+}
+
+// ── PortalRemoteDesktopInput ────────────────────────────────────────────────
+
+pub struct PortalRemoteDesktopInput {
+    manager: Arc<PortalSessionManager>,
+    stream_width: u32,
+    stream_height: u32,
+    stream_node_id: u32,
+    outputs: Vec<OutputGeometry>,
+}
+
+impl PortalRemoteDesktopInput {
+    pub fn new(manager: Arc<PortalSessionManager>) -> Result<Self, String> {
+        Ok(Self {
+            manager,
+            stream_width: 1920,
+            stream_height: 1080,
+            stream_node_id: 0,
+            outputs: Vec::new(),
+        })
+    }
+
+    fn active_session(&mut self) -> Option<Arc<ActivePortalSession>> {
+        let sess = self
+            .manager
+            .current_session()
+            .or_else(|| self.manager.ensure_session(false).ok())?;
+        if let Some(st) = sess.streams.first() {
+            self.stream_node_id = st.node_id;
+            self.stream_width = st.width;
+            self.stream_height = st.height;
+        }
+        Some(sess)
+    }
+
+    fn send_evdev_key(&mut self, code: u32, pressed: bool) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let _ = block_on_portal(rd.notify_keyboard_keycode(session, code as i32, state));
+    }
+
+    fn send_keysym(&mut self, sym: i32, pressed: bool) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let _ = block_on_portal(rd.notify_keyboard_keysym(session, sym, state));
+    }
+}
+
+impl InputBackend for PortalRemoteDesktopInput {
+    fn total_extent(&self) -> (u32, u32) {
+        (self.stream_width.max(1), self.stream_height.max(1))
+    }
+
+    fn stream_mapping(&self) -> (u32, u32, i32, i32) {
+        (self.stream_width.max(1), self.stream_height.max(1), 0, 0)
+    }
+
+    fn has_keyboard(&self) -> bool {
+        true
+    }
+
+    fn set_stream_info(
+        &mut self,
+        _output_name: &str,
+        width: u32,
+        height: u32,
+        _output_x: Option<i32>,
+        _output_y: Option<i32>,
+    ) {
+        if width > 0 && height > 0 {
+            self.stream_width = width;
+            self.stream_height = height;
+        }
+    }
+
+    fn set_output_layout(&mut self, outputs: &[OutputGeometry]) {
+        self.outputs = outputs.to_vec();
+    }
+
+    fn pointer_motion(&mut self, _time: u32, dx: f64, dy: f64) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let _ = block_on_portal(rd.notify_pointer_motion(session, dx, dy));
+    }
+
+    fn pointer_motion_absolute(&mut self, _time: u32, x_norm: f64, y_norm: f64) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let x = x_norm.clamp(0.0, 1.0) * (self.stream_width.max(1) as f64);
+        let y = y_norm.clamp(0.0, 1.0) * (self.stream_height.max(1) as f64);
+        let _ = block_on_portal(rd.notify_pointer_motion_absolute(
+            session,
+            self.stream_node_id,
+            x,
+            y,
+        ));
+    }
+
+    fn pointer_button(&mut self, _time: u32, button: u32, pressed: bool) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let state = if pressed { KeyState::Pressed } else { KeyState::Released };
+        let _ = block_on_portal(rd.notify_pointer_button(session, button as i32, state));
+    }
+
+    fn pointer_axis(&mut self, _time: u32, horizontal: bool, value: f64) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let (dx, dy) = if horizontal { (value, 0.0) } else { (0.0, value) };
+        let _ = block_on_portal(rd.notify_pointer_axis(session, dx, dy, false));
+    }
+
+    fn pointer_frame(&mut self) {}
+
+    fn type_text(&mut self, _time: u32, text: &str) {
+        for ch in text.chars() {
+            if let Some(sym) = char_to_x11_keysym(ch) {
+                self.send_keysym(sym, true);
+                self.send_keysym(sym, false);
+            }
+        }
+    }
+
+    fn key_special(&mut self, _time: u32, key: &str) -> bool {
+        let Some(code) = special_key_to_evdev(key) else { return false };
+        self.send_evdev_key(code, true);
+        self.send_evdev_key(code, false);
+        true
+    }
+
+    fn key_combo(&mut self, _time: u32, modifiers: &[String], key: &str) {
+        let mod_codes: Vec<u32> = modifiers.iter().filter_map(|m| modifier_to_evdev(m)).collect();
+        for &code in &mod_codes {
+            self.send_evdev_key(code, true);
+        }
+        if let Some(code) = special_key_to_evdev(key) {
+            self.send_evdev_key(code, true);
+            self.send_evdev_key(code, false);
+        } else if let Some(ch) = key.chars().next()
+            && let Some(sym) = char_to_x11_keysym(ch)
+        {
+            self.send_keysym(sym, true);
+            self.send_keysym(sym, false);
+        }
+        for &code in mod_codes.iter().rev() {
+            self.send_evdev_key(code, false);
+        }
+    }
+
+    fn key_hid(&mut self, _time: u32, hid_usage: u32, pressed: bool) -> bool {
+        let Some(code) = hid_usage_to_evdev(hid_usage) else { return false };
+        self.send_evdev_key(code, pressed);
+        true
+    }
+
+    fn flush(&mut self) {}
+}
+
+fn char_to_x11_keysym(ch: char) -> Option<i32> {
+    match ch {
+        '\n' | '\r' => Some(0xff0d),
+        '\t' => Some(0xff09),
+        '\x08' => Some(0xff08),
+        '\x1b' => Some(0xff1b),
+        c if (0x20..=0x7e).contains(&(c as u32)) => Some(c as i32),
+        c if (c as u32) >= 0xa0 => Some((0x0100_0000 | (c as u32)) as i32),
+        _ => None,
+    }
+}
+
+// ── PortalOutputBackend ─────────────────────────────────────────────────────
+
+pub struct PortalOutputBackend {
+    manager: Arc<PortalSessionManager>,
+    fallback_wayland: bool,
+}
+
+impl PortalOutputBackend {
+    pub fn new(manager: Arc<PortalSessionManager>, fallback_wayland: bool) -> Self {
+        Self {
+            manager,
+            fallback_wayland,
+        }
+    }
+}
+
+impl OutputBackend for PortalOutputBackend {
+    fn list_outputs(&self) -> Vec<CoreOutputInfo> {
+        if let Some(sess) = self.manager.current_session()
+            && !sess.streams.is_empty()
+        {
+            return sess
+                .streams
+                .iter()
+                .enumerate()
+                .map(|(idx, st)| {
+                    let name = st.display_name(idx);
+                    CoreOutputInfo {
+                        id: OutputId(name.clone()),
+                        name,
+                        width: st.width,
+                        height: st.height,
+                        refresh_mhz: 60_000,
+                        is_virtual: st.is_virtual,
+                    }
+                })
+                .collect();
+        }
+        if self.fallback_wayland {
+            return crate::platform::capabilities::enumerate_wayland_outputs().unwrap_or_default();
+        }
+        Vec::new()
+    }
+
+    fn create_virtual_output(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_mhz: Option<u32>,
+    ) -> Result<CoreOutputInfo, String> {
+        let sess = self.manager.ensure_session(true)?;
+        let (idx, stream) = sess
+            .streams
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.is_virtual)
+            .or_else(|| sess.streams.first().map(|s| (0, s)))
+            .ok_or_else(|| "desktop portal did not grant a virtual or physical output".to_string())?;
+        let name = stream.display_name(idx);
+        Ok(CoreOutputInfo {
+            id: OutputId(name.clone()),
+            name,
+            width: if stream.width > 0 { stream.width } else { width },
+            height: if stream.height > 0 { stream.height } else { height },
+            refresh_mhz: refresh_mhz.unwrap_or(60_000),
+            is_virtual: stream.is_virtual,
+        })
+    }
+
+    fn remove_virtual_output(&self, _id: &OutputId) -> Result<(), String> {
+        self.manager.reset_session();
+        Ok(())
+    }
+}
+
+// ── OpenURI file / folder opener ────────────────────────────────────────────
+
+/// Open a local file or reveal it in the desktop file manager via `ashpd`
+/// (`org.freedesktop.portal.OpenURI`), falling back to env-scrubbed `xdg-open`.
+pub fn open_path(path: &Path, reveal_directory: bool) {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let portal_ok = block_on_portal(async {
+            let file = fs::File::open(&path).ok()?;
+            let res = if reveal_directory && path.is_file() {
+                OpenDirectoryRequest::default().send(&file).await
+            } else {
+                OpenFileRequest::default().send_file(&file).await
+            };
+            match res.and_then(|r| r.response()) {
+                Ok(()) | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+                    Some(())
+                }
+                Err(_) => None,
+            }
+        })
+        .is_some();
+
+        if portal_ok {
+            return;
+        }
+        let target = if reveal_directory && path.is_file() {
+            path.parent().unwrap_or(&path).to_path_buf()
+        } else {
+            path
+        };
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&target)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .spawn();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_to_x11_keysym_maps_ascii_control_and_unicode() {
+        assert_eq!(char_to_x11_keysym('a'), Some(0x61));
+        assert_eq!(char_to_x11_keysym('\n'), Some(0xff0d));
+        assert_eq!(char_to_x11_keysym('é'), Some(0x0100_00e9));
+    }
+}

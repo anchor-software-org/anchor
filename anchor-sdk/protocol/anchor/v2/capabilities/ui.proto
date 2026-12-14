@@ -1,0 +1,215 @@
+syntax = "proto3";
+
+package anchor.v2.capabilities.ui;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2.capabilities.ui";
+option swift_prefix = "ANCHUi";
+
+// Contract for org.anchor.ui@1 — semantic declarative UI for local Anchor
+// extensions. Extensions express structure, controls, and semantic theme tones
+// (never raw CSS/colors); Desktop (GPUI) and Android (Jetpack Compose) render
+// the tree natively in the active Anchor theme.
+
+enum UiTone {
+  UI_TONE_DEFAULT = 0;
+  UI_TONE_PRIMARY = 1;
+  UI_TONE_SUCCESS = 2;
+  UI_TONE_WARNING = 3;
+  UI_TONE_DANGER = 4;
+  UI_TONE_MUTED = 5;
+}
+
+enum UiEmphasis {
+  UI_EMPHASIS_BODY = 0;
+  UI_EMPHASIS_TITLE = 1;
+  UI_EMPHASIS_SUBTITLE = 2;
+  UI_EMPHASIS_CAPTION = 3;
+  UI_EMPHASIS_MONO = 4;
+}
+
+enum ExtensionStatus {
+  EXTENSION_STATUS_STOPPED = 0;
+  EXTENSION_STATUS_RUNNING = 1;
+  EXTENSION_STATUS_ERROR = 2;
+  EXTENSION_STATUS_CRASH_LOOP = 3;
+}
+
+message UiVStack {
+  uint32 gap = 1;
+  repeated UiNode children = 2;
+}
+
+message UiHStack {
+  uint32 gap = 1;
+  repeated UiNode children = 2;
+}
+
+message UiGrid {
+  // 0 means auto-fit (typically 2 columns on phone, 3 on desktop).
+  uint32 columns = 1;
+  uint32 gap = 2;
+  repeated UiNode children = 3;
+}
+
+message UiCard {
+  string title = 1;
+  string subtitle = 2;
+  repeated UiNode children = 3;
+}
+
+message UiText {
+  string text = 1;
+  UiEmphasis emphasis = 2;
+  UiTone tone = 3;
+}
+
+message UiBadge {
+  string text = 1;
+  UiTone tone = 2;
+}
+
+message UiProgress {
+  string label = 1;
+  // Normalized 0.0..=1.0
+  float value = 2;
+  UiTone tone = 3;
+}
+
+message UiMetric {
+  string label = 1;
+  string value = 2;
+  string unit = 3;
+  UiTone tone = 4;
+}
+
+message UiDivider {}
+
+message UiButton {
+  string id = 1;
+  string label = 2;
+  string icon_name = 3;
+  UiTone tone = 4;
+  bool disabled = 5;
+}
+
+message UiToggle {
+  string id = 1;
+  string label = 2;
+  bool checked = 3;
+  bool disabled = 4;
+}
+
+message UiSlider {
+  string id = 1;
+  string label = 2;
+  float min = 3;
+  float max = 4;
+  float step = 5;
+  float value = 6;
+  string unit = 7;
+  bool disabled = 8;
+  bool optimistic = 9;
+}
+
+message UiSelectOption {
+  string value = 1;
+  string label = 2;
+}
+
+message UiSelect {
+  string id = 1;
+  string label = 2;
+  repeated UiSelectOption options = 3;
+  string selected = 4;
+  bool disabled = 5;
+}
+
+message UiTextInput {
+  string id = 1;
+  string label = 2;
+  string placeholder = 3;
+  string value = 4;
+  string submit_label = 5;
+  bool disabled = 6;
+}
+
+message UiNode {
+  oneof kind {
+    UiVStack vstack = 1;
+    UiHStack hstack = 2;
+    UiGrid grid = 3;
+    UiCard card = 4;
+    UiText text = 5;
+    UiBadge badge = 6;
+    UiProgress progress = 7;
+    UiMetric metric = 8;
+    UiDivider divider = 9;
+    UiButton button = 10;
+    UiToggle toggle = 11;
+    UiSlider slider = 12;
+    UiSelect select = 13;
+    UiTextInput text_input = 14;
+  }
+}
+
+message UiTree {
+  uint64 revision = 1;
+  UiNode root = 2;
+}
+
+message UiToast {
+  UiTone tone = 1;
+  string message = 2;
+}
+
+message ExtensionDescriptor {
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  // Semantic icon name (e.g. "lightbulb", "bolt", "sliders", "terminal", "puzzle").
+  string icon_name = 4;
+  // Optional custom PNG icon bytes (validated, <= 64 KiB) from manifest.json.
+  bytes icon_png = 5;
+  ExtensionStatus status = 6;
+  string error = 7;
+  UiTree ui_tree = 8;
+}
+
+// Sent desktop -> peer when the extension catalog changes or on session open.
+message ExtensionCatalog {
+  repeated ExtensionDescriptor extensions = 1;
+}
+
+// Sent desktop -> peer when an extension pushes a new UiTree, status, or toast.
+message UiTreeUpdate {
+  string extension_id = 1;
+  ExtensionStatus status = 2;
+  string error = 3;
+  UiTree ui_tree = 4;
+  UiToast toast = 5;
+}
+
+// Sent peer -> desktop when the user interacts with a control in an extension UI.
+message UiEvent {
+  string extension_id = 1;
+  string action_id = 2;
+  oneof payload {
+    bool click = 3;
+    bool toggle_value = 4;
+    float slider_value = 5;
+    string select_value = 6;
+    string text_value = 7;
+  }
+}
+
+enum ExtensionControlAction {
+  EXTENSION_CONTROL_REFRESH = 0;
+  EXTENSION_CONTROL_RESTART = 1;
+}
+
+// Sent peer -> desktop to request a catalog refresh or restart a failed extension.
+message ExtensionControl {
+  string extension_id = 1;
+  ExtensionControlAction action = 2;
+}

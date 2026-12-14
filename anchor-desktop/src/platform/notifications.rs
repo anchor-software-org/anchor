@@ -1,22 +1,18 @@
 //! Bidirectional Linux desktop notifications bridge:
 //!
-//! 1. **Phone → Desktop:** pops real Linux desktop notifications via `notify-rust`
+//! 1. **Phone -> Desktop:** pops real Linux desktop notifications via `notify-rust`
 //!    (tagged with `appname("Anchor")` and the source app's PNG icon).
-//! 2. **Desktop → Phone:** monitors `org.freedesktop.Notifications.Notify` on the
-//!    D-Bus session bus via `dbus-monitor`, skips Anchor's own popups (loop-free),
-//!    and forwards desktop notifications to connected peers over `org.anchor.notifications@1`.
+//! 2. **Desktop -> Phone:** monitors `org.freedesktop.Notifications.Notify` on the
+//!    D-Bus session bus natively via `zbus` (`org.freedesktop.DBus.Monitoring.BecomeMonitor`),
+//!    skips Anchor's own popups (loop-free), and forwards desktop notifications to
+//!    connected peers over `org.anchor.notifications@1`. Zero external CLI dependencies.
 
-use std::{
-    fs,
-    io::{BufRead, BufReader},
-    process::{Command, Stdio},
-    thread,
-    time::Duration,
-};
+use std::{collections::HashMap, fs, thread};
 
 use anchor_core::AnchorCore;
 use anchor_sdk::PeerConnectionState;
 use tokio::runtime::Handle as TokioHandle;
+use zbus::zvariant::OwnedValue;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedDesktopNotification {
@@ -25,65 +21,49 @@ pub struct ParsedDesktopNotification {
     pub body: String,
 }
 
-/// Incremental state machine for parsing `dbus-monitor --session` output of
-/// `org.freedesktop.Notifications.Notify(string app_name, uint32 replaces_id,
-/// string app_icon, string summary, string body, ...)`.
-#[derive(Default)]
-pub struct DbusNotifyParser {
-    in_notify: bool,
-    string_idx: usize,
+/// Normalize a decoded `org.freedesktop.Notifications.Notify` payload, skipping
+/// Anchor's own notifications (loop prevention) and empty notifications.
+pub fn filter_desktop_notification(
     app_name: String,
     summary: String,
-}
-
-impl DbusNotifyParser {
-    pub fn feed_line(&mut self, line: &str) -> Option<ParsedDesktopNotification> {
-        let trimmed = line.trim();
-        if trimmed.starts_with("method call") && trimmed.contains("member=Notify") {
-            self.in_notify = true;
-            self.string_idx = 0;
-            self.app_name.clear();
-            self.summary.clear();
-            return None;
-        }
-        if !self.in_notify {
-            return None;
-        }
-        if trimmed.starts_with("method ") || trimmed.starts_with("signal ") {
-            self.in_notify = false;
-            return None;
-        }
-        if let Some(val) = extract_dbus_string(trimmed) {
-            match self.string_idx {
-                0 => self.app_name = val,
-                1 => {} // app_icon
-                2 => self.summary = val,
-                3 => {
-                    self.in_notify = false;
-                    let app = std::mem::take(&mut self.app_name);
-                    let summary = std::mem::take(&mut self.summary);
-                    if app.eq_ignore_ascii_case("anchor") || (summary.is_empty() && val.is_empty())
-                    {
-                        return None;
-                    }
-                    return Some(ParsedDesktopNotification {
-                        app_name: if app.is_empty() { "Desktop".into() } else { app },
-                        summary,
-                        body: val,
-                    });
-                }
-                _ => self.in_notify = false,
-            }
-            self.string_idx += 1;
-        }
-        None
+    body: String,
+) -> Option<ParsedDesktopNotification> {
+    if app_name.eq_ignore_ascii_case("anchor") || (summary.is_empty() && body.is_empty()) {
+        return None;
     }
+    Some(ParsedDesktopNotification {
+        app_name: if app_name.is_empty() {
+            "Desktop".into()
+        } else {
+            app_name
+        },
+        summary,
+        body,
+    })
 }
 
-fn extract_dbus_string(trimmed: &str) -> Option<String> {
-    let rest = trimmed.strip_prefix("string \"")?;
-    let inner = rest.strip_suffix('"')?;
-    Some(inner.replace("\\\"", "\"").replace("\\n", "\n"))
+/// Full `org.freedesktop.Notifications.Notify` D-Bus method_call body tuple:
+/// `(app_name, replaces_id, app_icon, summary, body, actions, hints, expire_timeout)`.
+type NotifyArgs = (
+    String,
+    u32,
+    String,
+    String,
+    String,
+    Vec<String>,
+    HashMap<String, OwnedValue>,
+    i32,
+);
+
+/// Decode an intercepted `org.freedesktop.Notifications.Notify` D-Bus message.
+pub fn parse_notify_message(msg: &zbus::Message) -> Option<ParsedDesktopNotification> {
+    let header = msg.header();
+    if header.member().map(|m| m.as_str()) != Some("Notify") {
+        return None;
+    }
+    let (app_name, _replaces_id, _app_icon, summary, body, _actions, _hints, _timeout) =
+        msg.body().deserialize::<NotifyArgs>().ok()?;
+    filter_desktop_notification(app_name, summary, body)
 }
 
 pub fn spawn(core: AnchorCore, rt: TokioHandle) {
@@ -132,68 +112,68 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
         });
     }
 
-    // 2. Desktop -> Phone (`dbus-monitor` watching org.freedesktop.Notifications.Notify).
+    // 2. Desktop -> Phone: native zbus BecomeMonitor watching org.freedesktop.Notifications.Notify.
     thread::Builder::new()
         .name("anchor-notif-monitor".into())
         .spawn(move || {
-            loop {
-                let child = Command::new("dbus-monitor")
-                    .args([
-                        "--session",
-                        "interface='org.freedesktop.Notifications',member='Notify'",
-                    ])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn();
-
-                let Ok(mut child) = child else {
-                    core.system.push_log(
-                        "desktop notification monitor unavailable (dbus-monitor not found)",
-                    );
+            let conn = match zbus::blocking::Connection::session() {
+                Ok(c) => c,
+                Err(err) => {
+                    core.system.push_log(format!(
+                        "desktop notification monitor unavailable (session D-Bus: {err})"
+                    ));
                     return;
-                };
+                }
+            };
 
-                if let Some(stdout) = child.stdout.take() {
-                    let mut parser = DbusNotifyParser::default();
-                    for line in BufReader::new(stdout).lines() {
-                        let Ok(line) = line else { break };
-                        if let Some(notif) = parser.feed_line(&line) {
-                            let targets: Vec<_> = core
-                                .peers
-                                .peers()
-                                .into_iter()
-                                .filter(|p| {
-                                    matches!(p.connection, PeerConnectionState::Connected { .. })
-                                })
-                                .map(|p| p.id)
-                                .collect();
-                            if targets.is_empty() {
-                                continue;
-                            }
-                            let handle = core.notifications.clone();
-                            let sys = core.system.clone();
-                            rt.spawn(async move {
-                                for peer in targets {
-                                    let _ = handle
-                                        .send_posted(
-                                            peer,
-                                            &notif.app_name,
-                                            &notif.summary,
-                                            &notif.body,
-                                        )
-                                        .await;
-                                }
-                                sys.push_log(format!(
-                                    "forwarded desktop notification ({}: {})",
-                                    notif.app_name, notif.summary
-                                ));
-                            });
+            let rules: Vec<&str> =
+                vec!["type='method_call',interface='org.freedesktop.Notifications',member='Notify'"];
+            if let Err(err) = conn.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus.Monitoring"),
+                "BecomeMonitor",
+                &(rules, 0u32),
+            ) {
+                core.system.push_log(format!(
+                    "desktop notification monitor unavailable (BecomeMonitor: {err})"
+                ));
+                return;
+            }
+
+            for msg in zbus::blocking::MessageIterator::from(&conn) {
+                let Ok(msg) = msg else { break };
+                let Some(notif) = parse_notify_message(&msg) else {
+                    continue;
+                };
+                let targets: Vec<_> = core
+                    .peers
+                    .peers()
+                    .into_iter()
+                    .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
+                    .map(|p| p.id)
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let handle = core.notifications.clone();
+                let system = core.system.clone();
+                let app = notif.app_name;
+                let summary = notif.summary;
+                let body = notif.body;
+                rt.spawn(async move {
+                    let mut sent = 0usize;
+                    for peer in targets {
+                        if handle.send_posted(peer, &app, &summary, &body).await.is_ok() {
+                            sent += 1;
                         }
                     }
-                }
-                let _ = child.wait();
-                thread::sleep(Duration::from_secs(2));
+                    if sent > 0 {
+                        system.push_log(format!(
+                            "forwarded desktop notification ({app}: {summary}) to {sent} device(s)"
+                        ));
+                    }
+                });
             }
         })
         .ok();
@@ -204,46 +184,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_desktop_notify_and_skips_anchor_self_echo() {
-        let mut parser = DbusNotifyParser::default();
-        let sample = [
-            "method call time=1.0 sender=:1.42 -> destination=org.freedesktop.Notifications serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify",
-            "   string \"Slack\"",
-            "   uint32 0",
-            "   string \"slack\"",
-            "   string \"Build passed\"",
-            "   string \"All tests green\"",
-        ];
-        let mut parsed = None;
-        for line in sample {
-            if let Some(n) = parser.feed_line(line) {
-                parsed = Some(n);
-            }
-        }
+    fn filter_desktop_notification_skips_anchor_and_empty() {
         assert_eq!(
-            parsed,
+            filter_desktop_notification("Anchor".into(), "Hello".into(), "World".into()),
+            None
+        );
+        assert_eq!(
+            filter_desktop_notification("anchor".into(), "Hello".into(), "".into()),
+            None
+        );
+        assert_eq!(
+            filter_desktop_notification("Signal".into(), "".into(), "".into()),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_desktop_notification_defaults_empty_app_name() {
+        assert_eq!(
+            filter_desktop_notification("".into(), "Build done".into(), "All green".into()),
             Some(ParsedDesktopNotification {
-                app_name: "Slack".into(),
-                summary: "Build passed".into(),
-                body: "All tests green".into(),
+                app_name: "Desktop".into(),
+                summary: "Build done".into(),
+                body: "All green".into(),
             })
         );
+    }
 
-        // Anchor's own popups must be skipped to prevent notification loops.
-        let self_sample = [
-            "method call time=2.0 sender=:1.99 -> destination=org.freedesktop.Notifications serial=10 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify",
-            "   string \"Anchor\"",
-            "   uint32 0",
-            "   string \"/tmp/icon.png\"",
-            "   string \"Signal — Alex\"",
-            "   string \"Hey!\"",
-        ];
-        let mut self_parsed = None;
-        for line in self_sample {
-            if let Some(n) = parser.feed_line(line) {
-                self_parsed = Some(n);
-            }
-        }
-        assert_eq!(self_parsed, None);
+    #[test]
+    fn parse_notify_message_decodes_full_8_arg_dbus_notify_call() {
+        let hints: HashMap<String, zbus::zvariant::Value<'_>> = HashMap::new();
+        let actions: Vec<&str> = Vec::new();
+        let msg = zbus::Message::method_call("/org/freedesktop/Notifications", "Notify")
+            .unwrap()
+            .interface("org.freedesktop.Notifications")
+            .unwrap()
+            .build(&(
+                "Signal",
+                0u32,
+                "signal-desktop",
+                "Alice",
+                "Hey there",
+                actions,
+                hints,
+                5000i32,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            parse_notify_message(&msg),
+            Some(ParsedDesktopNotification {
+                app_name: "Signal".into(),
+                summary: "Alice".into(),
+                body: "Hey there".into(),
+            })
+        );
     }
 }
