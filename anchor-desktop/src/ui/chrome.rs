@@ -31,7 +31,7 @@ impl AnchorApp {
         let mut items = Vec::new();
         for p in peers {
             items.push(PaletteItem {
-                icon: icons::IC_WIFI,
+                icon: icons::IC_DEVICES,
                 label: p.display_name.clone(),
                 hint: connection_label(&p.connection).into(),
                 action: PaletteAction::SelectPeer(p.id),

@@ -125,6 +125,7 @@ pub const IC_CHEVRON_DOWN: &str = "icons/ic_chevron_down.svg";
 pub const IC_CHEVRON_RIGHT: &str = "icons/ic_chevron_right.svg";
 pub const IC_CLIPBOARD: &str = "icons/ic_clipboard.svg";
 pub const IC_CLOSE: &str = "icons/ic_close.svg";
+pub const IC_DEVICES: &str = "icons/ic_devices.svg";
 pub const IC_FILE_IMAGE: &str = "icons/ic_file_image.svg";
 pub const IC_FILE_TEXT: &str = "icons/ic_file_text.svg";
 pub const IC_FILE_VIDEO: &str = "icons/ic_file_video.svg";
@@ -161,6 +162,7 @@ const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (IC_CHEVRON_RIGHT, include_bytes!("../../assets/icons/ic_chevron_right.svg")),
     (IC_CLIPBOARD, include_bytes!("../../assets/icons/ic_clipboard.svg")),
     (IC_CLOSE, include_bytes!("../../assets/icons/ic_close.svg")),
+    (IC_DEVICES, include_bytes!("../../assets/icons/ic_devices.svg")),
     (IC_FILE_IMAGE, include_bytes!("../../assets/icons/ic_file_image.svg")),
     (IC_FILE_TEXT, include_bytes!("../../assets/icons/ic_file_text.svg")),
     (IC_FILE_VIDEO, include_bytes!("../../assets/icons/ic_file_video.svg")),
@@ -225,7 +227,7 @@ mod tests {
         let assets = AnchorAssets;
         let listed = assets.list("icons").expect("list icons");
         assert_eq!(listed.len(), EMBEDDED_ICONS.len());
-        assert_eq!(listed.len(), 34);
+        assert_eq!(listed.len(), 35);
 
         for (path, _) in EMBEDDED_ICONS {
             let bytes = assets
