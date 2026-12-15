@@ -149,7 +149,7 @@ impl GlobalView {
 
     fn icon_path(self) -> &'static str {
         match self {
-            GlobalView::Devices => icons::IC_ANCHOR,
+            GlobalView::Devices => icons::IC_WIFI,
             GlobalView::DisplayTopology => icons::IC_MONITOR,
             GlobalView::Clipboard => icons::IC_CLIPBOARD,
             GlobalView::Transfers => icons::IC_FOLDER,
