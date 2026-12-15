@@ -60,6 +60,7 @@
     pkgs.ffmpeg
     pkgs.openssl
     pkgs.dbus
+    pkgs.pipewire
     pkgs.sqlite
     pkgs.zlib
   ];

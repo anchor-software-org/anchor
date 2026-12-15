@@ -242,6 +242,11 @@ impl AnchorApp {
                             anchor_core::WindowControlsMode::Never => false,
                             anchor_core::WindowControlsMode::Auto => {
                                 matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+                                    || matches!(
+                                        &self.core.system.state().env.session,
+                                        anchor_core::SessionKind::Wayland { compositor }
+                                            if compositor.to_ascii_lowercase().contains("gnome")
+                                    )
                             }
                         },
                         |el| {
