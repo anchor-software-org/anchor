@@ -89,7 +89,12 @@ impl AnchorApp {
     }
 
     /// Taskias-style compact 36px topbar with clean 2px bottom active indicator.
-    pub(super) fn render_topbar(&self, peers: &[PeerSnapshot], cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_topbar(
+        &self,
+        peers: &[PeerSnapshot],
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let connected = peers
             .iter()
             .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
@@ -230,6 +235,71 @@ impl AnchorApp {
                                 cx.notify();
                             }))
                             .child("Ctrl+K"),
+                    )
+                    .when(
+                        match self.core.system.state().settings.window_controls {
+                            anchor_core::WindowControlsMode::Always => true,
+                            anchor_core::WindowControlsMode::Never => false,
+                            anchor_core::WindowControlsMode::Auto => {
+                                matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+                            }
+                        },
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .pl(px(4.0))
+                                    .border_l_1()
+                                    .border_color(theme::border())
+                                    .child(
+                                        div()
+                                            .id("win-btn-min")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .text_color(theme::rock_highlight())
+                                            .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
+                                            .on_click(|_, window, _| window.minimize_window())
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("win-btn-max")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::rock_highlight())
+                                            .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
+                                            .on_click(|_, window, _| window.zoom_window())
+                                            .child("□"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("win-btn-close")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(13.0))
+                                            .text_color(theme::rock_highlight())
+                                            .hover(|s| s.bg(theme::danger()).text_color(theme::splash()))
+                                            .on_click(|_, window, _| window.remove_window())
+                                            .child("×"),
+                                    ),
+                            )
+                        },
                     ),
             )
     }
