@@ -186,6 +186,13 @@ impl PortalSessionManager {
 
         let stored = load_restore_token();
         let sess = match self.negotiate(stored.as_deref(), prefer_virtual) {
+            Ok(s) if self.enable_screencast && s.streams.is_empty() && stored.is_some() => {
+                // Saved restore_token was from an input-only or revoked-display
+                // grant (0 video streams); clear it and re-negotiate fresh.
+                eprintln!("[anchor] portal restore_token granted 0 streams; clearing token and retrying fresh");
+                clear_restore_token();
+                self.negotiate(None, prefer_virtual)?
+            }
             Ok(s) => s,
             Err(err) if is_cancelled(&err) => {
                 eprintln!("[anchor] portal ensure_session cancelled: {err}");
