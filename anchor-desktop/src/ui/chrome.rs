@@ -300,13 +300,14 @@ impl AnchorApp {
     pub(super) fn render_topbar(
         &self,
         peers: &[PeerSnapshot],
-        _window: &gpui::Window,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let connected = peers
             .iter()
             .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
             .count();
+        let has_csd = self.should_show_csd(window);
 
         div()
             .h(px(36.0))
@@ -323,20 +324,22 @@ impl AnchorApp {
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icons::anchor_logo(16.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(13.5))
-                                    .text_color(theme::splash())
-                                    .child("Anchor"),
-                            ),
-                    )
+                    .when(!has_csd, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icons::anchor_logo(16.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5))
+                                        .text_color(theme::splash())
+                                        .child("Anchor"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .h_full()
