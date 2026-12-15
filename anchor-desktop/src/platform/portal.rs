@@ -187,12 +187,25 @@ impl PortalSessionManager {
         let stored = load_restore_token();
         let sess = match self.negotiate(stored.as_deref(), prefer_virtual) {
             Ok(s) => s,
-            Err(err) if is_cancelled(&err) => return Err(err),
-            Err(_) if stored.is_some() => {
-                clear_restore_token();
-                self.negotiate(None, prefer_virtual)?
+            Err(err) if is_cancelled(&err) => {
+                eprintln!("[anchor] portal ensure_session cancelled: {err}");
+                return Err(err);
             }
-            Err(err) => return Err(err),
+            Err(err) if stored.is_some() => {
+                eprintln!("[anchor] portal ensure_session with restore_token failed ({err}); retrying fresh");
+                clear_restore_token();
+                match self.negotiate(None, prefer_virtual) {
+                    Ok(s) => s,
+                    Err(err2) => {
+                        eprintln!("[anchor] portal ensure_session retry failed: {err2}");
+                        return Err(err2);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[anchor] portal ensure_session failed: {err}");
+                return Err(err);
+            }
         };
 
         let arc = Arc::new(sess);
@@ -211,10 +224,11 @@ impl PortalSessionManager {
             let source_types = if prefer_virtual {
                 SourceType::Virtual | SourceType::Monitor
             } else {
-                SourceType::Monitor | SourceType::Virtual
+                SourceType::Monitor.into()
             };
 
             if self.enable_remote_desktop {
+                eprintln!("[anchor] portal: RemoteDesktop.CreateSession");
                 let rd = RemoteDesktop::new()
                     .await
                     .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
@@ -223,6 +237,7 @@ impl PortalSessionManager {
                     .await
                     .map_err(|e| format!("RemoteDesktop.CreateSession failed: {e}"))?;
 
+                eprintln!("[anchor] portal: RemoteDesktop.SelectDevices (has_token={})", restore_token.is_some());
                 rd.select_devices(
                     &session,
                     DeviceType::Keyboard | DeviceType::Pointer,
@@ -237,6 +252,7 @@ impl PortalSessionManager {
                     let sc = Screencast::new()
                         .await
                         .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
+                    eprintln!("[anchor] portal: ScreenCast.SelectSources (bits={})", source_types.bits());
                     // Combined RemoteDesktop+ScreenCast sessions persist via
                     // SelectDevices only; omit `persist_mode` and `restore_token`
                     // completely so xdg-desktop-portal does not reject the call
@@ -247,6 +263,7 @@ impl PortalSessionManager {
                     None
                 };
 
+                eprintln!("[anchor] portal: RemoteDesktop.Start (waiting for user approval)");
                 let selected = rd
                     .start(&session, None)
                     .await
@@ -471,7 +488,27 @@ impl PortalCaptureBackend {
             .get(output_index)
             .or_else(|| sess.streams.first())
             .ok_or_else(|| "portal session has no video streams".to_string())?;
-        let fd = sess.open_pipewire_fd()?;
+        let fd = match sess.open_pipewire_fd() {
+            Ok(fd) => fd,
+            Err(err) => {
+                // Cached portal session may have been closed externally; invalidate
+                // and re-negotiate once using the saved restore_token.
+                self.manager.reset_session();
+                let fresh = self.manager.ensure_session(false)?;
+                let fresh_target = fresh
+                    .streams
+                    .get(output_index)
+                    .or_else(|| fresh.streams.first())
+                    .ok_or_else(|| format!("portal reconnect had no streams (after {err})"))?;
+                let fd = fresh.open_pipewire_fd()?;
+                let node_id = fresh_target.node_id;
+                self.session = Some(fresh);
+                self.stream = None;
+                self.stream = Some(PipeWireVideoStream::connect(fd, node_id)?);
+                self.active_output_idx = output_index;
+                return Ok(());
+            }
+        };
         self.stream = None;
         self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
         self.active_output_idx = output_index;
@@ -588,18 +625,30 @@ impl PortalRemoteDesktopInput {
         Some(sess)
     }
 
+    fn handle_notify_res(&self, op: &str, res: Result<(), ashpd::Error>) {
+        if let Err(err) = res {
+            let msg = err.to_string();
+            eprintln!("[anchor] portal {op} failed: {msg}");
+            if msg.contains("Invalid session") || msg.contains("UnknownObject") {
+                self.manager.reset_session();
+            }
+        }
+    }
+
     fn send_evdev_key(&mut self, code: u32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let _ = block_on_portal(rd.notify_keyboard_keycode(session, code as i32, state));
+        let res = block_on_portal(rd.notify_keyboard_keycode(session, code as i32, state));
+        self.handle_notify_res("NotifyKeyboardKeycode", res);
     }
 
     fn send_keysym(&mut self, sym: i32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let _ = block_on_portal(rd.notify_keyboard_keysym(session, sym, state));
+        let res = block_on_portal(rd.notify_keyboard_keysym(session, sym, state));
+        self.handle_notify_res("NotifyKeyboardKeysym", res);
     }
 }
 
@@ -637,9 +686,8 @@ impl InputBackend for PortalRemoteDesktopInput {
     fn pointer_motion(&mut self, _time: u32, dx: f64, dy: f64) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
-        if let Err(err) = block_on_portal(rd.notify_pointer_motion(session, dx, dy)) {
-            eprintln!("[anchor] portal NotifyPointerMotion failed: {err}");
-        }
+        let res = block_on_portal(rd.notify_pointer_motion(session, dx, dy));
+        self.handle_notify_res("NotifyPointerMotion", res);
     }
 
     fn pointer_motion_absolute(&mut self, _time: u32, x_norm: f64, y_norm: f64) {
@@ -666,18 +714,16 @@ impl InputBackend for PortalRemoteDesktopInput {
             .unwrap_or((self.stream_node_id, self.stream_width, self.stream_height));
         let x = x_norm.clamp(0.0, 1.0) * (w.max(1) as f64);
         let y = y_norm.clamp(0.0, 1.0) * (h.max(1) as f64);
-        if let Err(err) = block_on_portal(rd.notify_pointer_motion_absolute(session, node_id, x, y)) {
-            eprintln!("[anchor] portal NotifyPointerMotionAbsolute failed: {err}");
-        }
+        let res = block_on_portal(rd.notify_pointer_motion_absolute(session, node_id, x, y));
+        self.handle_notify_res("NotifyPointerMotionAbsolute", res);
     }
 
     fn pointer_button(&mut self, _time: u32, button: u32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        if let Err(err) = block_on_portal(rd.notify_pointer_button(session, button as i32, state)) {
-            eprintln!("[anchor] portal NotifyPointerButton failed: {err}");
-        }
+        let res = block_on_portal(rd.notify_pointer_button(session, button as i32, state));
+        self.handle_notify_res("NotifyPointerButton", res);
     }
 
     fn pointer_axis(&mut self, _time: u32, horizontal: bool, value: f64) {
