@@ -516,7 +516,7 @@ impl AnchorApp {
 }
 
 impl Render for AnchorApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let peers = self.core.peers.peers();
 
         let right = match self.route.clone() {
@@ -544,7 +544,7 @@ impl Render for AnchorApp {
             .bg(theme::ink())
             .text_color(theme::splash())
             .font_family("IBM Plex Sans")
-            .child(self.render_topbar(&peers, cx))
+            .child(self.render_topbar(&peers, window, cx))
             .child(
                 div()
                     .flex_1()

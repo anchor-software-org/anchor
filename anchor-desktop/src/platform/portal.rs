@@ -12,13 +12,17 @@
 //!   env-scrubbed `xdg-open` fallback.
 
 use std::{
+    collections::HashMap,
     env, fs,
     future::Future,
     io::Write,
     os::fd::IntoRawFd,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -39,18 +43,11 @@ use crate::anchorwayland::{
     },
 };
 
-// Dedicated lightweight single-threaded tokio runtime for synchronous trait
-// methods (`CaptureBackend`, `InputBackend`, `OutputBackend`) calling `ashpd`.
-static PORTAL_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
+// Run `ashpd` (`async-io` / `zbus`) futures synchronously from dedicated OS
+// threads (`anchor-wayland-input`, `anchor-stream-encoder`, `PortalOutputBackend`)
+// without sharing a single-threaded Tokio runtime across threads.
 fn block_on_portal<F: Future>(fut: F) -> F::Output {
-    let rt = PORTAL_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("portal tokio runtime")
-    });
-    rt.block_on(fut)
+    zbus::block_on(fut)
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +136,7 @@ pub struct PortalSessionManager {
     enable_screencast: bool,
     enable_remote_desktop: bool,
     active: Mutex<Option<Arc<ActivePortalSession>>>,
+    negotiate_lock: Mutex<()>,
 }
 
 impl PortalSessionManager {
@@ -147,6 +145,7 @@ impl PortalSessionManager {
             enable_screencast,
             enable_remote_desktop,
             active: Mutex::new(None),
+            negotiate_lock: Mutex::new(()),
         })
     }
 
@@ -171,6 +170,11 @@ impl PortalSessionManager {
     }
 
     pub fn ensure_session(&self, prefer_virtual: bool) -> Result<Arc<ActivePortalSession>, String> {
+        let _neg_guard = self
+            .negotiate_lock
+            .lock()
+            .map_err(|_| "portal negotiate mutex poisoned")?;
+
         {
             let guard = self.active.lock().map_err(|_| "portal mutex poisoned")?;
             if let Some(sess) = guard.as_ref()
@@ -183,12 +187,25 @@ impl PortalSessionManager {
         let stored = load_restore_token();
         let sess = match self.negotiate(stored.as_deref(), prefer_virtual) {
             Ok(s) => s,
-            Err(err) if is_cancelled(&err) => return Err(err),
-            Err(_) if stored.is_some() => {
-                clear_restore_token();
-                self.negotiate(None, prefer_virtual)?
+            Err(err) if is_cancelled(&err) => {
+                eprintln!("[anchor] portal ensure_session cancelled: {err}");
+                return Err(err);
             }
-            Err(err) => return Err(err),
+            Err(err) if stored.is_some() => {
+                eprintln!("[anchor] portal ensure_session with restore_token failed ({err}); retrying fresh");
+                clear_restore_token();
+                match self.negotiate(None, prefer_virtual) {
+                    Ok(s) => s,
+                    Err(err2) => {
+                        eprintln!("[anchor] portal ensure_session retry failed: {err2}");
+                        return Err(err2);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[anchor] portal ensure_session failed: {err}");
+                return Err(err);
+            }
         };
 
         let arc = Arc::new(sess);
@@ -207,10 +224,11 @@ impl PortalSessionManager {
             let source_types = if prefer_virtual {
                 SourceType::Virtual | SourceType::Monitor
             } else {
-                SourceType::Monitor | SourceType::Virtual
+                SourceType::Monitor.into()
             };
 
             if self.enable_remote_desktop {
+                eprintln!("[anchor] portal: RemoteDesktop.CreateSession");
                 let rd = RemoteDesktop::new()
                     .await
                     .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
@@ -219,6 +237,7 @@ impl PortalSessionManager {
                     .await
                     .map_err(|e| format!("RemoteDesktop.CreateSession failed: {e}"))?;
 
+                eprintln!("[anchor] portal: RemoteDesktop.SelectDevices (has_token={})", restore_token.is_some());
                 rd.select_devices(
                     &session,
                     DeviceType::Keyboard | DeviceType::Pointer,
@@ -233,23 +252,18 @@ impl PortalSessionManager {
                     let sc = Screencast::new()
                         .await
                         .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
-                    // Combined RemoteDesktop+ScreenCast sessions persist via SelectDevices only.
-                    sc.select_sources(
-                        &session,
-                        CursorMode::Embedded,
-                        source_types,
-                        true,
-                        None,
-                        PersistMode::DoNot,
-                    )
-                    .await
-                    .and_then(|r| r.response())
-                    .map_err(|e| map_portal_err("ScreenCast.SelectSources", e))?;
+                    eprintln!("[anchor] portal: ScreenCast.SelectSources (bits={})", source_types.bits());
+                    // Combined RemoteDesktop+ScreenCast sessions persist via
+                    // SelectDevices only; omit `persist_mode` and `restore_token`
+                    // completely so xdg-desktop-portal does not reject the call
+                    // with "Remote desktop sessions cannot persist".
+                    select_sources_without_persist(&sc, &session, source_types.bits()).await?;
                     Some(sc)
                 } else {
                     None
                 };
 
+                eprintln!("[anchor] portal: RemoteDesktop.Start (waiting for user approval)");
                 let selected = rd
                     .start(&session, None)
                     .await
@@ -262,10 +276,16 @@ impl PortalSessionManager {
                     save_restore_token(tok);
                 }
 
-                let streams = selected
+                let streams: Vec<PortalStreamInfo> = selected
                     .streams()
                     .map(|list| list.iter().map(PortalStreamInfo::from_stream).collect())
                     .unwrap_or_default();
+
+                eprintln!(
+                    "[anchor] portal RemoteDesktop.Start granted devices={:?}, streams={}",
+                    selected.devices(),
+                    streams.len()
+                );
 
                 Ok(ActivePortalSession {
                     kind: PortalSessionKind::RemoteDesktop { rd, sc, session },
@@ -317,6 +337,76 @@ impl PortalSessionManager {
             }
         })
     }
+}
+
+async fn select_sources_without_persist(
+    sc: &Screencast<'_>,
+    session: &Session<'_, RemoteDesktop<'_>>,
+    source_types_bits: u32,
+) -> Result<(), String> {
+    use zbus::export::futures_core::Stream;
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+    static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+    let conn = sc.connection();
+    let unique = conn
+        .unique_name()
+        .ok_or_else(|| "D-Bus connection missing unique name".to_string())?;
+    let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
+    let token = format!("anchor_ss_{}", TOKEN_SEQ.fetch_add(1, Ordering::Relaxed));
+    let expected_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
+
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.portal.Request")
+        .map_err(|e| e.to_string())?
+        .member("Response")
+        .map_err(|e| e.to_string())?
+        .path(expected_path.as_str())
+        .map_err(|e| e.to_string())?
+        .build();
+    let mut stream = zbus::MessageStream::for_match_rule(rule, conn, Some(8))
+        .await
+        .map_err(|e| format!("ScreenCast.SelectSources match rule failed: {e}"))?;
+
+    let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+    opts.insert("handle_token", Value::from(token.as_str()));
+    opts.insert("types", Value::from(source_types_bits));
+    opts.insert("multiple", Value::from(true));
+    opts.insert("cursor_mode", Value::from(2u32)); // Embedded
+
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.ScreenCast"),
+            "SelectSources",
+            &(session, opts),
+        )
+        .await
+        .map_err(|e| format!("ScreenCast.SelectSources failed: {e}"))?;
+    let actual_path: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("ScreenCast.SelectSources invalid request path: {e}"))?;
+
+    while let Some(msg) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await
+    {
+        let msg = msg.map_err(|e| format!("ScreenCast.SelectSources stream error: {e}"))?;
+        if msg.header().path().map(|p| p.as_str()) == Some(actual_path.as_str()) {
+            let (code, _): (u32, HashMap<String, OwnedValue>) = msg
+                .body()
+                .deserialize()
+                .map_err(|e| format!("ScreenCast.SelectSources bad Response: {e}"))?;
+            return match code {
+                0 => Ok(()),
+                1 => Err("user cancelled desktop portal prompt (ScreenCast.SelectSources)".into()),
+                other => Err(format!("ScreenCast.SelectSources failed with code {other}")),
+            };
+        }
+    }
+    Err("ScreenCast.SelectSources D-Bus stream closed before Response".into())
 }
 
 fn map_portal_err(op: &str, err: ashpd::Error) -> String {
@@ -398,7 +488,27 @@ impl PortalCaptureBackend {
             .get(output_index)
             .or_else(|| sess.streams.first())
             .ok_or_else(|| "portal session has no video streams".to_string())?;
-        let fd = sess.open_pipewire_fd()?;
+        let fd = match sess.open_pipewire_fd() {
+            Ok(fd) => fd,
+            Err(err) => {
+                // Cached portal session may have been closed externally; invalidate
+                // and re-negotiate once using the saved restore_token.
+                self.manager.reset_session();
+                let fresh = self.manager.ensure_session(false)?;
+                let fresh_target = fresh
+                    .streams
+                    .get(output_index)
+                    .or_else(|| fresh.streams.first())
+                    .ok_or_else(|| format!("portal reconnect had no streams (after {err})"))?;
+                let fd = fresh.open_pipewire_fd()?;
+                let node_id = fresh_target.node_id;
+                self.session = Some(fresh);
+                self.stream = None;
+                self.stream = Some(PipeWireVideoStream::connect(fd, node_id)?);
+                self.active_output_idx = output_index;
+                return Ok(());
+            }
+        };
         self.stream = None;
         self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
         self.active_output_idx = output_index;
@@ -515,18 +625,30 @@ impl PortalRemoteDesktopInput {
         Some(sess)
     }
 
+    fn handle_notify_res(&self, op: &str, res: Result<(), ashpd::Error>) {
+        if let Err(err) = res {
+            let msg = err.to_string();
+            eprintln!("[anchor] portal {op} failed: {msg}");
+            if msg.contains("Invalid session") || msg.contains("UnknownObject") {
+                self.manager.reset_session();
+            }
+        }
+    }
+
     fn send_evdev_key(&mut self, code: u32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let _ = block_on_portal(rd.notify_keyboard_keycode(session, code as i32, state));
+        let res = block_on_portal(rd.notify_keyboard_keycode(session, code as i32, state));
+        self.handle_notify_res("NotifyKeyboardKeycode", res);
     }
 
     fn send_keysym(&mut self, sym: i32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let _ = block_on_portal(rd.notify_keyboard_keysym(session, sym, state));
+        let res = block_on_portal(rd.notify_keyboard_keysym(session, sym, state));
+        self.handle_notify_res("NotifyKeyboardKeysym", res);
     }
 }
 
@@ -564,27 +686,44 @@ impl InputBackend for PortalRemoteDesktopInput {
     fn pointer_motion(&mut self, _time: u32, dx: f64, dy: f64) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
-        let _ = block_on_portal(rd.notify_pointer_motion(session, dx, dy));
+        let res = block_on_portal(rd.notify_pointer_motion(session, dx, dy));
+        self.handle_notify_res("NotifyPointerMotion", res);
     }
 
     fn pointer_motion_absolute(&mut self, _time: u32, x_norm: f64, y_norm: f64) {
+        self.pointer_motion_absolute_targeted(0, x_norm, y_norm, None);
+    }
+
+    fn pointer_motion_absolute_targeted(
+        &mut self,
+        _time: u32,
+        x_norm: f64,
+        y_norm: f64,
+        target_output_name: Option<&str>,
+    ) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
-        let x = x_norm.clamp(0.0, 1.0) * (self.stream_width.max(1) as f64);
-        let y = y_norm.clamp(0.0, 1.0) * (self.stream_height.max(1) as f64);
-        let _ = block_on_portal(rd.notify_pointer_motion_absolute(
-            session,
-            self.stream_node_id,
-            x,
-            y,
-        ));
+        let (node_id, w, h) = target_output_name
+            .and_then(|wanted| {
+                sess.streams
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, st)| st.display_name(*idx) == wanted)
+                    .map(|(_, st)| (st.node_id, st.width, st.height))
+            })
+            .unwrap_or((self.stream_node_id, self.stream_width, self.stream_height));
+        let x = x_norm.clamp(0.0, 1.0) * (w.max(1) as f64);
+        let y = y_norm.clamp(0.0, 1.0) * (h.max(1) as f64);
+        let res = block_on_portal(rd.notify_pointer_motion_absolute(session, node_id, x, y));
+        self.handle_notify_res("NotifyPointerMotionAbsolute", res);
     }
 
     fn pointer_button(&mut self, _time: u32, button: u32, pressed: bool) {
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
-        let _ = block_on_portal(rd.notify_pointer_button(session, button as i32, state));
+        let res = block_on_portal(rd.notify_pointer_button(session, button as i32, state));
+        self.handle_notify_res("NotifyPointerButton", res);
     }
 
     fn pointer_axis(&mut self, _time: u32, horizontal: bool, value: f64) {

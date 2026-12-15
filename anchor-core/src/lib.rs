@@ -47,7 +47,7 @@ pub use services::{
     MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
     RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
     SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
-    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState,
+    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState, WindowControlsMode,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 

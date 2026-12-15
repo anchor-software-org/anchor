@@ -500,6 +500,38 @@ impl AnchorApp {
                                     .flex()
                                     .flex_col()
                                     .child(list_row(
+                                        "Window buttons".into(),
+                                        "auto shows minimize/maximize/close when the compositor omits titlebars (e.g. GNOME)".into(),
+                                        Some(
+                                            div()
+                                                .flex()
+                                                .gap(px(6.0))
+                                                .children(
+                                                    [
+                                                        (anchor_core::WindowControlsMode::Auto, "Auto"),
+                                                        (anchor_core::WindowControlsMode::Always, "Always"),
+                                                        (anchor_core::WindowControlsMode::Never, "Never"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(|(mode, label)| {
+                                                        let active = s.window_controls == mode;
+                                                        let id = SharedString::from(format!("win-ctrl-{label}"));
+                                                        let btn = if active {
+                                                            primary_btn(id, label)
+                                                        } else {
+                                                            quiet_btn(id, label)
+                                                        };
+                                                        btn.on_click(cx.listener(move |this, _, _, _| {
+                                                            this.core.system.update_settings(|cfg| {
+                                                                cfg.window_controls = mode;
+                                                            });
+                                                        }))
+                                                    }),
+                                                )
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Node identity".into(),
                                         id_short,
                                         None,

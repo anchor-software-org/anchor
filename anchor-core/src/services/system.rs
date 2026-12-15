@@ -122,6 +122,18 @@ pub enum LinkPriorityPolicy {
     WifiFirst,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowControlsMode {
+    /// Show in-app minimize/maximize/close buttons automatically when the
+    /// compositor does not draw server-side titlebar decorations (e.g. GNOME Wayland).
+    #[default]
+    Auto,
+    /// Always show in-app window buttons in Anchor's top bar.
+    Always,
+    /// Never show in-app window buttons (rely on WM keybinds or system SSD).
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
@@ -134,6 +146,7 @@ pub struct DesktopSettings {
     pub usb_probe_discovery: bool,
     pub camera_auto_load: bool,
     pub bt_auto_route_audio: bool,
+    pub window_controls: WindowControlsMode,
 }
 
 impl Default for DesktopSettings {
@@ -149,6 +162,7 @@ impl Default for DesktopSettings {
             usb_probe_discovery: true,
             camera_auto_load: false,
             bt_auto_route_audio: false,
+            window_controls: WindowControlsMode::Auto,
         }
     }
 }
