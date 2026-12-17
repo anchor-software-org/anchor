@@ -149,7 +149,7 @@ impl GlobalView {
 
     fn icon_path(self) -> &'static str {
         match self {
-            GlobalView::Devices => icons::IC_ANCHOR,
+            GlobalView::Devices => icons::IC_DEVICES,
             GlobalView::DisplayTopology => icons::IC_MONITOR,
             GlobalView::Clipboard => icons::IC_CLIPBOARD,
             GlobalView::Transfers => icons::IC_FOLDER,
@@ -544,6 +544,7 @@ impl Render for AnchorApp {
             .bg(theme::ink())
             .text_color(theme::splash())
             .font_family("IBM Plex Sans")
+            .children(self.render_csd_titlebar(window))
             .child(self.render_topbar(&peers, window, cx))
             .child(
                 div()
@@ -557,5 +558,6 @@ impl Render for AnchorApp {
                 el.child(self.render_palette(&peers, cx))
             })
             .children(self.render_call_banner(cx))
+            .children(self.render_csd_resize_handles(window))
     }
 }

@@ -31,7 +31,7 @@ impl AnchorApp {
         let mut items = Vec::new();
         for p in peers {
             items.push(PaletteItem {
-                icon: icons::IC_ANCHOR,
+                icon: icons::IC_DEVICES,
                 label: p.display_name.clone(),
                 hint: connection_label(&p.connection).into(),
                 action: PaletteAction::SelectPeer(p.id),
@@ -89,6 +89,214 @@ impl AnchorApp {
     }
 
     /// Taskias-style compact 36px topbar with clean 2px bottom active indicator.
+    fn should_show_csd(&self, window: &gpui::Window) -> bool {
+        match self.core.system.state().settings.window_controls {
+            anchor_core::WindowControlsMode::Always => true,
+            anchor_core::WindowControlsMode::Never => false,
+            anchor_core::WindowControlsMode::Auto => {
+                matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+                    || matches!(
+                        &self.core.system.state().env.session,
+                        anchor_core::SessionKind::Wayland { compositor }
+                            if compositor.to_ascii_lowercase().contains("gnome")
+                    )
+            }
+        }
+    }
+
+    pub(super) fn render_csd_resize_handles(
+        &self,
+        window: &gpui::Window,
+    ) -> Vec<gpui::AnyElement> {
+        use gpui::{CursorStyle, MouseButton, ResizeEdge};
+        if !self.should_show_csd(window) {
+            return Vec::new();
+        }
+        let edge_px = px(5.0);
+        let corner_px = px(10.0);
+        vec![
+            // Top / Bottom / Left / Right edges
+            div()
+                .id("csd-resize-n")
+                .absolute()
+                .top_0()
+                .left(corner_px)
+                .right(corner_px)
+                .h(edge_px)
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Top))
+                .into_any_element(),
+            div()
+                .id("csd-resize-s")
+                .absolute()
+                .bottom_0()
+                .left(corner_px)
+                .right(corner_px)
+                .h(edge_px)
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Bottom))
+                .into_any_element(),
+            div()
+                .id("csd-resize-w")
+                .absolute()
+                .left_0()
+                .top(corner_px)
+                .bottom(corner_px)
+                .w(edge_px)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Left))
+                .into_any_element(),
+            div()
+                .id("csd-resize-e")
+                .absolute()
+                .right_0()
+                .top(corner_px)
+                .bottom(corner_px)
+                .w(edge_px)
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Right))
+                .into_any_element(),
+            // 4 corners
+            div()
+                .id("csd-resize-nw")
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(corner_px)
+                .h(corner_px)
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::TopLeft))
+                .into_any_element(),
+            div()
+                .id("csd-resize-ne")
+                .absolute()
+                .top_0()
+                .right_0()
+                .w(corner_px)
+                .h(corner_px)
+                .cursor(CursorStyle::ResizeUpRightDownLeft)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::TopRight))
+                .into_any_element(),
+            div()
+                .id("csd-resize-sw")
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .w(corner_px)
+                .h(corner_px)
+                .cursor(CursorStyle::ResizeUpRightDownLeft)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::BottomLeft))
+                .into_any_element(),
+            div()
+                .id("csd-resize-se")
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .w(corner_px)
+                .h(corner_px)
+                .cursor(CursorStyle::ResizeUpLeftDownRight)
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::BottomRight))
+                .into_any_element(),
+        ]
+    }
+
+    pub(super) fn render_csd_titlebar(
+        &self,
+        window: &gpui::Window,
+    ) -> Option<impl IntoElement> {
+        if !self.should_show_csd(window) {
+            return None;
+        }
+        Some(
+            div()
+                .w_full()
+                .h(px(30.0))
+                .px(px(12.0))
+                .bg(theme::surface())
+                .border_b_1()
+                .border_color(theme::border())
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .id("csd-drag-area")
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .on_mouse_down(gpui::MouseButton::Left, |ev, window, _| {
+                            if ev.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
+                        .child(icons::anchor_logo(14.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::rock_highlight())
+                                .child("Anchor"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("win-btn-min")
+                                .w(px(26.0))
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(13.0))
+                                .text_color(theme::rock_highlight())
+                                .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
+                                .on_click(|_, window, _| window.minimize_window())
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .id("win-btn-max")
+                                .w(px(26.0))
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(theme::rock_highlight())
+                                .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
+                                .on_click(|_, window, _| window.zoom_window())
+                                .child("□"),
+                        )
+                        .child(
+                            div()
+                                .id("win-btn-close")
+                                .w(px(26.0))
+                                .h(px(22.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(px(13.0))
+                                .text_color(theme::rock_highlight())
+                                .hover(|s| s.bg(theme::danger()).text_color(theme::splash()))
+                                .on_click(|_, window, _| window.remove_window())
+                                .child("×"),
+                        ),
+                ),
+        )
+    }
+
     pub(super) fn render_topbar(
         &self,
         peers: &[PeerSnapshot],
@@ -99,6 +307,7 @@ impl AnchorApp {
             .iter()
             .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
             .count();
+        let has_csd = self.should_show_csd(window);
 
         div()
             .h(px(36.0))
@@ -115,20 +324,22 @@ impl AnchorApp {
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icons::anchor_logo(16.0))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(13.5))
-                                    .text_color(theme::splash())
-                                    .child("Anchor"),
-                            ),
-                    )
+                    .when(!has_csd, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icons::anchor_logo(16.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.5))
+                                        .text_color(theme::splash())
+                                        .child("Anchor"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .h_full()
@@ -235,71 +446,6 @@ impl AnchorApp {
                                 cx.notify();
                             }))
                             .child("Ctrl+K"),
-                    )
-                    .when(
-                        match self.core.system.state().settings.window_controls {
-                            anchor_core::WindowControlsMode::Always => true,
-                            anchor_core::WindowControlsMode::Never => false,
-                            anchor_core::WindowControlsMode::Auto => {
-                                matches!(window.window_decorations(), gpui::Decorations::Client { .. })
-                            }
-                        },
-                        |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .pl(px(4.0))
-                                    .border_l_1()
-                                    .border_color(theme::border())
-                                    .child(
-                                        div()
-                                            .id("win-btn-min")
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(13.0))
-                                            .text_color(theme::rock_highlight())
-                                            .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
-                                            .on_click(|_, window, _| window.minimize_window())
-                                            .child("−"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("win-btn-max")
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.0))
-                                            .text_color(theme::rock_highlight())
-                                            .hover(|s| s.bg(theme::water_deep()).text_color(theme::splash()))
-                                            .on_click(|_, window, _| window.zoom_window())
-                                            .child("□"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("win-btn-close")
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(13.0))
-                                            .text_color(theme::rock_highlight())
-                                            .hover(|s| s.bg(theme::danger()).text_color(theme::splash()))
-                                            .on_click(|_, window, _| window.remove_window())
-                                            .child("×"),
-                                    ),
-                            )
-                        },
                     ),
             )
     }
