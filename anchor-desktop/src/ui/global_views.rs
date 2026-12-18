@@ -344,7 +344,11 @@ impl AnchorApp {
                                                     }
                                                     let c = this.core.clipboard.clone();
                                                     this.rt.spawn(async move {
-                                                        if let Some(text) =
+                                                        if let Some(png) =
+                                                            crate::platform::clipboard::get_local_clipboard_png()
+                                                        {
+                                                            let _ = c.send_png(png, &tgts).await;
+                                                        } else if let Some(text) =
                                                             crate::platform::clipboard::get_local_clipboard()
                                                         {
                                                             let _ = c.send_text(text, &tgts).await;
@@ -379,6 +383,7 @@ impl AnchorApp {
                                     None => "local".into(),
                                 };
                                 let text_to_send = item.text.clone();
+                                let png_to_send = item.png.clone();
                                 let send_targets = targets.clone();
                                 let send_label = if send_targets.is_empty() {
                                     "Pick target above"
@@ -386,6 +391,7 @@ impl AnchorApp {
                                     "Send"
                                 };
                                 let text_to_copy = item.text.clone();
+                                let png_to_copy = item.png.clone();
                                 list_row(
                                     item.text,
                                     origin,
@@ -401,9 +407,13 @@ impl AnchorApp {
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     let t = text_to_copy.clone();
+                                                    let p = png_to_copy.clone();
                                                     this.rt.spawn(async move {
-                                                        let _ =
-                                                            crate::platform::clipboard::set_local_clipboard(&t);
+                                                        if let Some(png) = p {
+                                                            let _ = crate::platform::clipboard::set_local_clipboard_png(&png);
+                                                        } else {
+                                                            let _ = crate::platform::clipboard::set_local_clipboard(&t);
+                                                        }
                                                     });
                                                 })),
                                             )
@@ -418,9 +428,14 @@ impl AnchorApp {
                                                     }
                                                     let c = this.core.clipboard.clone();
                                                     let t = text_to_send.clone();
+                                                    let p = png_to_send.clone();
                                                     let tgts = send_targets.clone();
                                                     this.rt.spawn(async move {
-                                                        let _ = c.send_text(t, &tgts).await;
+                                                        if let Some(png) = p {
+                                                            let _ = c.send_png(png, &tgts).await;
+                                                        } else {
+                                                            let _ = c.send_text(t, &tgts).await;
+                                                        }
                                                     });
                                                 })),
                                             )
