@@ -8,6 +8,7 @@ pub mod hyprland;
 pub mod input;
 pub mod media;
 pub mod notifications;
+pub mod output_watcher;
 pub mod portal;
 pub mod single_instance;
 pub mod sway;
