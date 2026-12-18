@@ -36,3 +36,11 @@ message ThemeCatalog {
   repeated ThemeEntry themes = 1;
   string active_theme_id = 2;
 }
+
+// Remote ring ("Find My Phone") control signal over org.anchor.device@1.
+// Desktop sends active=true to start ringing, or active=false to stop.
+// Phone sends active=false when the user dismisses the alarm or it times out.
+message DeviceRing {
+  bool active = 1;
+  string reason = 2;
+}

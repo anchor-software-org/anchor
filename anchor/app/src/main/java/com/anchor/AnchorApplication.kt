@@ -22,6 +22,7 @@ import com.anchor.plugin.ClipboardPlugin
 import com.anchor.plugin.CommandsPlugin
 import com.anchor.plugin.ExtensionsPlugin
 import com.anchor.plugin.FileTransferPlugin
+import com.anchor.plugin.FindPhonePlugin
 import com.anchor.plugin.InputPlugin
 import com.anchor.plugin.MediaPlugin
 import com.anchor.plugin.NetworkPlugin
@@ -98,6 +99,7 @@ class AnchorApplication : Application() {
             onSdkTransportStopped = {
                 fileTransferPlugin.onTransportStopped()
                 extensionsPlugin.onTransportStopped()
+                findPhonePlugin.onTransportStopped()
             },
             onSdkRecord = { event ->
                 clipboardPlugin.handleSdkRecord(event)
@@ -123,6 +125,9 @@ class AnchorApplication : Application() {
                     themeStore.applyTheme(catalog.activeThemeId)
                 }
             },
+            onSdkDeviceRing = { ring ->
+                findPhonePlugin.handleDeviceRing(ring)
+            },
         )
     }
     val cameraPlugin: CameraPlugin by lazy { CameraPlugin(broker, this, networkPlugin) }
@@ -131,6 +136,11 @@ class AnchorApplication : Application() {
     val commandsPlugin by lazy { CommandsPlugin(broker) }
     val extensionsPlugin by lazy { ExtensionsPlugin(this) }
     val fileTransferPlugin by lazy { FileTransferPlugin(broker, this) }
+    val findPhonePlugin by lazy {
+        FindPhonePlugin(this) { active, reason ->
+            networkPlugin.sendDeviceRing(active, reason)
+        }
+    }
 
     // --- Connection state (process-scoped, survives ViewModel death) ---
     private val _connectionState = MutableStateFlow(ConnectionState())
@@ -197,6 +207,7 @@ class AnchorApplication : Application() {
         commandsPlugin.start(processScope)
         extensionsPlugin.start(processScope)
         fileTransferPlugin.start(processScope)
+        findPhonePlugin.start(processScope)
 
         // Debug hook for emulator verification: `adb shell am broadcast -a com.anchor.TEST_SEND_SMS_ATTACHMENT --es hint mms_part_test_123 --es content "hello"`
         registerReceiver(

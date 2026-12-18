@@ -84,6 +84,7 @@ class NetworkPlugin(
     private val onSdkRecord: suspend (AnchorSessionEvent) -> Unit = { _ -> },
     private val onSdkStreamAccepted: suspend (org.anchor.sdk.AcceptedAnchorStream) -> Unit = { _ -> },
     private val onSdkThemeCatalog: (DeviceProtocol.ThemeCatalogData) -> Unit = { _ -> },
+    private val onSdkDeviceRing: (DeviceProtocol.Ring) -> Unit = { _ -> },
 ) : Plugin {
 
     @Volatile private var deviceCapability: AnchorCapability? = null
@@ -875,6 +876,22 @@ class NetworkPlugin(
         return true
     }
 
+    /** Send a `DeviceRing` state update (e.g. active=false when dismissed) over `org.anchor.device@1`. */
+    fun sendDeviceRing(active: Boolean, reason: String = ""): Boolean {
+        val capability = deviceCapability ?: return false
+        processScope.launch(Dispatchers.IO) {
+            runCatching {
+                capability.sendRecord(
+                    DeviceProtocol.RING_TYPE_URL,
+                    DeviceProtocol.encodeRing(active, reason),
+                )
+            }.onFailure { error ->
+                Log.d(TAG, "SDK device-ring update skipped: ${error.message}")
+            }
+        }
+        return true
+    }
+
     /**
      * There is exactly one reader for the SDK control stream. Capability
      * operations may still wait for their own acknowledgements; AnchorSession
@@ -1073,6 +1090,11 @@ class NetworkPlugin(
                 DeviceProtocol.THEME_CATALOG_TYPE_URL -> {
                     val catalog = DeviceProtocol.decodeThemeCatalog(event.payload)
                     onSdkThemeCatalog(catalog)
+                    null
+                }
+                DeviceProtocol.RING_TYPE_URL -> {
+                    val ring = DeviceProtocol.decodeRing(event.payload)
+                    onSdkDeviceRing(ring)
                     null
                 }
                 else -> null

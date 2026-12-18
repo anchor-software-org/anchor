@@ -2,7 +2,7 @@
 
 use anchor_core::DisplayMode;
 use anchor_sdk::{
-    PeerConnectionState, PeerId, PeerSnapshot, TrustState, camera, commands, files, screen,
+    PeerConnectionState, PeerId, PeerSnapshot, TrustState, camera, commands, device, files, screen,
 };
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -264,6 +264,34 @@ impl AnchorApp {
                                     cx.notify();
                                 })),
                             )
+                        },
+                    )
+                    .when(
+                        matches!(peer.connection, PeerConnectionState::Connected { .. })
+                            && (peer.endpoints.is_empty()
+                                || peer.has_capability(
+                                    device::CAPABILITY_NAME,
+                                    device::CAPABILITY_MAJOR,
+                                )),
+                        |el| {
+                            let ringing = self.core.device.is_ringing(peer_id);
+                            let btn = if ringing {
+                                primary_btn("qa-ring", "Stop Ringing")
+                            } else {
+                                quiet_btn("qa-ring", "Ring Phone")
+                            };
+                            el.child(btn.on_click(cx.listener(move |this, _, _, _| {
+                                let dev = this.core.device.clone();
+                                let next_active = !ringing;
+                                let reason = if next_active {
+                                    "Find My Phone"
+                                } else {
+                                    "Stopped from desktop"
+                                };
+                                this.rt.spawn(async move {
+                                    let _ = dev.ring_peer(peer_id, next_active, reason).await;
+                                });
+                            })))
                         },
                     ),
             )
