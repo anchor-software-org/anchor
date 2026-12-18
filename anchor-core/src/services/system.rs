@@ -146,6 +146,7 @@ pub struct DesktopSettings {
     pub usb_probe_discovery: bool,
     pub camera_auto_load: bool,
     pub bt_auto_route_audio: bool,
+    pub otp_auto_copy: bool,
     pub window_controls: WindowControlsMode,
 }
 
@@ -162,6 +163,7 @@ impl Default for DesktopSettings {
             usb_probe_discovery: true,
             camera_auto_load: false,
             bt_auto_route_audio: false,
+            otp_auto_copy: true,
             window_controls: WindowControlsMode::Auto,
         }
     }
