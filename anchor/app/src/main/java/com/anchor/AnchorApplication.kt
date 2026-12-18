@@ -96,6 +96,7 @@ class AnchorApplication : Application() {
             onSdkExtensionsReady = { capability -> extensionsPlugin.attachSdkSession(capability) },
             onSdkFilesReady = { capability -> fileTransferPlugin.attachSdkSession(capability) },
             onSdkTransportStopped = {
+                inputPlugin.onTransportStopped()
                 fileTransferPlugin.onTransportStopped()
                 extensionsPlugin.onTransportStopped()
             },

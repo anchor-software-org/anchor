@@ -9,6 +9,9 @@ import com.anchor.core.MessageBroker
 import com.anchor.core.Plugin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.anchor.sdk.AnchorCapability
 import org.anchor.sdk.AnchorSession
@@ -39,11 +42,21 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     private val sdkMotionDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val sdkControlDispatcher = Dispatchers.IO.limitedParallelism(1)
 
+    private val _isAvailable = MutableStateFlow(false)
+    /** True while a live `org.anchor.input@1` capability is attached. */
+    val isAvailable: StateFlow<Boolean> = _isAvailable.asStateFlow()
+
     override fun start(scope: CoroutineScope) { sdkScope = scope }
-    override fun stop() { sdkCapability = null }
+    override fun stop() { onTransportStopped() }
+
+    fun onTransportStopped() {
+        sdkCapability = null
+        _isAvailable.value = false
+    }
 
     fun attachSdkSession(session: AnchorSession, capability: AnchorCapability) {
         sdkCapability = capability
+        _isAvailable.value = true
         Log.i(TAG, "SDK input capability attached (session=${capability.sessionId})")
         val staleButtons = sdkPressedButtons.toList()
         if (staleButtons.isNotEmpty()) {
@@ -67,6 +80,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendMotion(dx: Float, dy: Float) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.motion")
@@ -77,6 +91,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendMotionAbsolute(x: Float, y: Float) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.motion_absolute")
@@ -87,6 +102,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendButton(button: Int = BTN_LEFT, pressed: Boolean) {
+        if (sdkCapability == null) return
         if (pressed) sdkPressedButtons.add(button)
         send(JSONObject().apply {
             put("plugin_id", "input")
@@ -98,6 +114,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendAxis(axis: Int = AXIS_VERTICAL, value: Float) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.axis")
@@ -108,6 +125,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendText(text: String) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.text")
@@ -116,6 +134,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendKey(key: String) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.key")
@@ -124,6 +143,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     fun sendKeyCombo(modifiers: List<String>, key: String) {
+        if (sdkCapability == null) return
         send(JSONObject().apply {
             put("plugin_id", "input")
             put("type", "anchor.input.key_combo")
@@ -133,6 +153,7 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
     }
 
     private fun send(json: JSONObject) {
+        val sdk = sdkCapability ?: return
         val seq = outboundSeq.incrementAndGet()
         val nowMs = SystemClock.elapsedRealtime()
         val nowNs = System.nanoTime()
@@ -153,82 +174,73 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
             Log.d(TIMING_TAG, "[input] enqueue type=$type seq=$seq")
         }
 
-        val sdk = sdkCapability
-        if (sdk != null) {
-            val operations: List<Pair<String, ByteArray>> = when (type) {
-                "anchor.input.motion" -> listOf(InputProtocol.POINTER_RELATIVE_TYPE_URL to
-                    InputProtocol.encodePointerRelative(
-                        json.optDouble("dx", 0.0).toFloat(),
-                        json.optDouble("dy", 0.0).toFloat(),
-                    ))
-                "anchor.input.motion_absolute" -> listOf(InputProtocol.POINTER_ABSOLUTE_TYPE_URL to
-                    InputProtocol.encodePointerAbsolute(
-                        (json.optDouble("x", 0.0).let { if (it <= 1.0) it * 65535 else it }).toInt(),
-                        (json.optDouble("y", 0.0).let { if (it <= 1.0) it * 65535 else it }).toInt(),
-                    ))
-                "anchor.input.button" -> listOf(InputProtocol.POINTER_BUTTON_TYPE_URL to
-                    InputProtocol.encodePointerButton(
-                        when (json.optInt("button", BTN_LEFT)) {
-                            BTN_LEFT -> InputProtocol.POINTER_BUTTON_LEFT
-                            BTN_MIDDLE -> InputProtocol.POINTER_BUTTON_MIDDLE
-                            BTN_RIGHT -> InputProtocol.POINTER_BUTTON_RIGHT
-                            BTN_BACK -> InputProtocol.POINTER_BUTTON_BACK
-                            BTN_FORWARD -> InputProtocol.POINTER_BUTTON_FORWARD
-                            else -> InputProtocol.POINTER_BUTTON_UNSPECIFIED
-                        },
-                        json.optInt("state", 0) != 0,
-                    ))
-                "anchor.input.axis" -> listOf(InputProtocol.SCROLL_TYPE_URL to
-                    InputProtocol.encodeScroll(
-                        if (json.optInt("axis", AXIS_VERTICAL) == AXIS_HORIZONTAL) json.optDouble("value", 0.0).toInt() else 0,
-                        if (json.optInt("axis", AXIS_VERTICAL) == AXIS_VERTICAL) json.optDouble("value", 0.0).toInt() else 0,
-                    ))
-                "anchor.input.text" -> listOf(InputProtocol.TEXT_TYPE_URL to InputProtocol.encodeText(json.optString("text")))
-                "anchor.input.key" -> InputProtocol.hidUsageForKey(json.optString("key"))?.let { hid ->
-                    listOf(
-                        InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(hid, true),
-                        InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(hid, false),
-                    )
+        val operations: List<Pair<String, ByteArray>> = when (type) {
+            "anchor.input.motion" -> listOf(InputProtocol.POINTER_RELATIVE_TYPE_URL to
+                InputProtocol.encodePointerRelative(
+                    json.optDouble("dx", 0.0).toFloat(),
+                    json.optDouble("dy", 0.0).toFloat(),
+                ))
+            "anchor.input.motion_absolute" -> listOf(InputProtocol.POINTER_ABSOLUTE_TYPE_URL to
+                InputProtocol.encodePointerAbsolute(
+                    (json.optDouble("x", 0.0).let { if (it <= 1.0) it * 65535 else it }).toInt(),
+                    (json.optDouble("y", 0.0).let { if (it <= 1.0) it * 65535 else it }).toInt(),
+                ))
+            "anchor.input.button" -> listOf(InputProtocol.POINTER_BUTTON_TYPE_URL to
+                InputProtocol.encodePointerButton(
+                    when (json.optInt("button", BTN_LEFT)) {
+                        BTN_LEFT -> InputProtocol.POINTER_BUTTON_LEFT
+                        BTN_MIDDLE -> InputProtocol.POINTER_BUTTON_MIDDLE
+                        BTN_RIGHT -> InputProtocol.POINTER_BUTTON_RIGHT
+                        BTN_BACK -> InputProtocol.POINTER_BUTTON_BACK
+                        BTN_FORWARD -> InputProtocol.POINTER_BUTTON_FORWARD
+                        else -> InputProtocol.POINTER_BUTTON_UNSPECIFIED
+                    },
+                    json.optInt("state", 0) != 0,
+                ))
+            "anchor.input.axis" -> listOf(InputProtocol.SCROLL_TYPE_URL to
+                InputProtocol.encodeScroll(
+                    if (json.optInt("axis", AXIS_VERTICAL) == AXIS_HORIZONTAL) json.optDouble("value", 0.0).toInt() else 0,
+                    if (json.optInt("axis", AXIS_VERTICAL) == AXIS_VERTICAL) json.optDouble("value", 0.0).toInt() else 0,
+                ))
+            "anchor.input.text" -> listOf(InputProtocol.TEXT_TYPE_URL to InputProtocol.encodeText(json.optString("text")))
+            "anchor.input.key" -> InputProtocol.hidUsageForKey(json.optString("key"))?.let { hid ->
+                listOf(
+                    InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(hid, true),
+                    InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(hid, false),
+                )
+            } ?: emptyList()
+            "anchor.input.key_combo" -> {
+                val modifiers = json.optJSONArray("modifiers")?.let { array ->
+                    (0 until array.length()).mapNotNull { InputProtocol.hidUsageForKey(array.optString(it)) }
                 } ?: emptyList()
-                "anchor.input.key_combo" -> {
-                    val modifiers = json.optJSONArray("modifiers")?.let { array ->
-                        (0 until array.length()).mapNotNull { InputProtocol.hidUsageForKey(array.optString(it)) }
-                    } ?: emptyList()
-                    val key = InputProtocol.hidUsageForKey(json.optString("key"))
-                    if (key == null) emptyList() else buildList {
-                        modifiers.forEach { add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(it, true)) }
-                        add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(key, true))
-                        add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(key, false))
-                        modifiers.asReversed().forEach { add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(it, false)) }
-                    }
+                val key = InputProtocol.hidUsageForKey(json.optString("key"))
+                if (key == null) emptyList() else buildList {
+                    modifiers.forEach { add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(it, true)) }
+                    add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(key, true))
+                    add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(key, false))
+                    modifiers.asReversed().forEach { add(InputProtocol.KEY_TYPE_URL to InputProtocol.encodeKey(it, false)) }
                 }
-                else -> emptyList()
             }
-            if (operations.isNotEmpty()) {
-                val dispatcher = if (type == "anchor.input.motion" ||
-                    type == "anchor.input.motion_absolute") {
-                    sdkMotionDispatcher
-                } else {
-                    sdkControlDispatcher
-                }
-                sdkScope?.launch(dispatcher) {
-                    runCatching {
-                        operations.forEach { (typeUrl, payload) -> sdk.sendRecord(typeUrl, payload) }
-                    }.onSuccess {
-                        Log.d(TAG, "SDK input sent type=$type operations=${operations.size}")
-                        if (type == "anchor.input.button" && json.optInt("state", 0) == 0) {
-                            sdkPressedButtons.remove(json.optInt("button", BTN_LEFT))
-                        }
-                    }.onFailure { error -> Log.w(TAG, "SDK input send failed: ${error.message}") }
-                }
-                return
+            else -> emptyList()
+        }
+        if (operations.isNotEmpty()) {
+            val dispatcher = if (type == "anchor.input.motion" ||
+                type == "anchor.input.motion_absolute") {
+                sdkMotionDispatcher
+            } else {
+                sdkControlDispatcher
+            }
+            sdkScope?.launch(dispatcher) {
+                runCatching {
+                    operations.forEach { (typeUrl, payload) -> sdk.sendRecord(typeUrl, payload) }
+                }.onSuccess {
+                    Log.d(TAG, "SDK input sent type=$type operations=${operations.size}")
+                    if (type == "anchor.input.button" && json.optInt("state", 0) == 0) {
+                        sdkPressedButtons.remove(json.optInt("button", BTN_LEFT))
+                    }
+                }.onFailure { error -> Log.w(TAG, "SDK input send failed: ${error.message}") }
             }
         }
-
-        broker.send(AnchorEvent(
-            target = AnchorTarget.Device,
-            message = AnchorMessage.Json(json.toString())
-        ))
     }
 
     private fun sdkButtonValue(button: Int): Int? = when (button) {

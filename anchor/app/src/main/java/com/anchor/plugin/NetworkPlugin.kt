@@ -21,6 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -29,6 +32,7 @@ import org.anchor.sdk.AnchorCapability
 import org.anchor.sdk.AnchorPairingSession
 import org.anchor.sdk.AnchorSession
 import org.anchor.sdk.AnchorSessionEvent
+import org.anchor.sdk.SessionPeer
 import org.anchor.sdk.ClipboardProtocol
 import org.anchor.sdk.MsQuicListener
 import org.anchor.sdk.MsQuicTransport
@@ -60,6 +64,28 @@ import java.util.concurrent.atomic.AtomicLong
 private const val TAG = "anchor"
 private const val LATENCY_PROBE_INTERVAL_MS = 2_000L
 private const val SESSION_HEARTBEAT_TIMEOUT_MS = 8_000L
+
+/** Tracks capability availability for the currently connected SDK peer. */
+class PeerCapabilityTracker {
+    private val _isInputAvailable = MutableStateFlow(false)
+    val isInputAvailable: StateFlow<Boolean> = _isInputAvailable.asStateFlow()
+
+    fun onPeerConnected(peer: SessionPeer) {
+        _isInputAvailable.value = peer.advertises(
+            InputProtocol.ENDPOINT_ID,
+            InputProtocol.CAPABILITY_NAME,
+            InputProtocol.CAPABILITY_MAJOR,
+        )
+    }
+
+    fun onInputCapabilityOpenFailed() {
+        _isInputAvailable.value = false
+    }
+
+    fun onDisconnected() {
+        _isInputAvailable.value = false
+    }
+}
 
 /** Anchor's single network client: a pinned QUIC SDK session on UDP 5027. */
 class NetworkPlugin(
@@ -108,6 +134,10 @@ class NetworkPlugin(
     private val pendingLatencyProbes = ConcurrentHashMap<Long, Long>()
     private val nextLatencyProbeNonce = AtomicLong(0)
     private val lastSessionPongMs = AtomicLong(0)
+
+    private val peerCapabilities = PeerCapabilityTracker()
+    /** True while connected to a peer that advertises and accepts `org.anchor.input@1`. */
+    val isInputAvailable: StateFlow<Boolean> = peerCapabilities.isInputAvailable
 
     val isConnected: Boolean
         get() = sdkEventJob?.isActive == true
@@ -643,6 +673,7 @@ class NetworkPlugin(
         trustedStore.updateLastSeen(desktopId)
         Log.i(TAG, "QUIC SDK session connected to $desktopId")
         Log.i(TAG, "SDK peer endpoint catalog: ${session.peer.endpoints.joinToString { endpoint -> endpoint.capabilitiesList.joinToString { it.name } }}")
+        peerCapabilities.onPeerConnected(session.peer)
 
         suspend fun tryOpenCapability(endpointId: String, name: String, major: Int): AnchorCapability? {
             if (!session.peer.advertises(endpointId, name, major)) {
@@ -721,13 +752,16 @@ class NetworkPlugin(
             onSdkNotificationsReady(session, notificationsCapability)
             Log.i(TAG, "SDK notifications capability attached (session=${notificationsCapability.sessionId})")
         }
-        tryOpenCapability(
+        val inputCapability = tryOpenCapability(
             InputProtocol.ENDPOINT_ID,
             InputProtocol.CAPABILITY_NAME,
             InputProtocol.CAPABILITY_MAJOR,
-        )?.let { inputCapability ->
+        )
+        if (inputCapability != null) {
             onSdkInputReady(session, inputCapability)
             Log.i(TAG, "SDK input capability attached (session=${inputCapability.sessionId})")
+        } else {
+            peerCapabilities.onInputCapabilityOpenFailed()
         }
         tryOpenCapability(
             MediaProtocol.ENDPOINT_ID,
@@ -792,6 +826,7 @@ class NetworkPlugin(
         sdkSessionJob = null
         isVideoTransportReady = false
         deviceCapability = null
+        peerCapabilities.onDisconnected()
         stopSdkLatencyProbe()
         sdkEventJob?.cancel()
         sdkEventJob = null
@@ -818,6 +853,7 @@ class NetworkPlugin(
         activeSession = null
         isVideoTransportReady = false
         deviceCapability = null
+        peerCapabilities.onDisconnected()
         onSdkTransportStopped()
         videoPlugin.onTransportStopped()
         broker.send(
