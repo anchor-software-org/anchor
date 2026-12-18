@@ -40,7 +40,7 @@ pub use extensions::{
     ExtensionManifest, ExtensionRecord, ExtensionsHandle, ExtensionsState, validate_manifest,
 };
 pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferRecord};
-pub use input::{InputHandle, InputState, RemoteInputEvent};
+pub use input::{InputHandle, InputState, PeerInputEvent, RemoteInputEvent};
 pub use services::{
     CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
     DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
