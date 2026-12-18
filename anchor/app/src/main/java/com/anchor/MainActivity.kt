@@ -393,7 +393,9 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
     ImmersiveMode(enabled = isFullscreen)
 
     val connectionState by viewModel.connectionState.collectAsState()
+    val isInputAvailable by viewModel.isInputAvailable.collectAsState()
     val touchInputEnabled by viewModel.touchInputOnStream.collectAsState()
+    val activeTouchInput = touchInputEnabled && isInputAvailable
     val sideboatTouchpadMode by viewModel.sideboatTouchpadMode.collectAsState()
     val streamSensitivity by viewModel.touchpadSensitivity.collectAsState()
     val hapticsEnabled by viewModel.hapticsEnabled.collectAsState()
@@ -404,7 +406,7 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
         Box(Modifier.fillMaxSize()) {
             VideoSurface(
                 videoPlugin = viewModel.videoPlugin,
-                modifier = if (touchInputEnabled) {
+                modifier = if (activeTouchInput) {
                     Modifier.fillMaxSize().streamTouchInput(
                         inputPlugin = viewModel.inputPlugin,
                         touchpadMode = sideboatTouchpadMode,
@@ -415,7 +417,7 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     Modifier.fillMaxSize()
                 },
                 isFullscreen = true,
-                onToggleFullscreen = if (touchInputEnabled) { {} } else { { isFullscreen = false } }
+                onToggleFullscreen = if (activeTouchInput) { {} } else { { isFullscreen = false } }
             )
 
             // Exit button — always visible in fullscreen
@@ -569,6 +571,7 @@ fun DrawerContent(
     onOpenPinnedExtension: (String) -> Unit = {},
 ) {
     val connectionState by viewModel.connectionState.collectAsState()
+    val isInputAvailable by viewModel.isInputAvailable.collectAsState()
     val extensions by viewModel.extensionsPlugin.extensions.collectAsState()
     val pinnedIds by viewModel.extensionsPlugin.pinnedIds.collectAsState()
     val pinnedExtensions = remember(extensions, pinnedIds) {
@@ -577,6 +580,7 @@ fun DrawerContent(
     DrawerContentLayout(
         deviceLabel = android.os.Build.MODEL,
         isConnected = connectionState.status == ConnectionStatus.CONNECTED,
+        isInputAvailable = isInputAvailable,
         host = connectionState.host,
         currentScreen = currentScreen,
         focusedExtensionId = focusedExtensionId,
@@ -591,6 +595,7 @@ fun DrawerContent(
 private fun DrawerContentLayout(
     deviceLabel: String,
     isConnected: Boolean,
+    isInputAvailable: Boolean = true,
     host: String,
     currentScreen: Screen = Screen.Main,
     focusedExtensionId: String? = null,
@@ -716,7 +721,14 @@ private fun DrawerContentLayout(
         DrawerItem(R.drawable.ic_clipboard, "Clipboard", currentScreen == Screen.Clipboard) { onNavigate(Screen.Clipboard) }
         DrawerItem(R.drawable.ic_folder, "Files", currentScreen == Screen.Files) { onNavigate(Screen.Files) }
         DrawerItem(R.drawable.ic_sailboat, "Sideboat", currentScreen == Screen.Sideboat) { onNavigate(Screen.Sideboat) }
-        DrawerItem(R.drawable.ic_mouse_pointer, "Remote Input", currentScreen == Screen.RemoteInput) { onNavigate(Screen.RemoteInput) }
+        val inputUnavailable = isConnected && !isInputAvailable
+        DrawerItem(
+            iconRes = R.drawable.ic_mouse_pointer,
+            label = "Remote Input",
+            selected = currentScreen == Screen.RemoteInput,
+            statusLabel = if (inputUnavailable) "Unavailable" else null,
+            muted = inputUnavailable,
+        ) { onNavigate(Screen.RemoteInput) }
         DrawerItem(R.drawable.ic_camera, "Camera", currentScreen == Screen.Camera) { onNavigate(Screen.Camera) }
         DrawerItem(R.drawable.ic_music, "Media", currentScreen == Screen.Media) { onNavigate(Screen.Media) }
         DrawerItem(R.drawable.ic_terminal, "Commands", currentScreen == Screen.Commands) { onNavigate(Screen.Commands) }
@@ -759,6 +771,8 @@ fun DrawerItem(
     label: String,
     selected: Boolean = false,
     badge: Int? = null,
+    statusLabel: String? = null,
+    muted: Boolean = false,
     onClick: () -> Unit
 ) {
     Row(
@@ -779,7 +793,11 @@ fun DrawerItem(
         Icon(
             painter = painterResource(iconRes),
             contentDescription = label,
-            tint = if (selected) AnchorSky else NordLight0,
+            tint = when {
+                selected -> AnchorSky
+                muted -> NordMuted
+                else -> NordLight0
+            },
             modifier = Modifier.size(18.dp)
         )
         Spacer(Modifier.width(14.dp))
@@ -787,9 +805,24 @@ fun DrawerItem(
             label,
             fontSize = 13.5.sp,
             fontWeight = FontWeight.Normal,
-            color = if (selected) NordLight2 else NordLight1,
+            color = when {
+                selected -> NordLight2
+                muted -> NordMuted
+                else -> NordLight1
+            },
             modifier = Modifier.weight(1f)
         )
+        if (statusLabel != null) {
+            Box(
+                modifier = Modifier
+                    .background(NordDark1, RectangleShape)
+                    .border(1.dp, NordDark2, RectangleShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(statusLabel, fontSize = 10.sp, fontFamily = AnchorMono, color = NordMuted)
+            }
+        }
         if (badge != null && badge > 0) {
             Box(
                 modifier = Modifier
@@ -3041,11 +3074,16 @@ fun RemoteInputScreen(viewModel: MainViewModel, onBack: () -> Unit = {}, onMenuC
             }
         }
     ) { padding ->
+        val connectionState by viewModel.connectionState.collectAsState()
+        val isConnected = connectionState.status == ConnectionStatus.CONNECTED
+        val isInputAvailable by viewModel.isInputAvailable.collectAsState()
         val sens by viewModel.touchpadSensitivity.collectAsState()
         val hapticsEnabled by viewModel.hapticsEnabled.collectAsState()
         val haptics = rememberHaptics(hapticsEnabled)
         TouchpadSurface(
             inputPlugin = viewModel.inputPlugin,
+            isConnected = isConnected,
+            isInputAvailable = isInputAvailable,
             sensitivity = sens,
             onSensitivityChange = { viewModel.setTouchpadSensitivity(it) },
             haptics = haptics,
