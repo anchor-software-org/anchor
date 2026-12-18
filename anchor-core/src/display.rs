@@ -157,7 +157,14 @@ enum Cmd {
     SetOutputs(Vec<OutputInfo>),
     UpdateMetrics {
         peer: PeerId,
+        stream_id: Option<u64>,
         metrics: Option<CaptureMetrics>,
+    },
+    StreamFailed {
+        peer: PeerId,
+        stream_id: u64,
+        output_name: String,
+        reason: String,
     },
     CreateVirtualOutput {
         width: u32,
@@ -200,6 +207,7 @@ enum Cmd {
 pub enum DisplayStreamEvent {
     Start {
         peer: PeerId,
+        stream_id: u64,
         output_name: String,
         session: anchor_sdk::Session,
         cap_session_id: u64,
@@ -297,7 +305,39 @@ impl DisplayHandle {
     }
 
     pub fn update_metrics(&self, peer: PeerId, metrics: Option<CaptureMetrics>) {
-        let _ = self.cmd_tx.try_send(Cmd::UpdateMetrics { peer, metrics });
+        let _ = self.cmd_tx.try_send(Cmd::UpdateMetrics {
+            peer,
+            stream_id: None,
+            metrics,
+        });
+    }
+
+    pub fn update_metrics_for_stream(
+        &self,
+        peer: PeerId,
+        stream_id: u64,
+        metrics: Option<CaptureMetrics>,
+    ) {
+        let _ = self.cmd_tx.try_send(Cmd::UpdateMetrics {
+            peer,
+            stream_id: Some(stream_id),
+            metrics,
+        });
+    }
+
+    pub fn report_stream_failed(
+        &self,
+        peer: PeerId,
+        stream_id: u64,
+        output_name: String,
+        reason: String,
+    ) {
+        let _ = self.cmd_tx.try_send(Cmd::StreamFailed {
+            peer,
+            stream_id,
+            output_name,
+            reason,
+        });
     }
 
     /// Bind an output (or newly created virtual display) exclusively to `peer`.
@@ -381,10 +421,12 @@ async fn run_display_actor(
     stream_tx: broadcast::Sender<DisplayStreamEvent>,
 ) {
     let ids = IdGen::new();
+    let stream_ids = IdGen::new();
     let mut sessions: HashMap<DisplaySessionId, DisplaySession> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut flow_ids: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut selected_outputs: HashMap<PeerId, String> = HashMap::new();
+    let mut active_streams: HashMap<PeerId, (SessionGen, u64)> = HashMap::new();
 
     let publish = |state: &mut DisplayState,
                    sessions: &HashMap<DisplaySessionId, DisplaySession>,
@@ -398,14 +440,79 @@ async fn run_display_actor(
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             Cmd::SetOutputs(outputs) => {
+                if state.outputs == outputs {
+                    continue;
+                }
+                let contains_output = |name: &str| {
+                    outputs.iter().any(|o| o.name == name || o.id.0 == name)
+                };
+
+                let mut affected_peers: Vec<(PeerId, Option<SessionGen>)> = Vec::new();
+                for s in sessions.values_mut() {
+                    if s.state == DisplaySessionState::Live && !contains_output(&s.output.0) {
+                        s.state = DisplaySessionState::Error("output unplugged".into());
+                        s.metrics = None;
+                        if !affected_peers.iter().any(|(p, _)| *p == s.peer) {
+                            affected_peers.push((s.peer, Some(s.session_gen)));
+                        }
+                    }
+                }
+                for (peer, out_name) in &state.remote_screen_starts {
+                    if !contains_output(out_name)
+                        && !affected_peers.iter().any(|(p, _)| p == peer)
+                    {
+                        affected_peers.push((*peer, None));
+                    }
+                }
+                for (peer, out_name) in &selected_outputs {
+                    if !contains_output(out_name)
+                        && !affected_peers.iter().any(|(p, _)| p == peer)
+                    {
+                        affected_peers.push((*peer, None));
+                    }
+                }
+                selected_outputs.retain(|_, out| contains_output(out));
+
+                let mut peers_to_notify = Vec::new();
+                for (peer, maybe_gen) in affected_peers {
+                    state.remote_screen_starts.remove(&peer);
+                    state.peer_metrics.remove(&peer);
+                    active_streams.remove(&peer);
+                    peers_to_notify.push((peer, maybe_gen));
+                }
+
                 state.outputs = outputs;
-                let _ = state_tx.send(state.clone());
+                publish(&mut state, &sessions, &state_tx);
+
+                for (peer, maybe_gen) in peers_to_notify {
+                    let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
+                    if let Ok(Some((cur_gen, session))) =
+                        peers.session_for(peer, LinkPreference::QuicOnly).await
+                        && maybe_gen.is_none_or(|g| g == cur_gen)
+                        && let Some(&cid) = open_outbound.get(&(peer, cur_gen))
+                    {
+                        send_screen_stop_and_idle(&session, cid).await;
+                    }
+                }
+
+                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
             }
-            Cmd::UpdateMetrics { peer, metrics } => {
+            Cmd::UpdateMetrics {
+                peer,
+                stream_id,
+                metrics,
+            } => {
+                if let Some(sid) = stream_id
+                    && !active_streams
+                        .get(&peer)
+                        .is_some_and(|(_, active_sid)| *active_sid == sid)
+                {
+                    continue;
+                }
                 if let Some(m) = metrics {
                     state.peer_metrics.insert(peer, m.clone());
                     for s in sessions.values_mut() {
-                        if s.peer == peer {
+                        if s.peer == peer && s.state == DisplaySessionState::Live {
                             s.metrics = Some(m.clone());
                         }
                     }
@@ -419,6 +526,41 @@ async fn run_display_actor(
                 }
                 publish(&mut state, &sessions, &state_tx);
             }
+            Cmd::StreamFailed {
+                peer,
+                stream_id,
+                output_name,
+                reason,
+            } => {
+                let Some(&(active_gen, active_sid)) = active_streams.get(&peer) else {
+                    continue;
+                };
+                if active_sid != stream_id {
+                    continue;
+                }
+                active_streams.remove(&peer);
+                state.remote_screen_starts.remove(&peer);
+                state.peer_metrics.remove(&peer);
+                let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
+                for s in sessions.values_mut() {
+                    if s.peer == peer
+                        && s.session_gen == active_gen
+                        && s.state == DisplaySessionState::Live
+                        && (output_name.is_empty() || s.output.0 == output_name)
+                    {
+                        s.state = DisplaySessionState::Error(reason.clone());
+                        s.metrics = None;
+                    }
+                }
+                if let Ok(Some((cur_gen, session))) =
+                    peers.session_for(peer, LinkPreference::QuicOnly).await
+                    && cur_gen == active_gen
+                    && let Some(&cid) = open_outbound.get(&(peer, cur_gen))
+                {
+                    send_screen_stop_and_idle(&session, cid).await;
+                }
+                publish(&mut state, &sessions, &state_tx);
+            }
             Cmd::CreateVirtualOutput {
                 width,
                 height,
@@ -428,6 +570,7 @@ async fn run_display_actor(
             } => match backend.create_virtual_output_scaled(width, height, refresh_mhz, scale) {
                 Ok(info) => {
                     state.outputs.push(info.clone());
+                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
                     let _ = state_tx.send(state.clone());
                     let _ = reply.send(Ok(info));
                 }
@@ -462,6 +605,7 @@ async fn run_display_actor(
                     continue;
                 }
 
+                let mut outputs_changed = false;
                 let output_id = match &mode {
                     DisplayMode::Mirror { output } => {
                         if !state.outputs.iter().any(|o| &o.id == output) {
@@ -478,6 +622,7 @@ async fn run_display_actor(
                         Ok(info) => {
                             let id = info.id.clone();
                             state.outputs.push(info);
+                            outputs_changed = true;
                             id
                         }
                         Err(err) => {
@@ -486,6 +631,26 @@ async fn run_display_actor(
                         }
                     },
                 };
+
+                // A peer can only display one active stream at a time: evict any prior
+                // session on this peer (and unplug its old virtual output if unused).
+                let old_ids: Vec<DisplaySessionId> = sessions
+                    .iter()
+                    .filter(|(_, s)| s.peer == peer)
+                    .map(|(sid, _)| *sid)
+                    .collect();
+                for old_id in old_ids {
+                    if let Some(old) = sessions.remove(&old_id)
+                        && matches!(old.mode, DisplayMode::Extend { .. })
+                        && old.output != output_id
+                        && !sessions.values().any(|s| s.state == DisplaySessionState::Live && s.output == old.output)
+                        && !state.remote_screen_starts.values().any(|o| *o == old.output.0)
+                    {
+                        let _ = backend.remove_virtual_output(&old.output);
+                        state.outputs.retain(|o| o.id != old.output);
+                        outputs_changed = true;
+                    }
+                }
 
                 // Open org.anchor.screen@1 over QUIC and send ScreenStart.
                 if let Ok(cid) = crate::wire::ensure_capability_open(
@@ -509,17 +674,24 @@ async fn run_display_actor(
                         .send_record(cid, screen::START_TYPE_URL, start_bytes)
                         .await;
                     if let Some(&flow_id) = flow_ids.get(&(peer, session_gen)) {
+                        let stream_id = stream_ids.next();
+                        active_streams.insert(peer, (session_gen, stream_id));
                         let _ = stream_tx.send(DisplayStreamEvent::Start {
                             peer,
+                            stream_id,
                             output_name: output_id.0.clone(),
                             session: session.clone(),
                             cap_session_id: cid,
                             flow_id,
                         });
                     }
-                    // Broadcast updated output list (if virtual output added) + Streaming status
-                    // so the phone's UI immediately reflects the PC's streaming state.
-                    send_output_list_to_peer(&session, cid, &state.outputs).await;
+                    // Broadcast updated output list (if virtual output added/evicted) + Streaming status
+                    // so connected phones immediately reflect the PC's streaming state.
+                    if outputs_changed {
+                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    } else {
+                        send_output_list_to_peer(&session, cid, &state.outputs).await;
+                    }
                     send_screen_status_to_peer(
                         &session,
                         cid,
@@ -528,24 +700,8 @@ async fn run_display_actor(
                         &output_id.0,
                     )
                     .await;
-                }
-
-                // A peer can only display one active stream at a time: evict any prior
-                // session on this peer (and unplug its old virtual output if unused).
-                let old_ids: Vec<DisplaySessionId> = sessions
-                    .iter()
-                    .filter(|(_, s)| s.peer == peer)
-                    .map(|(sid, _)| *sid)
-                    .collect();
-                for old_id in old_ids {
-                    if let Some(old) = sessions.remove(&old_id)
-                        && matches!(old.mode, DisplayMode::Extend { .. })
-                        && old.output != output_id
-                        && !sessions.values().any(|s| s.output == old.output)
-                    {
-                        let _ = backend.remove_virtual_output(&old.output);
-                        state.outputs.retain(|o| o.id != old.output);
-                    }
+                } else if outputs_changed {
+                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
                 }
 
                 let id = DisplaySessionId(ids.next());
@@ -568,31 +724,27 @@ async fn run_display_actor(
                 if let Some(removed) = sessions.remove(&id) {
                     state.remote_screen_starts.remove(&removed.peer);
                     state.peer_metrics.remove(&removed.peer);
+                    active_streams.remove(&removed.peer);
                     if let Some(&cid) = open_outbound.get(&(removed.peer, removed.session_gen))
                         && let Ok(Some((cur_gen, session))) =
                             peers.session_for(removed.peer, LinkPreference::QuicOnly).await
                         && cur_gen == removed.session_gen
                     {
-                        let stop_bytes = v2::capabilities::screen::ScreenStop {}.encode_to_vec();
-                        let _ = session
-                            .send_record(cid, screen::STOP_TYPE_URL, stop_bytes)
-                            .await;
-                        let idle_bytes = screen::encode_status(screen::ScreenStatus {
-                            state: v2::capabilities::screen::ScreenState::Stopped as i32,
-                            output_id: String::new(),
-                            width: 0,
-                            height: 0,
-                            fps: 0,
-                            bitrate_kbps: 0,
-                        });
-                        let _ = session
-                            .send_record(cid, screen::STATUS_TYPE_URL, idle_bytes)
-                            .await;
+                        send_screen_stop_and_idle(&session, cid).await;
                     }
                     let _ = stream_tx.send(DisplayStreamEvent::Stop { peer: removed.peer });
-                    if matches!(removed.mode, DisplayMode::Extend { .. }) {
+                    if matches!(removed.mode, DisplayMode::Extend { .. })
+                        && !sessions
+                            .values()
+                            .any(|s| s.state == DisplaySessionState::Live && s.output == removed.output)
+                        && !state
+                            .remote_screen_starts
+                            .values()
+                            .any(|o| *o == removed.output.0)
+                    {
                         let _ = backend.remove_virtual_output(&removed.output);
                         state.outputs.retain(|o| o.id != removed.output);
+                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
                     }
                     publish(&mut state, &sessions, &state_tx);
                     let _ = reply.send(Ok(()));
@@ -619,6 +771,11 @@ async fn run_display_actor(
                         affected_peers.push((*peer, None));
                     }
                 }
+                for (peer, start_out) in &state.remote_screen_starts {
+                    if *start_out == id.0 && !affected_peers.iter().any(|(p, _)| p == peer) {
+                        affected_peers.push((*peer, None));
+                    }
+                }
                 selected_outputs.retain(|_, out| *out != id.0);
 
                 // Stop the screencopy/encoder worker and notify every affected phone BEFORE
@@ -626,73 +783,86 @@ async fn run_display_actor(
                 for (peer, maybe_gen) in affected_peers {
                     state.remote_screen_starts.remove(&peer);
                     state.peer_metrics.remove(&peer);
+                    active_streams.remove(&peer);
                     let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
                     if let Ok(Some((cur_gen, session))) =
                         peers.session_for(peer, LinkPreference::QuicOnly).await
                         && maybe_gen.is_none_or(|g| g == cur_gen)
                         && let Some(&cid) = open_outbound.get(&(peer, cur_gen))
                     {
-                        let stop_bytes = v2::capabilities::screen::ScreenStop {}.encode_to_vec();
-                        let _ = session
-                            .send_record(cid, screen::STOP_TYPE_URL, stop_bytes)
-                            .await;
-                        let idle_bytes = screen::encode_status(screen::ScreenStatus {
-                            state: v2::capabilities::screen::ScreenState::Stopped as i32,
-                            output_id: String::new(),
-                            width: 0,
-                            height: 0,
-                            fps: 0,
-                            bitrate_kbps: 0,
-                        });
-                        let _ = session
-                            .send_record(cid, screen::STATUS_TYPE_URL, idle_bytes)
-                            .await;
+                        send_screen_stop_and_idle(&session, cid).await;
                     }
                 }
 
                 let _ = backend.remove_virtual_output(&id);
                 state.outputs.retain(|o| o.id != id);
                 // Refresh output list on every connected screen capability so phones drop the removed output.
-                for (&(peer, cur_gen), &cid) in &open_outbound {
-                    if let Ok(Some((live_gen, session))) =
-                        peers.session_for(peer, LinkPreference::QuicOnly).await
-                        && live_gen == cur_gen
-                    {
-                        let list_bytes = screen::encode_output_list(
-                            state
-                                .outputs
-                                .iter()
-                                .map(|o| screen::ScreenOutput {
-                                    output_id: o.id.0.clone(),
-                                    display_name: o.name.clone(),
-                                    width: o.width,
-                                    height: o.height,
-                                    refresh_millihz: o.refresh_mhz,
-                                })
-                                .collect(),
-                        );
-                        let _ = session
-                            .send_record(cid, screen::OUTPUT_LIST_TYPE_URL, list_bytes)
-                            .await;
-                    }
-                }
+                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
                 publish(&mut state, &sessions, &state_tx);
                 let _ = reply.send(Ok(()));
             }
             Cmd::PeerDisconnected { peer, generation } => {
                 open_outbound.remove(&(peer, generation));
                 flow_ids.remove(&(peer, generation));
-                selected_outputs.remove(&peer);
-                state.remote_screen_starts.remove(&peer);
-                let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
-                // Only mark sessions belonging to this exact (peer, generation) as Disconnected.
-                // Never retarget another peer or disrupt another peer's active display session.
+
+                let has_newer_gen = open_outbound.keys().any(|(p, g)| *p == peer && *g != generation)
+                    || active_streams
+                        .get(&peer)
+                        .is_some_and(|(g, _)| *g != generation);
+
+                if active_streams
+                    .get(&peer)
+                    .is_some_and(|(g, _)| *g == generation)
+                {
+                    active_streams.remove(&peer);
+                    let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
+                }
+
                 let mut changed = false;
-                for session in sessions.values_mut() {
-                    if session.peer == peer && session.session_gen == generation {
-                        session.state = DisplaySessionState::Disconnected;
+                if !has_newer_gen {
+                    selected_outputs.remove(&peer);
+                    if state.remote_screen_starts.remove(&peer).is_some() {
                         changed = true;
                     }
+                    if state.peer_metrics.remove(&peer).is_some() {
+                        changed = true;
+                    }
+                }
+
+                // Only mark sessions belonging to this exact (peer, generation) as Disconnected.
+                // Never retarget another peer or disrupt another peer's active display session.
+                let mut extend_outputs_to_check: Vec<OutputId> = Vec::new();
+                for session in sessions.values_mut() {
+                    if session.peer == peer && session.session_gen == generation {
+                        if session.state != DisplaySessionState::Disconnected {
+                            session.state = DisplaySessionState::Disconnected;
+                            session.metrics = None;
+                            changed = true;
+                        }
+                        if matches!(session.mode, DisplayMode::Extend { .. }) {
+                            extend_outputs_to_check.push(session.output.clone());
+                        }
+                    }
+                }
+
+                // Unplug any Extend virtual output owned by the disconnected session
+                // if no other Live session or remote_screen_starts uses it.
+                let mut outputs_changed = false;
+                for out_id in extend_outputs_to_check {
+                    let still_in_use = sessions
+                        .values()
+                        .any(|s| s.state == DisplaySessionState::Live && s.output == out_id)
+                        || state.remote_screen_starts.values().any(|o| *o == out_id.0);
+                    if !still_in_use && state.outputs.iter().any(|o| o.id == out_id) {
+                        let _ = backend.remove_virtual_output(&out_id);
+                        state.outputs.retain(|o| o.id != out_id);
+                        outputs_changed = true;
+                    }
+                }
+
+                if outputs_changed {
+                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    changed = true;
                 }
                 if changed {
                     publish(&mut state, &sessions, &state_tx);
@@ -775,8 +945,11 @@ async fn run_display_actor(
                         } else {
                             output_name
                         };
+                        let stream_id = stream_ids.next();
+                        active_streams.insert(peer, (generation, stream_id));
                         let _ = stream_tx.send(DisplayStreamEvent::Start {
                             peer,
+                            stream_id,
                             output_name: resolved,
                             session,
                             cap_session_id: cid,
@@ -806,8 +979,11 @@ async fn run_display_actor(
                             peers.session_for(peer, LinkPreference::QuicOnly).await
                             && cur_gen == generation
                         {
+                            let stream_id = stream_ids.next();
+                            active_streams.insert(peer, (generation, stream_id));
                             let _ = stream_tx.send(DisplayStreamEvent::Start {
                                 peer,
+                                stream_id,
                                 output_name: resolved.clone(),
                                 session: session.clone(),
                                 cap_session_id: cid,
@@ -837,6 +1013,7 @@ async fn run_display_actor(
                         if !resolved.is_empty() {
                             selected_outputs.insert(peer, resolved.clone());
                             let mut updated_session = false;
+                            let mut outputs_changed = false;
                             let mut to_unplug = Vec::new();
                             for s in sessions.values_mut() {
                                 if s.peer == peer && s.state == DisplaySessionState::Live {
@@ -853,16 +1030,27 @@ async fn run_display_actor(
                                 }
                             }
                             for old_out in to_unplug {
-                                if !sessions.values().any(|s| s.output == old_out) {
+                                if !sessions
+                                    .values()
+                                    .any(|s| s.state == DisplaySessionState::Live && s.output == old_out)
+                                    && !state
+                                        .remote_screen_starts
+                                        .values()
+                                        .any(|o| *o == old_out.0)
+                                {
                                     let _ = backend.remove_virtual_output(&old_out);
                                     state.outputs.retain(|o| o.id != old_out);
+                                    outputs_changed = true;
                                 }
                             }
                             if state.remote_screen_starts.contains_key(&peer) {
                                 state.remote_screen_starts.insert(peer, resolved.clone());
                                 updated_session = true;
                             }
-                            if updated_session {
+                            if outputs_changed {
+                                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                            }
+                            if updated_session || outputs_changed {
                                 publish(&mut state, &sessions, &state_tx);
                             }
                             let is_active = state.remote_screen_starts.contains_key(&peer)
@@ -878,8 +1066,11 @@ async fn run_display_actor(
                                     peers.session_for(peer, LinkPreference::QuicOnly).await
                                 && cur_gen == generation
                             {
+                                let stream_id = stream_ids.next();
+                                active_streams.insert(peer, (generation, stream_id));
                                 let _ = stream_tx.send(DisplayStreamEvent::Start {
                                     peer,
+                                    stream_id,
                                     output_name: resolved.clone(),
                                     session: session.clone(),
                                     cap_session_id: cid,
@@ -906,21 +1097,34 @@ async fn run_display_actor(
                     if type_url == screen::STOP_TYPE_URL =>
                 {
                     state.remote_screen_starts.remove(&peer);
+                    active_streams.remove(&peer);
                     // Also stop any desktop-initiated sessions targeting this peer.
                     let removed_ids: Vec<DisplaySessionId> = sessions
                         .iter()
                         .filter(|(_, s)| s.peer == peer)
                         .map(|(&id, _)| id)
                         .collect();
+                    let mut outputs_changed = false;
                     for id in removed_ids {
                         if let Some(removed) = sessions.remove(&id)
                             && matches!(removed.mode, DisplayMode::Extend { .. })
+                            && !sessions
+                                .values()
+                                .any(|s| s.state == DisplaySessionState::Live && s.output == removed.output)
+                            && !state
+                                .remote_screen_starts
+                                .values()
+                                .any(|o| *o == removed.output.0)
                         {
                             let _ = backend.remove_virtual_output(&removed.output);
                             state.outputs.retain(|o| o.id != removed.output);
+                            outputs_changed = true;
                         }
                     }
                     state.peer_metrics.remove(&peer);
+                    if outputs_changed {
+                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    }
                     publish(&mut state, &sessions, &state_tx);
                     let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
                     // Always acknowledge ScreenStop with ScreenStatus(Idle) so the
@@ -966,6 +1170,39 @@ async fn run_display_actor(
     }
 }
 
+async fn broadcast_output_list(
+    peers: &PeersHandle,
+    open_outbound: &HashMap<(PeerId, SessionGen), u64>,
+    outputs: &[OutputInfo],
+) {
+    for (&(peer, cur_gen), &cid) in open_outbound {
+        if let Ok(Some((live_gen, session))) =
+            peers.session_for(peer, LinkPreference::QuicOnly).await
+            && live_gen == cur_gen
+        {
+            send_output_list_to_peer(&session, cid, outputs).await;
+        }
+    }
+}
+
+async fn send_screen_stop_and_idle(session: &anchor_sdk::Session, cap_session_id: u64) {
+    let stop_bytes = v2::capabilities::screen::ScreenStop {}.encode_to_vec();
+    let _ = session
+        .send_record(cap_session_id, screen::STOP_TYPE_URL, stop_bytes)
+        .await;
+    let idle_bytes = screen::encode_status(screen::ScreenStatus {
+        state: v2::capabilities::screen::ScreenState::Stopped as i32,
+        output_id: String::new(),
+        width: 0,
+        height: 0,
+        fps: 0,
+        bitrate_kbps: 0,
+    });
+    let _ = session
+        .send_record(cap_session_id, screen::STATUS_TYPE_URL, idle_bytes)
+        .await;
+}
+
 async fn send_output_list_to_peer(
     session: &anchor_sdk::Session,
     cap_session_id: u64,
@@ -998,12 +1235,16 @@ async fn send_screen_status_to_peer(
     streaming: bool,
     output_name: &str,
 ) {
-    let (idx, width, height) = outputs
-        .iter()
-        .enumerate()
-        .find(|(_, o)| o.name == output_name)
-        .map(|(i, o)| (i.to_string(), o.width, o.height))
-        .unwrap_or_else(|| ("0".to_string(), 0, 0));
+    let (idx, width, height) = if streaming && !output_name.is_empty() {
+        outputs
+            .iter()
+            .enumerate()
+            .find(|(_, o)| o.name == output_name || o.id.0 == output_name)
+            .map(|(i, o)| (i.to_string(), o.width, o.height))
+            .unwrap_or_else(|| (String::new(), 0, 0))
+    } else {
+        (String::new(), 0, 0)
+    };
     let payload = screen::encode_status(screen::ScreenStatus {
         state: if streaming {
             v2::capabilities::screen::ScreenState::Streaming as i32

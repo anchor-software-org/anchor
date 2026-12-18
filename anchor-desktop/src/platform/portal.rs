@@ -74,11 +74,23 @@ impl PortalStreamInfo {
         }
     }
 
-    pub fn display_name(&self, idx: usize) -> String {
+    pub fn display_name(&self) -> String {
         if self.is_virtual {
-            format!("VIRTUAL-{}", idx + 1)
+            format!("VIRTUAL-{}", self.node_id)
         } else {
             format!("PORTAL-{}", self.node_id)
+        }
+    }
+
+    pub fn to_core_output(&self) -> CoreOutputInfo {
+        let name = self.display_name();
+        CoreOutputInfo {
+            id: OutputId(name.clone()),
+            name,
+            width: self.width,
+            height: self.height,
+            refresh_mhz: 60_000,
+            is_virtual: self.is_virtual,
         }
     }
 }
@@ -137,16 +149,23 @@ pub struct PortalSessionManager {
     enable_remote_desktop: bool,
     active: Mutex<Option<Arc<ActivePortalSession>>>,
     negotiate_lock: Mutex<()>,
+    outputs_tx: tokio::sync::watch::Sender<Vec<CoreOutputInfo>>,
 }
 
 impl PortalSessionManager {
     pub fn new(enable_screencast: bool, enable_remote_desktop: bool) -> Arc<Self> {
+        let (outputs_tx, _) = tokio::sync::watch::channel(Vec::new());
         Arc::new(Self {
             enable_screencast,
             enable_remote_desktop,
             active: Mutex::new(None),
             negotiate_lock: Mutex::new(()),
+            outputs_tx,
         })
+    }
+
+    pub fn subscribe_outputs(&self) -> tokio::sync::watch::Receiver<Vec<CoreOutputInfo>> {
+        self.outputs_tx.subscribe()
     }
 
     pub fn current_session(&self) -> Option<Arc<ActivePortalSession>> {
@@ -155,6 +174,7 @@ impl PortalSessionManager {
 
     pub fn reset_session(&self) {
         let prev = self.active.lock().ok().and_then(|mut g| g.take());
+        self.outputs_tx.send_replace(Vec::new());
         if let Some(sess) = prev {
             block_on_portal(async move {
                 match &sess.kind {
@@ -215,10 +235,13 @@ impl PortalSessionManager {
             }
         };
 
+        let core_outputs: Vec<CoreOutputInfo> =
+            sess.streams.iter().map(PortalStreamInfo::to_core_output).collect();
         let arc = Arc::new(sess);
         if let Ok(mut guard) = self.active.lock() {
             *guard = Some(arc.clone());
         }
+        self.outputs_tx.send_replace(core_outputs);
         Ok(arc)
     }
 
@@ -472,7 +495,7 @@ pub struct PortalCaptureBackend {
     manager: Arc<PortalSessionManager>,
     session: Option<Arc<ActivePortalSession>>,
     stream: Option<PipeWireVideoStream>,
-    active_output_idx: usize,
+    active_output_idx: Option<usize>,
 }
 
 impl PortalCaptureBackend {
@@ -481,7 +504,7 @@ impl PortalCaptureBackend {
             manager,
             session: None,
             stream: None,
-            active_output_idx: 0,
+            active_output_idx: None,
         }
     }
 
@@ -493,8 +516,13 @@ impl PortalCaptureBackend {
         let target = sess
             .streams
             .get(output_index)
-            .or_else(|| sess.streams.first())
-            .ok_or_else(|| "portal session has no video streams".to_string())?;
+            .ok_or_else(|| {
+                format!(
+                    "portal output index {output_index} out of range (have {} streams)",
+                    sess.streams.len()
+                )
+            })?;
+        let target_node_id = target.node_id;
         let fd = match sess.open_pipewire_fd() {
             Ok(fd) => fd,
             Err(err) => {
@@ -504,21 +532,26 @@ impl PortalCaptureBackend {
                 let fresh = self.manager.ensure_session(false)?;
                 let fresh_target = fresh
                     .streams
-                    .get(output_index)
-                    .or_else(|| fresh.streams.first())
-                    .ok_or_else(|| format!("portal reconnect had no streams (after {err})"))?;
+                    .iter()
+                    .find(|s| s.node_id == target_node_id)
+                    .or_else(|| fresh.streams.get(output_index))
+                    .ok_or_else(|| {
+                        format!(
+                            "portal reconnect did not include output index {output_index} (after {err})"
+                        )
+                    })?;
                 let fd = fresh.open_pipewire_fd()?;
                 let node_id = fresh_target.node_id;
                 self.session = Some(fresh);
                 self.stream = None;
                 self.stream = Some(PipeWireVideoStream::connect(fd, node_id)?);
-                self.active_output_idx = output_index;
+                self.active_output_idx = Some(output_index);
                 return Ok(());
             }
         };
         self.stream = None;
-        self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
-        self.active_output_idx = output_index;
+        self.stream = Some(PipeWireVideoStream::connect(fd, target_node_id)?);
+        self.active_output_idx = Some(output_index);
         Ok(())
     }
 }
@@ -540,11 +573,13 @@ impl CaptureBackend for PortalCaptureBackend {
             return Err("XDG Desktop Portal ScreenCast granted no streams".into());
         }
         self.session = Some(sess);
-        self.connect_output(0)
+        self.stream = None;
+        self.active_output_idx = None;
+        Ok(())
     }
 
     fn capture_frame(&mut self, output_index: usize) -> Result<CapturedFrame, String> {
-        if output_index != self.active_output_idx || self.stream.is_none() {
+        if self.active_output_idx != Some(output_index) || self.stream.is_none() {
             self.connect_output(output_index)?;
         }
         let frame = self
@@ -573,7 +608,7 @@ impl CaptureBackend for PortalCaptureBackend {
             .enumerate()
             .map(|(idx, st)| OutputInfo {
                 id: idx,
-                name: st.display_name(idx),
+                name: st.display_name(),
                 description: format!("Portal stream {}", st.node_id),
                 width: st.width,
                 height: st.height,
@@ -582,6 +617,12 @@ impl CaptureBackend for PortalCaptureBackend {
                 y: st.y,
             })
             .collect()
+    }
+
+    fn refresh_outputs(&mut self) {
+        if let Some(sess) = self.manager.current_session() {
+            self.session = Some(sess);
+        }
     }
 
     fn supports_zero_copy_encoding(&self) -> bool {
@@ -595,6 +636,7 @@ impl CaptureBackend for PortalCaptureBackend {
     fn shutdown(&mut self) {
         self.stream = None;
         self.session = None;
+        self.active_output_idx = None;
     }
 }
 
@@ -604,7 +646,7 @@ pub struct PortalRemoteDesktopInput {
     manager: Arc<PortalSessionManager>,
     stream_width: u32,
     stream_height: u32,
-    stream_node_id: u32,
+    stream_node_id: Option<u32>,
     outputs: Vec<OutputGeometry>,
 }
 
@@ -614,22 +656,15 @@ impl PortalRemoteDesktopInput {
             manager,
             stream_width: 1920,
             stream_height: 1080,
-            stream_node_id: 0,
+            stream_node_id: None,
             outputs: Vec::new(),
         })
     }
 
     fn active_session(&mut self) -> Option<Arc<ActivePortalSession>> {
-        let sess = self
-            .manager
+        self.manager
             .current_session()
-            .or_else(|| self.manager.ensure_session(false).ok())?;
-        if let Some(st) = sess.streams.first() {
-            self.stream_node_id = st.node_id;
-            self.stream_width = st.width;
-            self.stream_height = st.height;
-        }
-        Some(sess)
+            .or_else(|| self.manager.ensure_session(false).ok())
     }
 
     fn handle_notify_res(&self, op: &str, res: Result<(), ashpd::Error>) {
@@ -674,7 +709,7 @@ impl InputBackend for PortalRemoteDesktopInput {
 
     fn set_stream_info(
         &mut self,
-        _output_name: &str,
+        output_name: &str,
         width: u32,
         height: u32,
         _output_x: Option<i32>,
@@ -683,6 +718,13 @@ impl InputBackend for PortalRemoteDesktopInput {
         if width > 0 && height > 0 {
             self.stream_width = width;
             self.stream_height = height;
+        }
+        if let Some(sess) = self.manager.current_session()
+            && let Some(st) = sess.streams.iter().find(|s| s.display_name() == output_name)
+        {
+            self.stream_node_id = Some(st.node_id);
+            self.stream_width = st.width;
+            self.stream_height = st.height;
         }
     }
 
@@ -698,7 +740,18 @@ impl InputBackend for PortalRemoteDesktopInput {
     }
 
     fn pointer_motion_absolute(&mut self, _time: u32, x_norm: f64, y_norm: f64) {
-        self.pointer_motion_absolute_targeted(0, x_norm, y_norm, None);
+        let Some(node_id) = self.stream_node_id else {
+            return;
+        };
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let Some(st) = sess.streams.iter().find(|s| s.node_id == node_id) else {
+            return;
+        };
+        let x = x_norm.clamp(0.0, 1.0) * (st.width.max(1) as f64);
+        let y = y_norm.clamp(0.0, 1.0) * (st.height.max(1) as f64);
+        let res = block_on_portal(rd.notify_pointer_motion_absolute(session, st.node_id, x, y));
+        self.handle_notify_res("NotifyPointerMotionAbsolute", res);
     }
 
     fn pointer_motion_absolute_targeted(
@@ -708,20 +761,24 @@ impl InputBackend for PortalRemoteDesktopInput {
         y_norm: f64,
         target_output_name: Option<&str>,
     ) {
+        let Some(wanted) = target_output_name else {
+            log::warn!("PortalInput: rejecting untargeted absolute pointer motion");
+            return;
+        };
         let Some(sess) = self.active_session() else { return };
         let Some((rd, session)) = sess.remote_desktop() else { return };
-        let (node_id, w, h) = target_output_name
-            .and_then(|wanted| {
-                sess.streams
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, st)| st.display_name(*idx) == wanted)
-                    .map(|(_, st)| (st.node_id, st.width, st.height))
-            })
-            .unwrap_or((self.stream_node_id, self.stream_width, self.stream_height));
-        let x = x_norm.clamp(0.0, 1.0) * (w.max(1) as f64);
-        let y = y_norm.clamp(0.0, 1.0) * (h.max(1) as f64);
-        let res = block_on_portal(rd.notify_pointer_motion_absolute(session, node_id, x, y));
+        let Some(st) = sess.streams.iter().find(|st| st.display_name() == wanted) else {
+            log::warn!(
+                "PortalInput: rejecting absolute pointer motion for unknown stream '{wanted}'"
+            );
+            return;
+        };
+        self.stream_node_id = Some(st.node_id);
+        self.stream_width = st.width;
+        self.stream_height = st.height;
+        let x = x_norm.clamp(0.0, 1.0) * (st.width.max(1) as f64);
+        let y = y_norm.clamp(0.0, 1.0) * (st.height.max(1) as f64);
+        let res = block_on_portal(rd.notify_pointer_motion_absolute(session, st.node_id, x, y));
         self.handle_notify_res("NotifyPointerMotionAbsolute", res);
     }
 
@@ -822,18 +879,7 @@ impl OutputBackend for PortalOutputBackend {
             return sess
                 .streams
                 .iter()
-                .enumerate()
-                .map(|(idx, st)| {
-                    let name = st.display_name(idx);
-                    CoreOutputInfo {
-                        id: OutputId(name.clone()),
-                        name,
-                        width: st.width,
-                        height: st.height,
-                        refresh_mhz: 60_000,
-                        is_virtual: st.is_virtual,
-                    }
-                })
+                .map(PortalStreamInfo::to_core_output)
                 .collect();
         }
         if self.fallback_wayland {
@@ -849,14 +895,13 @@ impl OutputBackend for PortalOutputBackend {
         refresh_mhz: Option<u32>,
     ) -> Result<CoreOutputInfo, String> {
         let sess = self.manager.ensure_session(true)?;
-        let (idx, stream) = sess
+        let stream = sess
             .streams
             .iter()
-            .enumerate()
-            .find(|(_, s)| s.is_virtual)
-            .or_else(|| sess.streams.first().map(|s| (0, s)))
+            .find(|s| s.is_virtual)
+            .or_else(|| sess.streams.first())
             .ok_or_else(|| "desktop portal did not grant a virtual or physical output".to_string())?;
-        let name = stream.display_name(idx);
+        let name = stream.display_name();
         Ok(CoreOutputInfo {
             id: OutputId(name.clone()),
             name,

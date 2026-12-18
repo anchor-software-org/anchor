@@ -20,7 +20,7 @@ use anchor::{
         AppCommand, camera as v4l_camera,
         capabilities::{PlatformPlan, WindowControl},
         clipboard as wl_clipboard, discovery, display_stream, input as wl_input,
-        media as mpris_media, notifications as desktop_notifications,
+        media as mpris_media, notifications as desktop_notifications, output_watcher,
         single_instance::{self, SingleInstanceOutcome},
         tray,
     },
@@ -75,20 +75,29 @@ fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32])
 }
 
 fn main() {
-    // Enforce single-instance desktop activation BEFORE binding UDP 5027.
-    let socket_path = single_instance::default_socket_path();
-    let mut instance_guard = match single_instance::acquire_or_activate(socket_path.clone()) {
-        Ok(SingleInstanceOutcome::ActivatedExisting) => {
-            eprintln!(
-                "[anchor] activated existing instance via {}",
-                socket_path.display()
-            );
-            return;
-        }
-        Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
-        Err(err) => {
-            eprintln!("[anchor] warning: single-instance socket failed ({err}); continuing");
-            None
+    let headless = std::env::var("ANCHOR_HEADLESS")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    // Enforce single-instance desktop activation BEFORE binding UDP 5027
+    // (skipped in ANCHOR_HEADLESS=1 test mode so isolated instances can run).
+    let mut instance_guard = if headless {
+        None
+    } else {
+        let socket_path = single_instance::default_socket_path();
+        match single_instance::acquire_or_activate(socket_path.clone()) {
+            Ok(SingleInstanceOutcome::ActivatedExisting) => {
+                eprintln!(
+                    "[anchor] activated existing instance via {}",
+                    socket_path.display()
+                );
+                return;
+            }
+            Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
+            Err(err) => {
+                eprintln!("[anchor] warning: single-instance socket failed ({err}); continuing");
+                None
+            }
         }
     };
 
@@ -114,15 +123,23 @@ fn main() {
 
     let (identity, node_id) = load_or_create_identity(&config_dir);
     let local_cert_der = identity.certificate_der().expect("local cert der");
+    let local_cert_fp = identity
+        .certificate_fingerprint()
+        .expect("local cert fingerprint");
     let display_name = hostname_or_default();
+    let bind_address: std::net::SocketAddr = std::env::var("ANCHOR_BIND_ADDR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| "0.0.0.0:5027".parse().unwrap());
     let plan = PlatformPlan::detect();
     let advertised_capabilities = plan.advertised_capabilities();
     let PlatformPlan {
-        selection: _,
+        selection,
         capabilities: environment,
         output_backend,
         capture_factory,
         input_factory,
+        portal_manager,
         window_control,
     } = plan;
 
@@ -136,7 +153,7 @@ fn main() {
         AnchorCore::start_with_extensions(
             CoreConfig {
                 endpoint: EndpointConfig {
-                    bind_address: "0.0.0.0:5027".parse().unwrap(),
+                    bind_address,
                     identity,
                     session_identity: SessionIdentity {
                         node_id,
@@ -198,7 +215,7 @@ fn main() {
     let loaded_peers = anchor_core::trust_store::load_trusted_peers(&trust_path);
     if !loaded_peers.is_empty() {
         let peers_handle = core.peers.clone();
-        rt.spawn(async move {
+        rt.block_on(async move {
             for p in loaded_peers {
                 let _ = peers_handle.add_trusted_peer(p).await;
             }
@@ -339,13 +356,49 @@ fn main() {
         ));
     }
 
+    // Start live output topology watcher, display streaming, and virtual input
+    // using the backends selected by PlatformPlan.
+    output_watcher::spawn(
+        core.clone(),
+        rt_handle.clone(),
+        selection.outputs,
+        portal_manager,
+    );
+    display_stream::spawn(core.clone(), rt_handle.clone(), capture_factory);
+    wl_input::spawn(core.clone(), rt_handle.clone(), input_factory);
+
+    if let Ok(ready_path) = std::env::var("ANCHOR_READY_FILE")
+        && !ready_path.is_empty()
+    {
+        let outputs: Vec<String> = core
+            .display
+            .state()
+            .outputs
+            .into_iter()
+            .map(|o| o.name)
+            .collect();
+        let ready_json = serde_json::json!({
+            "addr": core.peers.local_addr().to_string(),
+            "node_id_hex": hex_encode(&node_id),
+            "cert_fingerprint_hex": hex_encode(&local_cert_fp),
+            "outputs": outputs,
+        });
+        let path = PathBuf::from(&ready_path);
+        let tmp = path.with_extension("tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&ready_json) {
+            let _ = fs::write(&tmp, bytes);
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+
+    if headless {
+        rt.block_on(std::future::pending::<()>());
+        return;
+    }
+
     // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy)
     // AND watch local Wayland clipboard -> auto-send to connected peers (loop-free).
     wl_clipboard::spawn_bridge(core.clone(), rt_handle.clone());
-
-    // Start display streaming + virtual input using the backends selected by PlatformPlan.
-    display_stream::spawn(core.clone(), rt_handle.clone(), capture_factory);
-    wl_input::spawn(core.clone(), rt_handle.clone(), input_factory);
     v4l_camera::spawn(core.clone(), rt_handle.clone());
     mpris_media::spawn(core.clone(), rt_handle.clone());
 
@@ -519,6 +572,15 @@ fn load_bundled_fonts(cx: &gpui::App) {
     if !fonts.is_empty() {
         let _ = cx.text_system().add_fonts(fonts);
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 fn hostname_or_default() -> String {

@@ -161,20 +161,10 @@ fn refreshed_stream_output<'a>(
     outputs: &'a HashMap<u32, OutputInfo>,
     current_name: &str,
 ) -> Option<&'a OutputInfo> {
-    outputs
-        .values()
-        .find(|output| output.name == current_name)
-        .or_else(|| outputs.iter().min_by_key(|(index, _)| *index).map(|(_, output)| output))
-}
-
-/// Mapped Sideboat input is valid only for the display currently being
-/// streamed. A stale SwiftUI update must never move a pointer on another
-/// display after the user changes the stream selection.
-fn mapped_absolute_target_is_current(
-    active_output_name: &str,
-    requested_output_name: &str,
-) -> bool {
-    !active_output_name.is_empty() && active_output_name == requested_output_name
+    if current_name.is_empty() {
+        return None;
+    }
+    outputs.values().find(|output| output.name == current_name)
 }
 
 /// Merge a capture-worker topology into the input connection's output view.
@@ -641,6 +631,23 @@ impl InputBackend for WaylandInput {
         );
     }
 
+    fn select_pointer_for_output(&mut self, output_name: &str) -> bool {
+        self.refresh_live_output_layout();
+        let Some(pointer) = self.output_virtual_pointers.get(output_name).cloned() else {
+            return false;
+        };
+        if let Some(output) = self.outputs.values().find(|o| o.name == output_name).cloned() {
+            self.stream_output_name = output.name;
+            self.stream_output_x = output.x;
+            self.stream_output_y = output.y;
+            self.stream_output_w = output.width;
+            self.stream_output_h = output.height;
+        }
+        self.virtual_pointer = pointer;
+        self.pointer_is_output_bound = true;
+        true
+    }
+
     fn pointer_motion(&mut self, time: u32, dx: f64, dy: f64) {
         self.virtual_pointer.motion(time, dx, dy);
         self.virtual_pointer.frame();
@@ -715,18 +722,11 @@ impl InputBackend for WaylandInput {
     ) {
         self.refresh_live_output_layout();
         let Some(output_name) = output_name else {
-            self.pointer_motion_absolute(time, x_norm, y_norm);
+            log::warn!("Input: rejecting untargeted absolute motion");
             return;
         };
-        if !mapped_absolute_target_is_current(&self.stream_output_name, output_name) {
-            log::warn!(
-                "Input: rejecting stale mapped motion for '{}' while streaming '{}'",
-                output_name,
-                self.stream_output_name
-            );
-            return;
-        }
-        let Some(output) = self.outputs.values().find(|output| output.name == output_name) else {
+        let Some(output) = self.outputs.values().find(|output| output.name == output_name).cloned()
+        else {
             log::warn!("Input: rejecting absolute motion for missing output '{output_name}'");
             return;
         };
@@ -749,9 +749,12 @@ impl InputBackend for WaylandInput {
         );
         // A stroke is sent as a targeted absolute motion followed by button
         // transitions. Keep the selected output's virtual pointer active so
-        // those transitions use the same Wayland device as the motion. Using
-        // `pointer` only here would move one output-bound pointer and press
-        // whichever pointer was selected by an earlier stream update.
+        // those transitions use the same Wayland device as the motion.
+        self.stream_output_name = output.name;
+        self.stream_output_x = output.x;
+        self.stream_output_y = output.y;
+        self.stream_output_w = output.width;
+        self.stream_output_h = output.height;
         self.virtual_pointer = pointer;
         self.pointer_is_output_bound = true;
         self.virtual_pointer.motion_absolute(time, x, y, output.width, output.height);
@@ -876,7 +879,10 @@ impl InputBackend for WaylandInput {
 
 impl Drop for WaylandInput {
     fn drop(&mut self) {
-        self.virtual_pointer.destroy();
+        self.generic_virtual_pointer.destroy();
+        for pointer in self.output_virtual_pointers.values() {
+            pointer.destroy();
+        }
         if let Some(vk) = &self.virtual_keyboard {
             vk.destroy();
         }
@@ -1240,22 +1246,16 @@ mod coordinate_tests {
     }
 
     #[test]
-    fn topology_refresh_preserves_name_or_uses_published_first_output() {
+    fn topology_refresh_preserves_name_and_never_falls_back_to_first_output() {
         let outputs = HashMap::from([
             (1, OutputInfo { name: "alpha".into(), ..output(100, 0, 800, 600) }),
             (0, OutputInfo { name: "zeta".into(), ..output(0, 0, 100, 100) }),
         ]);
 
         assert_eq!(refreshed_stream_output(&outputs, "alpha").unwrap().name, "alpha");
-        assert_eq!(refreshed_stream_output(&outputs, "deleted").unwrap().name, "zeta");
+        assert!(refreshed_stream_output(&outputs, "deleted").is_none());
+        assert!(refreshed_stream_output(&outputs, "").is_none());
         assert!(refreshed_stream_output(&HashMap::new(), "deleted").is_none());
-    }
-
-    #[test]
-    fn mapped_absolute_input_cannot_override_the_active_stream_output() {
-        assert!(mapped_absolute_target_is_current("HEADLESS-5", "HEADLESS-5"));
-        assert!(!mapped_absolute_target_is_current("HEADLESS-5", "DP-1"));
-        assert!(!mapped_absolute_target_is_current("", "HEADLESS-5"));
     }
 
     #[test]
@@ -2009,9 +2009,9 @@ mod coordinate_tests {
         // --- output selection / origin / stale-target ------------------
 
         /// Name lookup resolves to an output with that exact name; a miss
-        /// falls back to the lowest-keyed entry, never to a size match.
+        /// returns `None` rather than falling back to another monitor.
         #[test]
-        fn prop_refresh_keeps_name_or_deterministic_fallback(
+        fn prop_refresh_keeps_name_and_never_falls_back(
             outputs in arb_output_map(),
             index in any::<usize>(),
             query in arb_name(),
@@ -2028,13 +2028,7 @@ mod coordinate_tests {
                     query.as_str()
                 );
             } else {
-                let expected =
-                    outputs.iter().min_by_key(|(k, _)| *k).map(|(_, o)| o.name.clone());
-                match (&expected, refreshed_stream_output(&outputs, &query)) {
-                    (Some(expected), Some(found)) => prop_assert_eq!(&found.name, expected),
-                    (None, None) => {}
-                    _ => prop_assert!(false, "fallback mismatch"),
-                }
+                prop_assert!(refreshed_stream_output(&outputs, &query).is_none());
             }
         }
 
@@ -2056,18 +2050,6 @@ mod coordinate_tests {
             } else {
                 prop_assert_eq!((x, y), (0, 0));
             }
-        }
-
-        /// Mapped input is accepted only for the exact, non-empty active name.
-        #[test]
-        fn prop_stale_target_rejected_unless_exact_nonempty_match(
-            active in ".*",
-            requested in ".*",
-        ) {
-            prop_assert_eq!(
-                mapped_absolute_target_is_current(&active, &requested),
-                !active.is_empty() && active == requested
-            );
         }
 
         // --- end-to-end targeting --------------------------------------

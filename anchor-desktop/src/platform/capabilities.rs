@@ -470,6 +470,7 @@ pub struct PlatformPlan {
     pub output_backend: Box<dyn OutputBackend>,
     pub capture_factory: Option<CaptureFactory>,
     pub input_factory: Option<InputFactory>,
+    pub portal_manager: Option<Arc<PortalSessionManager>>,
     pub window_control: WindowControl,
 }
 
@@ -537,6 +538,7 @@ impl PlatformPlan {
             output_backend,
             capture_factory,
             input_factory,
+            portal_manager,
             window_control,
         }
     }

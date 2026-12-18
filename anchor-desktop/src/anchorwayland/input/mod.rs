@@ -45,6 +45,12 @@ pub trait InputBackend {
     /// Replace the compositor topology used for absolute-pointer mapping.
     fn set_output_layout(&mut self, outputs: &[OutputGeometry]);
 
+    /// Select the output-bound virtual pointer for `output_name`, if available.
+    /// Returns `true` when an output-bound pointer was selected.
+    fn select_pointer_for_output(&mut self, _output_name: &str) -> bool {
+        false
+    }
+
     fn pointer_motion(&mut self, time: u32, dx: f64, dy: f64);
     fn pointer_motion_absolute(&mut self, time: u32, x_norm: f64, y_norm: f64);
     /// Route a mapped absolute point to the named output. The default retains
