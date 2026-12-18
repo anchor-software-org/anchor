@@ -539,6 +539,25 @@ impl AnchorApp {
                         .flex_col()
                         .children(notifs.into_iter().take(12).map(|n| {
                             let nid = n.id;
+                            let is_replying = self
+                                .notif_reply_target
+                                .as_ref()
+                                .is_some_and(|(target_id, _, _)| *target_id == nid);
+                            let reply_placeholder = self
+                                .notif_reply_target
+                                .as_ref()
+                                .filter(|(target_id, _, _)| *target_id == nid)
+                                .map(|(_, _, ph)| {
+                                    if ph.is_empty() {
+                                        "Write a reply…".to_string()
+                                    } else {
+                                        ph.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "Write a reply…".to_string());
+                            let otp_code = n.otp_code.clone();
+                            let actions = n.actions.clone();
+                            let last_action_error = n.last_action_error.clone();
                             let icon_el =
                                 icons::cached_notification_icon(&n.app_icon_png).map(|img_data| {
                                     use gpui::StyledImage;
@@ -556,72 +575,269 @@ impl AnchorApp {
                                 .border_b_1()
                                 .border_color(theme::border())
                                 .flex()
-                                .items_center()
-                                .gap(px(10.0))
+                                .flex_col()
+                                .gap(px(6.0))
                                 .hover(|s| s.bg(theme::surface()))
-                                .children(icon_el)
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::splash())
-                                                .child(if n.title.is_empty() {
-                                                    n.app_name.clone()
-                                                } else {
-                                                    n.title
-                                                }),
-                                        )
-                                        .when(!n.body.is_empty(), |el| {
-                                            let body = if n.body.chars().count() > 140 {
-                                                let truncated: String =
-                                                    n.body.chars().take(140).collect();
-                                                format!("{truncated}…")
-                                            } else {
-                                                n.body
-                                            };
-                                            el.child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme::rock_highlight())
-                                                    .child(body),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
                                         .flex()
                                         .items_center()
                                         .gap(px(10.0))
-                                        .when(!n.app_name.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme::rock())
-                                                    .child(n.app_name),
-                                            )
-                                        })
+                                        .children(icon_el)
                                         .child(
-                                            quiet_btn(
-                                                SharedString::from(format!("ov-notif-del-{nid}")),
-                                                "×",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.core.notifications.dismiss(nid);
-                                                cx.notify();
-                                            })),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::splash())
+                                                        .child(if n.title.is_empty() {
+                                                            n.app_name.clone()
+                                                        } else {
+                                                            n.title
+                                                        }),
+                                                )
+                                                .when(!n.body.is_empty(), |el| {
+                                                    let body = if n.body.chars().count() > 140 {
+                                                        let truncated: String =
+                                                            n.body.chars().take(140).collect();
+                                                        format!("{truncated}…")
+                                                    } else {
+                                                        n.body
+                                                    };
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme::rock_highlight())
+                                                            .child(body),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(10.0))
+                                                .when(!n.app_name.is_empty(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme::rock())
+                                                            .child(n.app_name),
+                                                    )
+                                                })
+                                                .child(
+                                                    quiet_btn(
+                                                        SharedString::from(format!(
+                                                            "ov-notif-del-{nid}"
+                                                        )),
+                                                        "×",
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if this
+                                                                .notif_reply_target
+                                                                .as_ref()
+                                                                .is_some_and(|(id, _, _)| *id == nid)
+                                                            {
+                                                                this.notif_reply_target = None;
+                                                                this.notif_reply_draft.clear();
+                                                                if this.active_input
+                                                                    == ActiveInput::NotifReply(nid)
+                                                                {
+                                                                    this.active_input =
+                                                                        ActiveInput::None;
+                                                                }
+                                                            }
+                                                            let notifs =
+                                                                this.core.notifications.clone();
+                                                            this.rt.spawn(async move {
+                                                                let _ =
+                                                                    notifs.dismiss_remote(nid).await;
+                                                            });
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                ),
                                         ),
                                 )
+                                .when(otp_code.is_some() || !actions.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(otp_code, |row, code| {
+                                                let copy_label = format!("Copy {code}");
+                                                row.child(
+                                                    primary_btn(
+                                                        SharedString::from(format!(
+                                                            "ov-notif-otp-{nid}"
+                                                        )),
+                                                        &copy_label,
+                                                    )
+                                                    .h(px(24.0))
+                                                    .px(px(9.0))
+                                                    .text_size(px(11.5))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(
+                                                                    code.clone(),
+                                                                ),
+                                                            );
+                                                            let _ = crate::platform::clipboard::set_local_clipboard(&code);
+                                                            this.core.system.push_log(
+                                                                "copied verification code to clipboard",
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                                )
+                                            })
+                                            .children(actions.into_iter().enumerate().map(
+                                                |(idx, act)| {
+                                                    let act_id = act.id.clone();
+                                                    let placeholder = act.reply_placeholder.clone();
+                                                    let supports_reply = act.supports_reply;
+                                                    quiet_btn(
+                                                        SharedString::from(format!(
+                                                            "ov-notif-act-{nid}-{idx}"
+                                                        )),
+                                                        &act.label,
+                                                    )
+                                                    .h(px(24.0))
+                                                    .px(px(9.0))
+                                                    .text_size(px(11.5))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if supports_reply {
+                                                                this.notif_reply_target = Some((
+                                                                    nid,
+                                                                    act_id.clone(),
+                                                                    placeholder.clone(),
+                                                                ));
+                                                                this.notif_reply_draft.clear();
+                                                                this.active_input =
+                                                                    ActiveInput::NotifReply(nid);
+                                                                this.focus_handle.focus(window);
+                                                                cx.notify();
+                                                            } else {
+                                                                let notifs =
+                                                                    this.core.notifications.clone();
+                                                                let system =
+                                                                    this.core.system.clone();
+                                                                let aid = act_id.clone();
+                                                                this.rt.spawn(async move {
+                                                                    if let Err(err) = notifs
+                                                                        .invoke_action(nid, aid)
+                                                                        .await
+                                                                    {
+                                                                        system.push_log(format!(
+                                                                            "notification action failed: {err}"
+                                                                        ));
+                                                                    }
+                                                                });
+                                                            }
+                                                        },
+                                                    ))
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when(is_replying, |el| {
+                                    let focused =
+                                        self.active_input == ActiveInput::NotifReply(nid);
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text_input_box(
+                                                    SharedString::from(format!(
+                                                        "ov-notif-reply-in-{nid}"
+                                                    )),
+                                                    &self.notif_reply_draft,
+                                                    &reply_placeholder,
+                                                    focused,
+                                                    false,
+                                                )
+                                                .flex_1()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this,
+                                                              ev: &MouseDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            this.active_input =
+                                                                ActiveInput::NotifReply(nid);
+                                                            this.notif_reply_draft
+                                                                .handle_mouse_down(ev);
+                                                            this.focus_handle.focus(window);
+                                                            cx.notify();
+                                                        },
+                                                    ),
+                                                )
+                                                .on_mouse_move(cx.listener(
+                                                    move |this, ev: &MouseMoveEvent, _, cx| {
+                                                        if this.active_input
+                                                            == ActiveInput::NotifReply(nid)
+                                                            && this
+                                                                .notif_reply_draft
+                                                                .handle_mouse_move(ev)
+                                                        {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                primary_btn(
+                                                    SharedString::from(format!(
+                                                        "ov-notif-reply-send-{nid}"
+                                                    )),
+                                                    "Send",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_notif_reply(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                quiet_btn(
+                                                    SharedString::from(format!(
+                                                        "ov-notif-reply-cancel-{nid}"
+                                                    )),
+                                                    "Cancel",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.notif_reply_target = None;
+                                                    this.notif_reply_draft.clear();
+                                                    this.active_input = ActiveInput::None;
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    )
+                                })
+                                .when_some(last_action_error, |el, err| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::danger())
+                                            .child(format!("Action failed: {err}")),
+                                    )
+                                })
                         })),
                 )
             })

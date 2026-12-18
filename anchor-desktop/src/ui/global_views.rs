@@ -741,6 +741,25 @@ impl AnchorApp {
                                     .flex()
                                     .flex_col()
                                     .child(list_row(
+                                        "Auto-copy verification codes (OTP)".into(),
+                                        "Copy incoming 2FA/OTP codes from phone notifications to clipboard".into(),
+                                        Some(
+                                            toggle_pill("set-otp-auto-copy", s.otp_auto_copy)
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    let next = !this
+                                                        .core
+                                                        .system
+                                                        .state()
+                                                        .settings
+                                                        .otp_auto_copy;
+                                                    this.core.system.update_settings(|st| {
+                                                        st.otp_auto_copy = next;
+                                                    });
+                                                }))
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Auto-route phone audio to PC".into(),
                                         "Route Bluetooth calls & media audio to PC automatically".into(),
                                         Some(

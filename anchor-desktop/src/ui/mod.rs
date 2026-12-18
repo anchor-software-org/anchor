@@ -171,6 +171,7 @@ enum ActiveInput {
     CmdShell,
     VirtualWidth,
     VirtualHeight,
+    NotifReply(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +214,8 @@ pub struct AnchorApp {
     cmd_name_draft: TextFieldState,
     cmd_shell_draft: TextFieldState,
     cmd_detach_draft: bool,
+    notif_reply_target: Option<(u64, String, String)>,
+    notif_reply_draft: TextFieldState,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
     themes_panel: gpui::Entity<themes_view::ThemesPanel>,
 }
@@ -308,6 +311,8 @@ impl AnchorApp {
             cmd_name_draft: TextFieldState::default(),
             cmd_shell_draft: TextFieldState::default(),
             cmd_detach_draft: false,
+            notif_reply_target: None,
+            notif_reply_draft: TextFieldState::default(),
             messages_panel,
             themes_panel,
         }
@@ -365,6 +370,29 @@ impl AnchorApp {
         self.rt.spawn(async move {
             commands.upsert(cmd).await;
             system.push_log(format!("saved command '{name}'"));
+        });
+        cx.notify();
+    }
+
+    fn submit_notif_reply(&mut self, cx: &mut Context<Self>) {
+        let reply_text = self.notif_reply_draft.text().trim().to_string();
+        if reply_text.is_empty() {
+            return;
+        }
+        let Some((local_id, action_id, _)) = self.notif_reply_target.take() else {
+            return;
+        };
+        self.notif_reply_draft.clear();
+        self.active_input = ActiveInput::None;
+        let notifications = self.core.notifications.clone();
+        let system = self.core.system.clone();
+        self.rt.spawn(async move {
+            if let Err(err) = notifications
+                .reply_to_notification(local_id, action_id, reply_text)
+                .await
+            {
+                system.push_log(format!("notification reply failed: {err}"));
+            }
         });
         cx.notify();
     }
@@ -432,6 +460,13 @@ impl AnchorApp {
                             ..Default::default()
                         },
                     ),
+                    ActiveInput::NotifReply(_) => (
+                        &mut self.notif_reply_draft,
+                        TextFieldOpts {
+                            max_chars: Some(1024),
+                            ..Default::default()
+                        },
+                    ),
                     ActiveInput::None => unreachable!(),
                 };
                 match field.handle_key_down(event, cx, opts) {
@@ -439,6 +474,10 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Escape => {
                         if target == ActiveInput::LogSearch {
                             self.log_search.clear();
+                        } else if matches!(target, ActiveInput::NotifReply(_)) {
+                            self.notif_reply_target = None;
+                            self.notif_reply_draft.clear();
+                            self.active_input = ActiveInput::None;
                         } else {
                             self.active_input = ActiveInput::None;
                         }
@@ -461,6 +500,8 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Submit => {
                         if matches!(target, ActiveInput::CmdName | ActiveInput::CmdShell) {
                             self.submit_new_command(cx);
+                        } else if matches!(target, ActiveInput::NotifReply(_)) {
+                            self.submit_notif_reply(cx);
                         }
                     }
                     TextFieldKeyOutcome::Ignored => {}
