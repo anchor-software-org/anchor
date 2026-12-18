@@ -231,6 +231,7 @@ impl AnchorApp {
         let mut media_watch = core.media.watch();
         let mut commands_watch = core.commands.watch();
         let mut themes_watch = core.themes.watch();
+        let mut device_watch = core.device.watch();
         let mut bluetooth_watch = core.bluetooth.watch();
         let mut extensions_watch = core.extensions.watch();
 
@@ -257,6 +258,7 @@ impl AnchorApp {
                     res = media_watch.changed() => { if res.is_err() { break; } None },
                     res = commands_watch.changed() => { if res.is_err() { break; } None },
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
+                    res = device_watch.changed() => { if res.is_err() { break; } None },
                     res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
                     res = extensions_watch.changed() => { if res.is_err() { break; } None },
                 };

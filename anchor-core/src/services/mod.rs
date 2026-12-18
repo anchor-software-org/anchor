@@ -5,10 +5,12 @@
 //! - `NotificationsHandle` (tagged with `source_peer: PeerId`)
 //! - `MediaHandle` (`MediaTarget::Local` or `MediaTarget::Peer(PeerId)`)
 //! - `ThemesHandle` (theme catalog sync over `org.anchor.device@1`)
+//! - `DeviceHandle` (Find My Phone / remote ring over `org.anchor.device@1`)
 //! - `SystemHandle` (environment capabilities & structured log ring)
 
 pub mod camera;
 pub mod commands;
+pub mod device;
 pub mod media;
 pub mod notifications;
 pub mod sms;
@@ -19,6 +21,7 @@ pub use camera::{CameraHandle, CameraState};
 pub use commands::{
     CommandError, CommandsHandle, CommandsState, RemoteCommandRun, RunningCommand, SavedCommand,
 };
+pub use device::{DeviceHandle, DeviceState};
 pub use media::{MediaHandle, MediaState, MediaTarget, MediaTrack};
 pub use notifications::{NotificationItem, NotificationsHandle};
 pub use sms::{

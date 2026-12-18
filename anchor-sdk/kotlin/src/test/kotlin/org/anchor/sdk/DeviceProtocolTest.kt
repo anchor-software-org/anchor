@@ -25,9 +25,26 @@ class DeviceProtocolTest {
         assertEquals(3120, state.displayHeight)
         assertEquals(DeviceProtocol.CAPABILITY_NAME, DeviceProtocol.advertisement().name)
         assertEquals(
-            listOf(DeviceProtocol.STATE_TYPE_URL, DeviceProtocol.THEME_CATALOG_TYPE_URL),
+            listOf(
+                DeviceProtocol.STATE_TYPE_URL,
+                DeviceProtocol.THEME_CATALOG_TYPE_URL,
+                DeviceProtocol.RING_TYPE_URL,
+            ),
             DeviceProtocol.advertisement().recordTypeUrlsList,
         )
+    }
+
+    @Test
+    fun deviceRingRoundTrips() {
+        val startBytes = DeviceProtocol.encodeRing(active = true, reason = "Find My Phone")
+        val start = DeviceProtocol.decodeRing(startBytes)
+        assertTrue(start.active)
+        assertEquals("Find My Phone", start.reason)
+
+        val stopBytes = DeviceProtocol.encodeRing(active = false, reason = "found")
+        val stop = DeviceProtocol.decodeRing(stopBytes)
+        assertEquals(false, stop.active)
+        assertEquals("found", stop.reason)
     }
 
     @Test

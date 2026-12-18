@@ -1,6 +1,6 @@
 //! Application chrome: topbar, sidebar, pairing/call banners, and command palette.
 
-use anchor_sdk::{PeerConnectionState, PeerId, PeerSnapshot, TrustState};
+use anchor_sdk::{PeerConnectionState, PeerId, PeerSnapshot, TrustState, device};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
@@ -23,6 +23,7 @@ pub(super) struct PaletteItem {
 pub(super) enum PaletteAction {
     OpenGlobal(GlobalView),
     SelectPeer(PeerId),
+    RingPeer { id: PeerId, active: bool },
     ClearClipboard,
 }
 
@@ -36,6 +37,25 @@ impl AnchorApp {
                 hint: connection_label(&p.connection).into(),
                 action: PaletteAction::SelectPeer(p.id),
             });
+            if matches!(p.connection, PeerConnectionState::Connected { .. })
+                && (p.endpoints.is_empty()
+                    || p.has_capability(device::CAPABILITY_NAME, device::CAPABILITY_MAJOR))
+            {
+                let ringing = self.core.device.is_ringing(p.id);
+                items.push(PaletteItem {
+                    icon: icons::IC_BELL,
+                    label: if ringing {
+                        format!("Stop ringing {}", p.display_name)
+                    } else {
+                        format!("Ring {}", p.display_name)
+                    },
+                    hint: "find my phone".into(),
+                    action: PaletteAction::RingPeer {
+                        id: p.id,
+                        active: !ringing,
+                    },
+                });
+            }
         }
         for view in GlobalView::ALL {
             items.push(PaletteItem {
@@ -76,6 +96,17 @@ impl AnchorApp {
                 if let Some(peer) = peers.iter().find(|p| p.id == id) {
                     self.select_peer(peer, cx);
                 }
+            }
+            PaletteAction::RingPeer { id, active } => {
+                let dev = self.core.device.clone();
+                let reason = if active {
+                    "Find My Phone"
+                } else {
+                    "Stopped from desktop"
+                };
+                self.rt.spawn(async move {
+                    let _ = dev.ring_peer(id, active, reason).await;
+                });
             }
             PaletteAction::ClearClipboard => {
                 let clip = self.core.clipboard.clone();

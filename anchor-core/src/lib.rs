@@ -43,11 +43,12 @@ pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferR
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
     CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
-    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
-    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
-    RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
-    SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
-    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState, WindowControlsMode,
+    DesktopSettings, DeviceHandle, DeviceState, EnvironmentCapabilities, LinkPriorityPolicy,
+    MediaHandle, MediaState, MediaTarget, MediaTrack, NotificationItem, NotificationsHandle,
+    PendingSms, RemoteCommandRun, RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind,
+    SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages,
+    SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState,
+    WindowControlsMode,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -66,6 +67,7 @@ pub struct AnchorCore {
     pub media: MediaHandle,
     pub commands: CommandsHandle,
     pub themes: ThemesHandle,
+    pub device: DeviceHandle,
     pub bluetooth: BluetoothHandle,
     pub extensions: ExtensionsHandle,
     pub system: SystemHandle,
@@ -254,6 +256,7 @@ impl AnchorCore {
         let media = MediaHandle::spawn(peers.clone());
         let commands = CommandsHandle::spawn(peers.clone());
         let themes = ThemesHandle::spawn(peers.clone());
+        let device = DeviceHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
         let system = SystemHandle::new(environment);
         let extensions = match extensions_paths {
@@ -402,10 +405,20 @@ impl AnchorCore {
             media,
             commands,
             themes,
+            device,
             bluetooth,
             extensions,
             system,
         }
+    }
+
+    pub async fn ring_peer(
+        &self,
+        peer: anchor_sdk::PeerId,
+        active: bool,
+        reason: impl Into<String>,
+    ) -> Result<(), String> {
+        self.device.ring_peer(peer, active, reason).await
     }
 
     pub async fn shutdown(&self) {
