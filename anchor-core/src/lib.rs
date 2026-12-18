@@ -24,7 +24,7 @@ pub use bluetooth::{
     ActiveCallInfo, BluetoothAdapterStatus, BluetoothBackend, BluetoothDeviceInfo, BluetoothHandle,
     BluetoothState, CallAudioProbe, CallAudioState, CallPhase, NoopBluetoothBackend,
     UUID_A2DP_SINK, UUID_A2DP_SOURCE, UUID_HFP_AG, UUID_HFP_HF, format_mac, load_peer_bindings,
-    parse_mac, save_peer_bindings,
+    parse_mac, sanitize_phone_number, save_peer_bindings,
 };
 pub use capabilities::{
     BoxFuture, CapabilityContext, CapabilityProvider, CapabilityRegistry, RegistryError,

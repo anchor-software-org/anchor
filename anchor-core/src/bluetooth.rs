@@ -252,6 +252,7 @@ enum BtCmd {
         action: calls::CallCommandAction,
         muted: bool,
         audio_on_pc: bool,
+        phone_number: String,
         reply: oneshot::Sender<Result<(), String>>,
     },
     StartPairing {
@@ -652,6 +653,7 @@ impl BluetoothHandle {
                         action,
                         muted,
                         audio_on_pc,
+                        phone_number,
                         reply,
                     } => {
                         let send_res = async {
@@ -680,6 +682,7 @@ impl BluetoothHandle {
                                 action: action as i32,
                                 muted,
                                 audio_on_pc,
+                                phone_number,
                             });
                             session
                                 .send_record(cid, calls::COMMAND_TYPE_URL, payload)
@@ -926,11 +929,65 @@ impl BluetoothHandle {
                 action,
                 muted,
                 audio_on_pc,
+                phone_number: String::new(),
                 reply: tx,
             })
             .await
             .map_err(|_| "bluetooth actor closed".to_string())?;
         rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    /// Place an outgoing call on `peer` to `phone_number` via `org.anchor.calls@1`.
+    pub async fn dial_call(
+        &self,
+        peer: PeerId,
+        phone_number: impl Into<String>,
+    ) -> Result<(), String> {
+        let sanitized = sanitize_phone_number(&phone_number.into())?;
+        let bt_state = self.state();
+        let audio_on_pc = bt_state.auto_route_audio
+            && bt_state.device_for_peer(peer).is_some_and(|d| d.connected);
+        if audio_on_pc {
+            let _ = self.set_call_audio_route(peer, true).await;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(BtCmd::SendCallCommand {
+                peer,
+                call_id: String::new(),
+                action: calls::CallCommandAction::Dial,
+                muted: false,
+                audio_on_pc,
+                phone_number: sanitized,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "bluetooth actor closed".to_string())?;
+        rx.await.map_err(|_| "bluetooth actor closed".to_string())?
+    }
+
+    /// End an active or ringing call on `peer` via `org.anchor.calls@1`.
+    pub async fn end_call(
+        &self,
+        peer: PeerId,
+        call_id: Option<String>,
+    ) -> Result<(), String> {
+        let resolved_call_id = call_id.unwrap_or_else(|| {
+            self.state()
+                .call_audio
+                .active_call
+                .filter(|c| c.peer == peer)
+                .map(|c| c.call_id)
+                .unwrap_or_default()
+        });
+        self.send_call_command(
+            peer,
+            resolved_call_id,
+            calls::CallCommandAction::Hangup,
+            false,
+            false,
+        )
+        .await
     }
 
     pub async fn start_bluetooth_pairing(
@@ -965,6 +1022,22 @@ impl BluetoothHandle {
     pub async fn clear_error(&self) {
         let _ = self.cmd_tx.send(BtCmd::ClearError).await;
     }
+}
+
+/// Validate and sanitize a dialable phone number before sending a `Dial` command.
+pub fn sanitize_phone_number(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("phone number cannot be empty".to_string());
+    }
+    let valid_chars = trimmed.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(c, '+' | '*' | '#' | '-' | '(' | ')' | '.' | ',' | ';' | ' ')
+    });
+    if !valid_chars || !trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return Err("enter a valid phone number".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Load persisted `PeerId -> Bluetooth MAC` bindings from disk (line format: `<hex64>=AA:BB:CC:DD:EE:FF`).

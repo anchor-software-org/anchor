@@ -55,5 +55,21 @@ class CallsProtocolTest {
         assertEquals(CallCommandAction.CALL_COMMAND_ACTION_SET_AUDIO_ROUTE, decoded.action)
         assertTrue(decoded.muted)
         assertTrue(decoded.audioOnPc)
+        assertEquals("", decoded.phoneNumber)
+    }
+
+    @Test
+    fun dialCommandRoundTripPreservesPhoneNumber() {
+        val encoded = CallsProtocol.encodeCommand(
+            callId = "",
+            action = CallCommandAction.CALL_COMMAND_ACTION_DIAL,
+            audioOnPc = true,
+            phoneNumber = "+1 555-0199",
+        )
+        val decoded = CallsProtocol.decodeCommand(encoded)
+        assertEquals("", decoded.callId)
+        assertEquals(CallCommandAction.CALL_COMMAND_ACTION_DIAL, decoded.action)
+        assertTrue(decoded.audioOnPc)
+        assertEquals("+1 555-0199", decoded.phoneNumber)
     }
 }

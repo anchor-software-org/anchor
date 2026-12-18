@@ -90,6 +90,7 @@ pub fn extension_svg_path(icon_name: &str) -> &'static str {
         "mouse" | "pointer" => IC_MOUSE_POINTER,
         "music" | "audio" | "media" => IC_MUSIC,
         "palette" | "color" | "lightbulb" | "light" | "lamp" => IC_PALETTE,
+        "phone" | "call" | "calls" => IC_PHONE,
         "play" | "power" | "bolt" => IC_PLAY,
         "send" => IC_SEND,
         "sliders" | "controls" | "mixer" => IC_SLIDERS,
@@ -139,6 +140,7 @@ pub const IC_MOUSE_POINTER: &str = "icons/ic_mouse_pointer.svg";
 pub const IC_MUSIC: &str = "icons/ic_music.svg";
 pub const IC_PALETTE: &str = "icons/ic_palette.svg";
 pub const IC_PAUSE: &str = "icons/ic_pause.svg";
+pub const IC_PHONE: &str = "icons/ic_phone.svg";
 pub const IC_PLAY: &str = "icons/ic_play.svg";
 pub const IC_SAILBOAT: &str = "icons/ic_sailboat.svg";
 pub const IC_SEND: &str = "icons/ic_send.svg";
@@ -176,6 +178,7 @@ const EMBEDDED_ICONS: &[(&str, &[u8])] = &[
     (IC_MUSIC, include_bytes!("../../assets/icons/ic_music.svg")),
     (IC_PALETTE, include_bytes!("../../assets/icons/ic_palette.svg")),
     (IC_PAUSE, include_bytes!("../../assets/icons/ic_pause.svg")),
+    (IC_PHONE, include_bytes!("../../assets/icons/ic_phone.svg")),
     (IC_PLAY, include_bytes!("../../assets/icons/ic_play.svg")),
     (IC_SAILBOAT, include_bytes!("../../assets/icons/ic_sailboat.svg")),
     (IC_SEND, include_bytes!("../../assets/icons/ic_send.svg")),
@@ -227,7 +230,7 @@ mod tests {
         let assets = AnchorAssets;
         let listed = assets.list("icons").expect("list icons");
         assert_eq!(listed.len(), EMBEDDED_ICONS.len());
-        assert_eq!(listed.len(), 35);
+        assert_eq!(listed.len(), 36);
 
         for (path, _) in EMBEDDED_ICONS {
             let bytes = assets
