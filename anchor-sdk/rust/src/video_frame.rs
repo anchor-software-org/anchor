@@ -29,12 +29,16 @@ pub const FRAME_KIND_CAMERA: u8 = 2;
 /// predate this kind drop it after decode, so senders can always emit parity
 /// without a capability negotiation.
 pub const FRAME_KIND_PARITY: u8 = 3;
+pub const FRAME_KIND_AUDIO: u8 = 4;
 /// Number of consecutive data fragments covered by one parity datagram.
 /// Single-parity XOR recovers at most one lost fragment per group, which
 /// matches the dominant real-world loss pattern on lightly congested links.
 pub const PARITY_GROUP_FRAGMENTS: usize = 16;
 pub const FLAG_KEYFRAME: u16 = 1;
 pub const FLAG_CODEC_CONFIG: u16 = 1 << 1;
+pub const FLAG_AUDIO_OPUS: u16 = 1 << 2;
+pub const FLAG_AUDIO_PCM_S16LE: u16 = 1 << 3;
+pub const FLAG_AUDIO_DISCONTINUITY: u16 = 1 << 4;
 pub const FRAME_HEADER_BYTES: usize = 52;
 // Keep headroom below the IPv6/Tailscale path MTU. Quinn and MsQuic add
 // different packet protection overheads, so using the common 1,100-byte
@@ -81,7 +85,10 @@ pub enum FrameError {
 
 impl FrameHeader {
     pub fn encode(self, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
-        if !matches!(self.kind, FRAME_KIND_SCREEN | FRAME_KIND_CAMERA) {
+        if !matches!(
+            self.kind,
+            FRAME_KIND_SCREEN | FRAME_KIND_CAMERA | FRAME_KIND_AUDIO
+        ) {
             return Err(FrameError::InvalidKind(self.kind));
         }
         if self.fragment_count == 0 || self.fragment_index >= self.fragment_count {
@@ -133,7 +140,7 @@ impl FrameHeader {
         let kind = datagram[5];
         if !matches!(
             kind,
-            FRAME_KIND_SCREEN | FRAME_KIND_CAMERA | FRAME_KIND_PARITY
+            FRAME_KIND_SCREEN | FRAME_KIND_CAMERA | FRAME_KIND_PARITY | FRAME_KIND_AUDIO
         ) {
             return Err(FrameError::InvalidKind(kind));
         }
@@ -234,7 +241,10 @@ pub fn fragment_frame_with_flags_and_limit(
     frame: &[u8],
     datagram_limit: usize,
 ) -> Result<Vec<Bytes>, FrameError> {
-    if !matches!(kind, FRAME_KIND_SCREEN | FRAME_KIND_CAMERA) {
+    if !matches!(
+        kind,
+        FRAME_KIND_SCREEN | FRAME_KIND_CAMERA | FRAME_KIND_AUDIO
+    ) {
         return Err(FrameError::InvalidKind(kind));
     }
     if frame.is_empty() {
@@ -1339,5 +1349,27 @@ mod tests {
             );
         }
         assert!(reassembler.pending_parities.is_empty());
+    }
+
+    #[test]
+    fn audio_frame_kind_and_flags_roundtrip() {
+        let payload = vec![0x5a_u8; 960 * 2]; // 20ms mono 48kHz PCM S16LE (fragments into 2 datagrams)
+        let flags = FLAG_AUDIO_PCM_S16LE | FLAG_AUDIO_DISCONTINUITY;
+        let packets =
+            fragment_frame_with_flags(FRAME_KIND_AUDIO, flags, 7, 42, 100, 20_000, 1, &payload)
+                .unwrap();
+        assert_eq!(packets.len(), 2);
+        let mut reassembler = Reassembler::default();
+        let mut rebuilt = None;
+        for packet in &packets {
+            let (header, _) = FrameHeader::decode(packet).unwrap();
+            assert_eq!(header.kind, FRAME_KIND_AUDIO);
+            assert_eq!(header.flags, flags);
+            assert_eq!(datagram_flow_id(packet), Some(42));
+            if let Some(frame) = reassembler.add_datagram(packet, FRAME_KIND_AUDIO, 7, 42) {
+                rebuilt = Some(frame);
+            }
+        }
+        assert_eq!(rebuilt.unwrap(), payload);
     }
 }

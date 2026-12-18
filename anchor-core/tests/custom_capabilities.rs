@@ -188,6 +188,7 @@ impl TestNode {
                     keyboard_input: CapabilityStatus::unavailable("headless test node"),
                     clipboard: CapabilityStatus::unavailable("headless test node"),
                     webcam_sink: CapabilityStatus::unavailable("headless test node"),
+                    audio_bridge: CapabilityStatus::unavailable("headless test node"),
                 },
                 output_backend: Box::new(VirtualOutputBackend::default()),
             },

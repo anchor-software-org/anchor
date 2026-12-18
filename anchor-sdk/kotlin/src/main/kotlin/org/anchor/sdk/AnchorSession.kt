@@ -275,6 +275,13 @@ class AnchorSession private constructor(
         ).build())
     }
 
+    /** Accept a peer-initiated datagram flow and register it for inbound demuxing. */
+    suspend fun acceptDatagramFlow(requestId: Long, flowId: Long): AnchorDatagramFlow {
+        registerDatagramFlow(flowId)
+        sendDatagramFlowOpened(requestId, flowId)
+        return AnchorDatagramFlow(this, flowId)
+    }
+
     suspend fun sendDatagramFlowClosed(flowId: Long) {
         send(0, ControlEnvelope.newBuilder().setDatagramFlowClose(
             DatagramFlowClose.newBuilder().setFlowId(flowId),

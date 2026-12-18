@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package anchor.v2.capabilities.audio;
+
+option java_multiple_files = true;
+option java_package = "org.anchor.sdk.v2.capabilities.audio";
+option swift_prefix = "ANCHAudio";
+
+// Control contract for org.anchor.audio@1. Audio frames use negotiated QUIC
+// datagram flows with FRAME_KIND_AUDIO = 4.
+
+enum AudioDirection {
+  AUDIO_DIRECTION_UNSPECIFIED = 0;
+  AUDIO_DIRECTION_PHONE_TO_DESKTOP = 1;
+  AUDIO_DIRECTION_DESKTOP_TO_PHONE = 2;
+}
+
+enum AudioCodec {
+  AUDIO_CODEC_UNSPECIFIED = 0;
+  AUDIO_CODEC_OPUS = 1;
+  AUDIO_CODEC_PCM_S16LE = 2;
+}
+
+enum AudioStreamState {
+  AUDIO_STREAM_STATE_UNSPECIFIED = 0;
+  AUDIO_STREAM_STATE_STOPPED = 1;
+  AUDIO_STREAM_STATE_STARTING = 2;
+  AUDIO_STREAM_STATE_STREAMING = 3;
+  AUDIO_STREAM_STATE_FAILED = 4;
+}
+
+message AudioStart {
+  AudioDirection direction = 1;
+  AudioCodec codec = 2;
+  uint32 sample_rate_hz = 3;
+  uint32 channels = 4;
+  uint32 frame_duration_ms = 5;
+  uint32 target_bitrate_kbps = 6;
+  bool aec_enabled = 7;
+  string target_node = 8;
+}
+
+message AudioStop {
+  AudioDirection direction = 1;
+}
+
+message AudioStatus {
+  AudioDirection direction = 1;
+  AudioStreamState state = 2;
+  AudioCodec codec = 3;
+  uint32 sample_rate_hz = 4;
+  uint32 channels = 5;
+  uint32 bitrate_kbps = 6;
+  bool muted = 7;
+  string error_message = 8;
+}
+
+message AudioCodecConfig {
+  AudioDirection direction = 1;
+  AudioCodec codec = 2;
+  uint64 config_id = 3;
+  uint32 sample_rate_hz = 4;
+  uint32 channels = 5;
+  uint32 frame_duration_ms = 6;
+  bytes codec_config = 7;
+}
+
+message AudioControl {
+  enum Kind {
+    AUDIO_CONTROL_UNSPECIFIED = 0;
+    START = 1;
+    STOP = 2;
+    SET_MUTE = 3;
+    SET_AEC = 4;
+    SET_GAIN = 5;
+  }
+  Kind kind = 1;
+  AudioDirection direction = 2;
+  bool muted = 3;
+  bool aec_enabled = 4;
+  float gain = 5;
+  AudioCodec codec = 6;
+  uint32 sample_rate_hz = 7;
+  uint32 channels = 8;
+  uint32 target_bitrate_kbps = 9;
+}
