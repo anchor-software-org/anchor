@@ -26,8 +26,10 @@ use tokio::{
 };
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL_PLAYING: Duration = Duration::from_secs(1);
+const POLL_INTERVAL_IDLE: Duration = Duration::from_secs(3);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const SEEK_DRIFT_THRESHOLD_MS: u64 = 1_500;
 
 const MPRIS_BUS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const MIRROR_BUS_NAME: &str = "org.mpris.MediaPlayer2.anchor_phone_media";
@@ -93,6 +95,17 @@ pub fn parse_mpris_metadata(
     playback_status: &str,
     metadata: &HashMap<String, OwnedValue>,
 ) -> Option<MediaTrack> {
+    parse_mpris_track(playback_status, metadata, 0, None)
+}
+
+/// Parse an MPRIS2 `PlaybackStatus`, `Metadata`, and live `Position` (in ms)
+/// into a `MediaTrack` anchored at `updated_at`.
+pub fn parse_mpris_track(
+    playback_status: &str,
+    metadata: &HashMap<String, OwnedValue>,
+    position_ms: u64,
+    updated_at: Option<Instant>,
+) -> Option<MediaTrack> {
     let playing = match playback_status {
         "Playing" => true,
         "Paused" => false,
@@ -108,14 +121,42 @@ pub fn parse_mpris_metadata(
     let album = extract_string(metadata.get("xesam:album"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let duration_ms = extract_micros_as_ms(metadata.get("mpris:length"));
+    let position_ms = if duration_ms > 0 {
+        position_ms.min(duration_ms)
+    } else {
+        position_ms
+    };
 
     Some(MediaTrack {
         title,
         artist,
         album,
         playing,
+        position_ms,
+        duration_ms,
+        updated_at,
         artwork_jpeg: Vec::new(),
     })
+}
+
+fn extract_micros_as_ms(val: Option<&OwnedValue>) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    if let Ok(us) = i64::try_from(v) {
+        return us.max(0) as u64 / 1_000;
+    }
+    if let Ok(us) = u64::try_from(v) {
+        return us / 1_000;
+    }
+    if let Ok(us) = i32::try_from(v) {
+        return us.max(0) as u64 / 1_000;
+    }
+    if let Ok(us) = u32::try_from(v) {
+        return us as u64 / 1_000;
+    }
+    0
 }
 
 fn extract_string(val: Option<&OwnedValue>) -> Option<String> {
@@ -147,6 +188,11 @@ fn extract_track_id(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
 
 /// Decide whether the local MPRIS poller should publish a new track snapshot
 /// to connected peers.
+///
+/// Publishes immediately on track/state/duration changes, on seek/position
+/// discontinuities exceeding `SEEK_DRIFT_THRESHOLD_MS` relative to what the
+/// remote peer is extrapolating, on `force_sync`, or on `HEARTBEAT_INTERVAL`
+/// while playing. Stays quiet during steady-state playback and while paused.
 pub fn should_publish_track(
     current: Option<&MediaTrack>,
     last_published: Option<&MediaTrack>,
@@ -157,16 +203,37 @@ pub fn should_publish_track(
     if force_sync {
         return current.is_some();
     }
-    if current != last_published {
-        return true;
+    match (current, last_published) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(cur), Some(prev)) => {
+            if !cur.metadata_eq(prev) {
+                return true;
+            }
+            let expected_pos = prev.effective_position_ms(now);
+            if cur.position_ms.abs_diff(expected_pos) >= SEEK_DRIFT_THRESHOLD_MS {
+                return true;
+            }
+            if cur.playing
+                && last_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= HEARTBEAT_INTERVAL)
+            {
+                return true;
+            }
+            false
+        }
     }
-    if let Some(track) = current
-        && track.playing
-        && last_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= HEARTBEAT_INTERVAL)
-    {
-        return true;
+}
+
+/// Choose the local MPRIS2 polling cadence: 1s while a local player is
+/// actively playing (to catch seeks/track transitions promptly), and a
+/// quieter idle cadence while paused or stopped.
+pub fn poll_interval_for(current: Option<&MediaTrack>) -> Duration {
+    if current.is_some_and(|t| t.playing) {
+        POLL_INTERVAL_PLAYING
+    } else {
+        POLL_INTERVAL_IDLE
     }
-    false
 }
 
 /// Spawn all three halves of the native Linux MPRIS2 media bridge:
@@ -257,13 +324,33 @@ async fn pick_active_player(conn: &zbus::Connection) -> Result<Option<(String, S
     Ok(paused.or(fallback))
 }
 
+async fn get_player_position_ms(conn: &zbus::Connection, bus_name: &str) -> u64 {
+    let Ok(reply) = conn
+        .call_method(
+            Some(bus_name),
+            MPRIS_OBJ_PATH,
+            Some(DBUS_PROPS_IFACE),
+            "Get",
+            &(MPRIS_PLAYER_IFACE, "Position"),
+        )
+        .await
+    else {
+        return 0;
+    };
+    let Ok(val) = reply.body().deserialize::<OwnedValue>() else {
+        return 0;
+    };
+    extract_micros_as_ms(Some(&val))
+}
+
 async fn query_local_media_track(conn: &zbus::Connection) -> Option<MediaTrack> {
     let (bus, status) = pick_active_player(conn).await.ok()??;
     if status != "Playing" && status != "Paused" {
         return None;
     }
     let metadata = get_player_metadata(conn, &bus).await?;
-    parse_mpris_metadata(&status, &metadata)
+    let position_ms = get_player_position_ms(conn, &bus).await;
+    parse_mpris_track(&status, &metadata, position_ms, Some(Instant::now()))
 }
 
 async fn dispatch_mpris_action(
@@ -377,12 +464,11 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
     };
     let mut last_published: Option<MediaTrack> = None;
     let mut last_sent_at: Option<Instant> = None;
-    let mut interval = tokio::time::interval(POLL_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_delay = Duration::ZERO;
 
     loop {
         let force_sync = tokio::select! {
-            _ = interval.tick() => false,
+            _ = tokio::time::sleep(next_delay) => false,
             msg = sync_rx.recv() => {
                 if msg.is_none() {
                     break;
@@ -390,19 +476,6 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
                 true
             }
         };
-
-        let current = query_local_media_track(&conn).await;
-
-        let now = Instant::now();
-        if !should_publish_track(
-            current.as_ref(),
-            last_published.as_ref(),
-            last_sent_at,
-            now,
-            force_sync,
-        ) {
-            continue;
-        }
 
         let targets: Vec<_> = core
             .peers
@@ -416,6 +489,21 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             .collect();
 
         if targets.is_empty() {
+            next_delay = POLL_INTERVAL_IDLE;
+            continue;
+        }
+
+        let current = query_local_media_track(&conn).await;
+        next_delay = poll_interval_for(current.as_ref());
+
+        let now = Instant::now();
+        if !should_publish_track(
+            current.as_ref(),
+            last_published.as_ref(),
+            last_sent_at,
+            now,
+            force_sync,
+        ) {
             continue;
         }
 
@@ -424,6 +512,9 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             artist: String::new(),
             album: String::new(),
             playing: false,
+            position_ms: 0,
+            duration_ms: 0,
+            updated_at: None,
             artwork_jpeg: Vec::new(),
         });
 
@@ -570,9 +661,21 @@ impl MprisPlayer {
             {
                 map.insert("xesam:album".into(), v);
             }
+            if t.duration_ms > 0
+                && let Ok(v) =
+                    OwnedValue::try_from(Value::from((t.duration_ms as i64).saturating_mul(1_000)))
+            {
+                map.insert("mpris:length".into(), v);
+            }
         }
         map
     }
+
+    #[zbus(signal)]
+    async fn seeked(
+        emitter: &zbus::object_server::SignalEmitter<'_>,
+        position: i64,
+    ) -> zbus::Result<()>;
 
     #[zbus(property)]
     fn rate(&self) -> f64 {
@@ -592,7 +695,9 @@ impl MprisPlayer {
     }
     #[zbus(property)]
     fn position(&self) -> i64 {
-        0
+        self.current_peer_and_track().map_or(0, |(_, t)| {
+            (t.effective_position_ms(Instant::now()) as i64).saturating_mul(1_000)
+        })
     }
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
@@ -654,6 +759,7 @@ async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
     };
 
     let mut media_rx = core.media.watch();
+    let mut last_track: Option<MediaTrack> = None;
     while media_rx.changed().await.is_ok() {
         if let Ok(iface_ref) = conn
             .object_server()
@@ -662,8 +768,27 @@ async fn run_phone_mpris_server(core: AnchorCore, rt: TokioHandle) {
         {
             let emitter = iface_ref.signal_emitter();
             let iface = iface_ref.get().await;
+            let current = iface.current_peer_and_track().map(|(_, t)| t);
             let _ = iface.playback_status_changed(emitter).await;
             let _ = iface.metadata_changed(emitter).await;
+            if let Some(ref cur) = current {
+                let now = Instant::now();
+                let pos_jumped = match last_track.as_ref() {
+                    None => true,
+                    Some(prev) => {
+                        !cur.metadata_eq(prev)
+                            || cur
+                                .position_ms
+                                .abs_diff(prev.effective_position_ms(now))
+                                >= SEEK_DRIFT_THRESHOLD_MS
+                    }
+                };
+                if pos_jumped {
+                    let pos_us = (cur.effective_position_ms(now) as i64).saturating_mul(1_000);
+                    let _ = MprisPlayer::seeked(emitter, pos_us).await;
+                }
+            }
+            last_track = current;
         }
     }
 }
@@ -692,7 +817,11 @@ mod tests {
 
     #[test]
     fn parse_mpris_metadata_parses_playing_and_paused_tracks() {
-        let playing = mk_meta("Bohemian Rhapsody", &["Queen"], "A Night at the Opera");
+        let mut playing = mk_meta("Bohemian Rhapsody", &["Queen"], "A Night at the Opera");
+        playing.insert(
+            "mpris:length".into(),
+            OwnedValue::try_from(Value::from(354_000_000i64)).unwrap(),
+        );
         assert_eq!(
             parse_mpris_metadata("Playing", &playing),
             Some(MediaTrack {
@@ -700,20 +829,39 @@ mod tests {
                 artist: "Queen".into(),
                 album: "A Night at the Opera".into(),
                 playing: true,
+                position_ms: 0,
+                duration_ms: 354_000,
+                updated_at: None,
                 artwork_jpeg: Vec::new(),
             })
         );
 
-        let paused = mk_meta("Track Name", &[], "");
+        let t0 = Instant::now();
+        let mut paused = mk_meta("Track Name", &[], "");
+        paused.insert(
+            "mpris:length".into(),
+            OwnedValue::try_from(Value::from(120_000_000u64)).unwrap(),
+        );
         assert_eq!(
-            parse_mpris_metadata("Paused", &paused),
+            parse_mpris_track("Paused", &paused, 45_000, Some(t0)),
             Some(MediaTrack {
                 title: "Track Name".into(),
                 artist: String::new(),
                 album: String::new(),
                 playing: false,
+                position_ms: 45_000,
+                duration_ms: 120_000,
+                updated_at: Some(t0),
                 artwork_jpeg: Vec::new(),
             })
+        );
+
+        // Position past mpris:length is clamped to duration_ms.
+        assert_eq!(
+            parse_mpris_track("Playing", &paused, 999_000, Some(t0))
+                .unwrap()
+                .position_ms,
+            120_000
         );
     }
 
@@ -785,38 +933,115 @@ mod tests {
     }
 
     #[test]
-    fn should_publish_track_respects_changes_heartbeat_and_force_sync() {
+    fn should_publish_track_respects_changes_seeks_heartbeat_and_force_sync() {
+        let t0 = Instant::now();
         let track = MediaTrack {
             title: "Time".into(),
             artist: "Pink Floyd".into(),
             album: "DSOTM".into(),
             playing: true,
+            position_ms: 10_000,
+            duration_ms: 420_000,
+            updated_at: Some(t0),
             artwork_jpeg: Vec::new(),
         };
-        let t0 = Instant::now();
 
+        // Initial publish.
         assert!(should_publish_track(Some(&track), None, None, t0, false));
+
+        // 5s later with smooth position progression (~15s): stay quiet, no QUIC spam.
+        let t5 = t0 + Duration::from_secs(5);
+        let smooth_5s = MediaTrack {
+            position_ms: 15_050,
+            updated_at: Some(t5),
+            ..track.clone()
+        };
         assert!(!should_publish_track(
-            Some(&track),
-            Some(&track),
-            Some(t0),
-            t0 + Duration::from_secs(5),
-            false
-        ));
-        assert!(should_publish_track(
-            Some(&track),
+            Some(&smooth_5s),
             Some(&track),
             Some(t0),
-            t0 + HEARTBEAT_INTERVAL,
+            t5,
             false
         ));
+
+        // User seeks to 60s at t=5s: drift is ~45s -> publish immediately.
+        let seeked = MediaTrack {
+            position_ms: 60_000,
+            updated_at: Some(t5),
+            ..track.clone()
+        };
         assert!(should_publish_track(
+            Some(&seeked),
             Some(&track),
+            Some(t0),
+            t5,
+            false
+        ));
+
+        // Heartbeat elapsed while playing -> publish anchor refresh.
+        let t_hb = t0 + HEARTBEAT_INTERVAL;
+        let smooth_hb = MediaTrack {
+            position_ms: 10_000 + HEARTBEAT_INTERVAL.as_millis() as u64,
+            updated_at: Some(t_hb),
+            ..track.clone()
+        };
+        assert!(should_publish_track(
+            Some(&smooth_hb),
+            Some(&track),
+            Some(t0),
+            t_hb,
+            false
+        ));
+
+        // Force sync publishes even inside heartbeat window.
+        assert!(should_publish_track(
+            Some(&smooth_5s),
             Some(&track),
             Some(t0),
             t0 + Duration::from_secs(1),
             true
         ));
         assert!(!should_publish_track(None, None, None, t0, true));
+
+        // Paused track stays quiet even past HEARTBEAT_INTERVAL, but publishes on seek.
+        let paused = MediaTrack {
+            playing: false,
+            ..track.clone()
+        };
+        assert!(!should_publish_track(
+            Some(&paused),
+            Some(&paused),
+            Some(t0),
+            t0 + Duration::from_secs(60),
+            false
+        ));
+        let paused_seeked = MediaTrack {
+            position_ms: 30_000,
+            ..paused.clone()
+        };
+        assert!(should_publish_track(
+            Some(&paused_seeked),
+            Some(&paused),
+            Some(t0),
+            t0 + Duration::from_secs(2),
+            false
+        ));
+    }
+
+    #[test]
+    fn poll_interval_is_1s_while_playing_and_idle_otherwise() {
+        let playing = MediaTrack {
+            title: "Song".into(),
+            playing: true,
+            ..Default::default()
+        };
+        let paused = MediaTrack {
+            title: "Song".into(),
+            playing: false,
+            ..Default::default()
+        };
+        assert_eq!(poll_interval_for(Some(&playing)), POLL_INTERVAL_PLAYING);
+        assert_eq!(poll_interval_for(Some(&paused)), POLL_INTERVAL_IDLE);
+        assert_eq!(poll_interval_for(None), POLL_INTERVAL_IDLE);
     }
 }
