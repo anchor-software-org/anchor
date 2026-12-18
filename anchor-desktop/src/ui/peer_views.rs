@@ -267,6 +267,62 @@ impl AnchorApp {
                         },
                     ),
             )
+            // Compact Instant URL Handoff ("Send URL") row
+            .child({
+                let url_focused = self.active_input == ActiveInput::SendUrl;
+                let url_err = self.send_url_error.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text_input_box(
+                                    "send-url-input",
+                                    &self.send_url_draft,
+                                    "Send URL (https://example.com)…",
+                                    url_focused,
+                                    false,
+                                )
+                                .flex_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.active_input = ActiveInput::SendUrl;
+                                        this.send_url_draft.handle_mouse_down(event);
+                                        window.focus(&this.focus_handle);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _window, cx| {
+                                        if this.active_input == ActiveInput::SendUrl
+                                            && this.send_url_draft.handle_mouse_move(event)
+                                        {
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(primary_btn("qa-send-url", "Open").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.submit_send_url(peer_id, cx);
+                                },
+                            ))),
+                    )
+                    .when_some(url_err, |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::danger())
+                                .child(err),
+                        )
+                    })
+            })
             // Bluetooth Link & HFP Call Audio card
             .child({
                 let bt_state = self.core.bluetooth.state();

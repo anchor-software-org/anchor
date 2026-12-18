@@ -44,10 +44,11 @@ pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
     CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
     DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
-    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
-    RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
-    SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
-    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState, WindowControlsMode,
+    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, OpenUrlEvent, PendingSms,
+    RemoteCommandRun, RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind,
+    SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages,
+    SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState,
+    WindowControlsMode,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -406,6 +407,21 @@ impl AnchorCore {
             extensions,
             system,
         }
+    }
+
+    /// Send a validated `http://` or `https://` URL to a connected peer to open
+    /// in its default browser over `org.anchor.device@1`.
+    pub async fn send_open_url(
+        &self,
+        peer: anchor_sdk::PeerId,
+        url: String,
+    ) -> Result<(), String> {
+        self.themes.send_open_url(peer, url).await
+    }
+
+    /// Subscribe to validated inbound `OpenUrlEvent`s received from connected peers.
+    pub fn subscribe_open_url(&self) -> tokio::sync::broadcast::Receiver<OpenUrlEvent> {
+        self.themes.subscribe_open_url()
     }
 
     pub async fn shutdown(&self) {

@@ -914,6 +914,38 @@ pub fn open_path(path: &Path, reveal_directory: bool) {
     });
 }
 
+/// Open a validated `http://` or `https://` URL in the user's default browser
+/// via `ashpd` (`org.freedesktop.portal.OpenURI`), falling back to env-scrubbed
+/// `xdg-open` without shell interpolation.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let validated = anchor_sdk::device::validate_handoff_url(url)?;
+    std::thread::spawn(move || {
+        let portal_ok = block_on_portal(async {
+            let uri = ashpd::url::Url::parse(&validated).ok()?;
+            let res = OpenFileRequest::default().send_uri(&uri).await;
+            match res.and_then(|r| r.response()) {
+                Ok(()) | Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+                    Some(())
+                }
+                Err(_) => None,
+            }
+        })
+        .is_some();
+
+        if portal_ok {
+            return;
+        }
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("LD_PRELOAD")
+            .env_remove("APPDIR")
+            .env_remove("APPIMAGE")
+            .spawn();
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +955,13 @@ mod tests {
         assert_eq!(char_to_x11_keysym('a'), Some(0x61));
         assert_eq!(char_to_x11_keysym('\n'), Some(0xff0d));
         assert_eq!(char_to_x11_keysym('é'), Some(0x0100_00e9));
+    }
+
+    #[test]
+    fn open_url_rejects_non_http_and_unsafe_urls() {
+        assert!(open_url("file:///etc/passwd").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+        assert!(open_url("https://example.com/$(whoami)").is_err());
+        assert!(open_url("https://").is_err());
     }
 }

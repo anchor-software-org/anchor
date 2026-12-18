@@ -36,3 +36,11 @@ message ThemeCatalog {
   repeated ThemeEntry themes = 1;
   string active_theme_id = 2;
 }
+
+// Request a peer to open an HTTP(S) URL in its default browser over
+// org.anchor.device@1. Senders and receivers MUST validate that `url` uses
+// `http://` or `https://`, has a non-empty host, is <= 4096 bytes, and contains
+// no ASCII control characters or shell metacharacters.
+message OpenUrl {
+  string url = 1;
+}

@@ -7,16 +7,23 @@ import com.anchor.core.MessageBroker
 import com.anchor.core.Plugin
 import com.anchor.data.TrustedStore
 import com.anchor.data.DeviceListEntry
+import android.app.ActivityManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.util.Log
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import com.anchor.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,6 +67,7 @@ import java.util.concurrent.atomic.AtomicLong
 private const val TAG = "anchor"
 private const val LATENCY_PROBE_INTERVAL_MS = 2_000L
 private const val SESSION_HEARTBEAT_TIMEOUT_MS = 8_000L
+private const val OPEN_URL_CHANNEL_ID = "anchor_open_url"
 
 /** Anchor's single network client: a pinned QUIC SDK session on UDP 5027. */
 class NetworkPlugin(
@@ -875,6 +883,82 @@ class NetworkPlugin(
         return true
     }
 
+    /** Send a validated `http://` or `https://` URL to the connected desktop peer. */
+    fun sendOpenUrl(url: String): Boolean {
+        val validated = DeviceProtocol.validateHandoffUrlOrNull(url) ?: return false
+        val capability = deviceCapability ?: return false
+        val payload = DeviceProtocol.encodeOpenUrl(validated)
+        processScope.launch(Dispatchers.IO) {
+            runCatching {
+                capability.sendRecord(
+                    DeviceProtocol.OPEN_URL_TYPE_URL,
+                    payload,
+                )
+            }.onFailure { error ->
+                Log.w(TAG, "SDK OpenUrl send failed: ${error.message}")
+            }
+        }
+        return true
+    }
+
+    private fun handleIncomingOpenUrl(url: String) {
+        val validated = DeviceProtocol.validateHandoffUrlOrNull(url) ?: return
+        val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(validated)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val launched = runCatching {
+            context.startActivity(viewIntent)
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "Direct OpenUrl activity launch failed: ${error.message}")
+            false
+        }
+        // On Android 14+ (API 34+), background activity launches may be silently
+        // blocked when Anchor is not in the foreground; always post a tap-to-open
+        // notification fallback whenever the app is backgrounded or launch failed.
+        if (!launched || !isAppInForeground()) {
+            postOpenUrlNotification(validated, viewIntent)
+        }
+    }
+
+    private fun isAppInForeground(): Boolean {
+        val info = ActivityManager.RunningAppProcessInfo()
+        ActivityManager.getMyMemoryState(info)
+        return info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+    }
+
+    private fun postOpenUrlNotification(url: String, viewIntent: Intent) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                OPEN_URL_CHANNEL_ID,
+                "Shared links",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Links sent from your computer to open in your browser"
+            }
+            nm.createNotificationChannel(channel)
+
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                url.hashCode(),
+                viewIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notification = NotificationCompat.Builder(context, OPEN_URL_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_anchor)
+                .setContentTitle("Open link from computer")
+                .setContentText(url)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(System.nanoTime().toInt(), notification)
+        }.onFailure { error ->
+            Log.w(TAG, "OpenUrl fallback notification failed: ${error.message}")
+        }
+    }
+
     /**
      * There is exactly one reader for the SDK control stream. Capability
      * operations may still wait for their own acknowledgements; AnchorSession
@@ -1073,6 +1157,11 @@ class NetworkPlugin(
                 DeviceProtocol.THEME_CATALOG_TYPE_URL -> {
                     val catalog = DeviceProtocol.decodeThemeCatalog(event.payload)
                     onSdkThemeCatalog(catalog)
+                    null
+                }
+                DeviceProtocol.OPEN_URL_TYPE_URL -> {
+                    val url = DeviceProtocol.decodeOpenUrl(event.payload)
+                    handleIncomingOpenUrl(url)
                     null
                 }
                 else -> null
