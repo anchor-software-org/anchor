@@ -108,6 +108,7 @@ pub struct EnvironmentCapabilities {
     pub keyboard_input: CapabilityStatus,
     pub clipboard: CapabilityStatus,
     pub webcam_sink: CapabilityStatus,
+    pub audio_bridge: CapabilityStatus,
 }
 
 impl EnvironmentCapabilities {

@@ -39,6 +39,7 @@ import org.anchor.sdk.CallsProtocol
 import org.anchor.sdk.MediaProtocol
 import org.anchor.sdk.AdditionalProtocols
 import org.anchor.sdk.ScreenProtocol
+import org.anchor.sdk.AudioProtocol
 import org.anchor.sdk.CameraProtocol
 import org.anchor.sdk.QuicClientIdentity
 import org.anchor.sdk.QuicConnectRequest
@@ -76,6 +77,7 @@ class NetworkPlugin(
     private val onSdkCallsReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkScreenReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkCameraReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
+    private val onSdkAudioReady: (AnchorSession, AnchorCapability) -> Unit = { _, _ -> },
     private val onSdkSmsReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkCommandsReady: (AnchorCapability) -> Unit = { _ -> },
     private val onSdkExtensionsReady: (AnchorCapability) -> Unit = { _ -> },
@@ -752,6 +754,7 @@ class NetworkPlugin(
         listOf(
             "org.anchor.screen" to AdditionalProtocols.screen,
             "org.anchor.camera" to AdditionalProtocols.camera,
+            "org.anchor.audio" to AudioProtocol.advertisement(),
             "org.anchor.files" to AdditionalProtocols.files,
             "org.anchor.sms" to AdditionalProtocols.sms,
             "org.anchor.commands" to AdditionalProtocols.commands,
@@ -765,6 +768,7 @@ class NetworkPlugin(
             runCatching {
                 if (name == ScreenProtocol.CAPABILITY_NAME) onSdkScreenReady(session, cap)
                 if (name == CameraProtocol.CAPABILITY_NAME) onSdkCameraReady(session, cap)
+                if (name == AudioProtocol.CAPABILITY_NAME) onSdkAudioReady(session, cap)
                 if (name == "org.anchor.sms") onSdkSmsReady(cap)
                 if (name == "org.anchor.commands") onSdkCommandsReady(cap)
                 if (name == "org.anchor.ui") onSdkExtensionsReady(cap)

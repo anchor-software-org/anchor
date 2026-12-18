@@ -510,7 +510,7 @@ async fn run_datagram_receiver(
     let mut awaiting_keyframe = false;
 
     loop {
-        let datagram = match session.recv_datagram().await {
+        let datagram = match session.recv_datagram_for_flow(flow_id).await {
             Ok(d) => d,
             Err(err) => {
                 log::info!(

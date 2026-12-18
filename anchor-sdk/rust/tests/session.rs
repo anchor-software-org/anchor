@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 
 use anchor_sdk::{
     AcceptedSession, AnchorEndpoint, EndpointConfig, EndpointIdentity, NODE_ID_BYTES,
-    PairingOutcome, SHA256_BYTES, SessionError, SessionEvent, SessionIdentity, clipboard, files,
-    pairing, screen, v2,
+    PairingOutcome, SHA256_BYTES, SessionError, SessionEvent, SessionIdentity, audio, camera,
+    clipboard, files, pairing, screen, v2, video_frame,
 };
 use bytes::Bytes;
 use rcgen::generate_simple_self_signed;
@@ -26,6 +26,8 @@ fn make_endpoint(
                 clipboard::advertisement(),
                 files::advertisement(),
                 screen::advertisement(),
+                camera::advertisement(),
+                audio::advertisement(),
             ],
         }],
     };
@@ -342,6 +344,229 @@ async fn datagram_flow_and_unopened_stream_rejection() {
     session_a
         .send_datagram(Bytes::from_static(b"ANFR-test-datagram"))
         .unwrap();
+
+    let session_b = accept_task.await.unwrap();
+    session_a.close(v2::ErrorCode::ConnectionClosing).await;
+    session_b.close(v2::ErrorCode::ConnectionClosing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_camera_and_bidirectional_audio_flows_demux_cleanly() {
+    let (ep_a, _fp_a, _addr_a) = make_endpoint("Desktop A", 0xAA, v2::DeviceKind::Desktop);
+    let (ep_b, fp_b, addr_b) = make_endpoint("Phone B", 0xBB, v2::DeviceKind::Phone);
+
+    let accept_task = tokio::spawn(async move {
+        let incoming = ep_b.accept().await.expect("incoming connection");
+        let AcceptedSession::Normal(session_b) = incoming.accept().await.unwrap() else {
+            panic!("expected normal session");
+        };
+
+        let mut cam_cap_id = 0u64;
+        let mut audio_cap_id = 0u64;
+        for _ in 0..2 {
+            let SessionEvent::CapabilityOpenRequested {
+                request_id,
+                capability_session_id,
+                endpoint_id,
+                capability_name,
+                capability_major,
+            } = session_b.next_event().await.unwrap()
+            else {
+                panic!("expected CapabilityOpenRequested");
+            };
+            if capability_name == camera::CAPABILITY_NAME {
+                cam_cap_id = capability_session_id;
+            } else if capability_name == audio::CAPABILITY_NAME {
+                audio_cap_id = capability_session_id;
+            }
+            session_b
+                .accept_capability_open(
+                    request_id,
+                    capability_session_id,
+                    &endpoint_id,
+                    &capability_name,
+                    capability_major,
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut d2p_flow_id = 0u64;
+        let mut cam_flow_id = 0u64;
+        let mut p2d_flow_id = 0u64;
+        for _ in 0..3 {
+            let SessionEvent::DatagramFlowOpenRequested {
+                request_id,
+                capability_session_id,
+                flow_id,
+                ..
+            } = session_b.next_event().await.unwrap()
+            else {
+                panic!("expected DatagramFlowOpenRequested");
+            };
+            session_b
+                .accept_datagram_flow_open(request_id, flow_id)
+                .await
+                .unwrap();
+            if capability_session_id == cam_cap_id {
+                cam_flow_id = flow_id;
+            } else if p2d_flow_id == 0 {
+                p2d_flow_id = flow_id;
+            } else {
+                d2p_flow_id = flow_id;
+            }
+        }
+
+        let recv_session = session_b.clone();
+        let recv_d2p = tokio::spawn(async move {
+            let mut got = Vec::new();
+            for _ in 0..5 {
+                let dgram = recv_session
+                    .recv_datagram_for_flow(d2p_flow_id)
+                    .await
+                    .unwrap();
+                let (hdr, payload) = video_frame::FrameHeader::decode(&dgram).unwrap();
+                assert_eq!(hdr.kind, video_frame::FRAME_KIND_AUDIO);
+                assert_eq!(hdr.flow_id, d2p_flow_id);
+                assert_eq!(hdr.flags, video_frame::FLAG_AUDIO_OPUS);
+                got.push(payload.to_vec());
+            }
+            got
+        });
+
+        for seq in 0..5u64 {
+            let cam_pkt = video_frame::fragment_frame_with_flags(
+                video_frame::FRAME_KIND_CAMERA,
+                video_frame::FLAG_KEYFRAME,
+                cam_cap_id,
+                cam_flow_id,
+                seq,
+                seq * 33_000,
+                1,
+                &[0xCA, seq as u8],
+            )
+            .unwrap();
+            session_b.send_datagrams(&cam_pkt).unwrap();
+
+            let mic_pkt = video_frame::fragment_frame_with_flags(
+                video_frame::FRAME_KIND_AUDIO,
+                video_frame::FLAG_AUDIO_PCM_S16LE,
+                audio_cap_id,
+                p2d_flow_id,
+                seq,
+                seq * 20_000,
+                1,
+                &[0xA1, seq as u8],
+            )
+            .unwrap();
+            session_b.send_datagrams(&mic_pkt).unwrap();
+        }
+
+        let d2p_received = recv_d2p.await.unwrap();
+        assert_eq!(d2p_received.len(), 5);
+        session_b
+    });
+
+    let session_a = ep_a.connect(addr_b, "anchor.local", fp_b).await.unwrap();
+
+    let (_req, cam_cap_id) = session_a
+        .request_capability_open(
+            "io.anchor.node",
+            camera::CAPABILITY_NAME,
+            camera::CAPABILITY_MAJOR,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_a.next_event().await.unwrap(),
+        SessionEvent::CapabilityOpened { .. }
+    ));
+
+    let (_req, audio_cap_id) = session_a
+        .request_capability_open(
+            "io.anchor.node",
+            audio::CAPABILITY_NAME,
+            audio::CAPABILITY_MAJOR,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_a.next_event().await.unwrap(),
+        SessionEvent::CapabilityOpened { .. }
+    ));
+
+    let (_r1, cam_flow_id) = session_a
+        .request_datagram_flow_open(cam_cap_id, camera::FRAME_TYPE_URL)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_a.next_event().await.unwrap(),
+        SessionEvent::DatagramFlowOpened { .. }
+    ));
+
+    let (_r2, p2d_flow_id) = session_a
+        .request_datagram_flow_open(audio_cap_id, audio::FRAME_TYPE_URL)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_a.next_event().await.unwrap(),
+        SessionEvent::DatagramFlowOpened { .. }
+    ));
+
+    let (_r3, d2p_flow_id) = session_a
+        .request_datagram_flow_open(audio_cap_id, audio::FRAME_TYPE_URL)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session_a.next_event().await.unwrap(),
+        SessionEvent::DatagramFlowOpened { .. }
+    ));
+
+    let s_cam = session_a.clone();
+    let cam_task = tokio::spawn(async move {
+        let mut count = 0usize;
+        for _ in 0..5 {
+            let dgram = s_cam.recv_datagram_for_flow(cam_flow_id).await.unwrap();
+            let (hdr, payload) = video_frame::FrameHeader::decode(&dgram).unwrap();
+            assert_eq!(hdr.kind, video_frame::FRAME_KIND_CAMERA);
+            assert_eq!(hdr.flow_id, cam_flow_id);
+            assert_eq!(payload[0], 0xCA);
+            count += 1;
+        }
+        count
+    });
+
+    let s_mic = session_a.clone();
+    let mic_task = tokio::spawn(async move {
+        let mut count = 0usize;
+        for _ in 0..5 {
+            let dgram = s_mic.recv_datagram_for_flow(p2d_flow_id).await.unwrap();
+            let (hdr, payload) = video_frame::FrameHeader::decode(&dgram).unwrap();
+            assert_eq!(hdr.kind, video_frame::FRAME_KIND_AUDIO);
+            assert_eq!(hdr.flow_id, p2d_flow_id);
+            assert_eq!(payload[0], 0xA1);
+            count += 1;
+        }
+        count
+    });
+
+    for seq in 0..5u64 {
+        let pkt = video_frame::fragment_frame_with_flags(
+            video_frame::FRAME_KIND_AUDIO,
+            video_frame::FLAG_AUDIO_OPUS,
+            audio_cap_id,
+            d2p_flow_id,
+            seq,
+            seq * 20_000,
+            1,
+            &[0xD2, seq as u8],
+        )
+        .unwrap();
+        session_a.send_datagrams(&pkt).unwrap();
+    }
+
+    assert_eq!(cam_task.await.unwrap(), 5);
+    assert_eq!(mic_task.await.unwrap(), 5);
 
     let session_b = accept_task.await.unwrap();
     session_a.close(v2::ErrorCode::ConnectionClosing).await;
