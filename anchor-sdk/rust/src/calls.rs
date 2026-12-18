@@ -97,8 +97,21 @@ mod tests {
             action: CallCommandAction::Answer as i32,
             muted: false,
             audio_on_pc: true,
+            phone_number: String::new(),
         };
         assert_eq!(decode_command(&encode_command(cmd.clone())).unwrap(), cmd);
+
+        let dial_cmd = CallCommand {
+            call_id: String::new(),
+            action: CallCommandAction::Dial as i32,
+            muted: false,
+            audio_on_pc: true,
+            phone_number: "+1 555-0199".into(),
+        };
+        assert_eq!(
+            decode_command(&encode_command(dial_cmd.clone())).unwrap(),
+            dial_cmd
+        );
 
         let urls = advertisement().record_type_urls;
         assert!(urls.contains(&STATE_TYPE_URL.into()));

@@ -793,15 +793,7 @@ impl AnchorApp {
                                         let bt = this.core.bluetooth.clone();
                                         let cid = call_id_end.clone();
                                         this.rt.spawn(async move {
-                                            let _ = bt
-                                                .send_call_command(
-                                                    peer_id,
-                                                    cid,
-                                                    anchor_sdk::calls::CallCommandAction::Hangup,
-                                                    false,
-                                                    false,
-                                                )
-                                                .await;
+                                            let _ = bt.end_call(peer_id, Some(cid)).await;
                                         });
                                     }),
                                 ))

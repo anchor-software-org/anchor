@@ -13,6 +13,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.ContactsContract
 import android.telecom.TelecomManager
 import android.telephony.TelephonyCallback
@@ -66,6 +67,16 @@ class CallsPlugin(
             TelephonyManager.CALL_STATE_OFFHOOK -> CallStatePhase.CALL_STATE_PHASE_ACTIVE
             TelephonyManager.CALL_STATE_IDLE -> CallStatePhase.CALL_STATE_PHASE_ENDED
             else -> CallStatePhase.CALL_STATE_PHASE_IDLE
+        }
+
+        internal fun sanitizeDialNumber(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val validChars = trimmed.all { ch ->
+                ch in '0'..'9' || ch in "+*#-().,; "
+            }
+            if (!validChars || trimmed.none { it in '0'..'9' }) return null
+            return trimmed
         }
     }
 
@@ -121,6 +132,7 @@ class CallsPlugin(
                     CallCommandAction.CALL_COMMAND_ACTION_HANGUP -> endCall()
                     CallCommandAction.CALL_COMMAND_ACTION_SET_MUTE -> setMicMuted(cmd.muted)
                     CallCommandAction.CALL_COMMAND_ACTION_SET_AUDIO_ROUTE -> setBluetoothAudioRoute(cmd.audioOnPc)
+                    CallCommandAction.CALL_COMMAND_ACTION_DIAL -> dialCall(cmd.phoneNumber, routeToPc = cmd.audioOnPc)
                     else -> Unit
                 }
             }
@@ -240,6 +252,10 @@ class CallsPlugin(
         ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) ==
             PackageManager.PERMISSION_GRANTED
 
+    fun hasCallPhonePermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+
     private fun registerTelephonyListenerIfPermitted() {
         if (telephonyCallback != null) return
         if (!hasPhoneStatePermission()) {
@@ -329,6 +345,58 @@ class CallsPlugin(
             runCatching { cap.sendRecord(CallsProtocol.STATE_TYPE_URL, bytes) }
                 .onFailure { Log.w(TAG, "Failed to send CallState: ${it.message}") }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun dialCall(rawNumber: String, routeToPc: Boolean) {
+        val number = sanitizeDialNumber(rawNumber)
+        if (number == null) {
+            Log.w(TAG, "Ignoring invalid dial number")
+            return
+        }
+        val uri = Uri.fromParts("tel", number, null)
+        val contactName = lookupContactName(number).ifEmpty { number }
+        _callState.value = _callState.value.copy(
+            callerName = contactName,
+            callerNumber = number,
+        )
+
+        if (hasCallPhonePermission()) {
+            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+            val placed = runCatching {
+                if (telecom != null) {
+                    telecom.placeCall(uri, Bundle())
+                    true
+                } else {
+                    false
+                }
+            }.onFailure {
+                Log.w(TAG, "TelecomManager.placeCall failed, trying ACTION_CALL: ${it.message}")
+            }.getOrDefault(false)
+
+            if (!placed) {
+                runCatching {
+                    val intent = Intent(Intent.ACTION_CALL, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                }.onFailure {
+                    Log.w(TAG, "ACTION_CALL failed: ${it.message}")
+                }
+            }
+        } else {
+            Log.i(TAG, "CALL_PHONE permission not granted; falling back to ACTION_DIAL")
+            runCatching {
+                val intent = Intent(Intent.ACTION_DIAL, uri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            }.onFailure {
+                Log.w(TAG, "ACTION_DIAL fallback failed: ${it.message}")
+            }
+        }
+
+        if (routeToPc) setBluetoothAudioRoute(true)
     }
 
     @SuppressLint("MissingPermission")

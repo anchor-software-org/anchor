@@ -139,6 +139,21 @@ impl AnchorApp {
                                     id: peer_id,
                                     tab: t,
                                 };
+                                if t == PeerTab::Calls {
+                                    let has_contacts = this
+                                        .core
+                                        .sms
+                                        .state()
+                                        .conversations
+                                        .get(&peer_id)
+                                        .is_some_and(|list| !list.is_empty());
+                                    if !has_contacts {
+                                        let sms = this.core.sms.clone();
+                                        this.rt.spawn(async move {
+                                            sms.request_conversations(peer_id).await;
+                                        });
+                                    }
+                                }
                                 cx.notify();
                             }))
                             .child(icons::icon_el(t.icon_path(), 13.0, fg))
@@ -167,6 +182,7 @@ impl AnchorApp {
             PeerTab::Display => self.render_peer_display_tab(peer_id, cx),
             PeerTab::Files => self.render_peer_files_tab(peer_id, cx),
             PeerTab::Messages => self.messages_panel.clone().into_any_element(),
+            PeerTab::Calls => self.render_peer_calls_tab(peer_id, cx),
             PeerTab::Camera => self.render_peer_camera_tab(peer_id, cx),
             PeerTab::Media => self.render_peer_media_tab(peer_id, cx),
             PeerTab::Commands => self.render_commands_view(Some(peer), cx),
@@ -1298,5 +1314,496 @@ impl AnchorApp {
                 )
             })
             .into_any_element()
+    }
+
+    fn render_peer_calls_tab(
+        &self,
+        peer_id: PeerId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let bt = self.core.bluetooth.state();
+        let active_call = bt
+            .call_audio
+            .active_call
+            .clone()
+            .filter(|c| c.peer == peer_id);
+        let bt_connected = bt.device_for_peer(peer_id).is_some_and(|d| d.connected);
+        let sms_state = self.core.sms.state();
+        let raw_threads = sms_state
+            .conversations
+            .get(&peer_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let all_contacts = extract_call_contacts(raw_threads);
+        let query = self.call_number_draft.text();
+        let filtered_contacts = filter_call_contacts(&all_contacts, query);
+        let dial_focused = self.active_input == ActiveInput::CallNumber;
+        let has_query = !self.call_number_draft.is_empty();
+        let feedback = self
+            .call_dial_feedback
+            .clone()
+            .or_else(|| bt.last_error.clone());
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // Active call status & controls
+            .when_some(active_call, |el, call| {
+                let is_ringing = call.phase == anchor_core::CallPhase::Ringing;
+                let audio_on_pc = bt_connected && (bt.call_audio.hfp_active || call.audio_on_pc);
+                let muted = call.muted;
+                let title = if !call.caller_name.is_empty() {
+                    call.caller_name.clone()
+                } else if !call.caller_number.is_empty() {
+                    call.caller_number.clone()
+                } else {
+                    "Active call".to_string()
+                };
+                let subtitle = match call.phase {
+                    anchor_core::CallPhase::Ringing => {
+                        if !call.caller_number.is_empty() && call.caller_number != title {
+                            format!("Incoming call · {}", call.caller_number)
+                        } else {
+                            "Incoming call".to_string()
+                        }
+                    }
+                    anchor_core::CallPhase::Active => {
+                        let route_label = if audio_on_pc {
+                            "Audio on PC"
+                        } else {
+                            "Audio on phone"
+                        };
+                        if !call.caller_number.is_empty() && call.caller_number != title {
+                            format!("In call · {} · {route_label}", call.caller_number)
+                        } else {
+                            format!("In call · {route_label}")
+                        }
+                    }
+                    anchor_core::CallPhase::Held => "Call on hold".to_string(),
+                };
+                let cid_ans = call.call_id.clone();
+                let cid_dec = call.call_id.clone();
+                let cid_mute = call.call_id.clone();
+                let cid_route = call.call_id.clone();
+                let cid_end = call.call_id.clone();
+
+                el.child(
+                    div()
+                        .p(px(12.0))
+                        .bg(theme::surface())
+                        .border_1()
+                        .border_color(if is_ringing {
+                            theme::sky()
+                        } else {
+                            theme::green()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::splash())
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme::rock_highlight())
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(is_ringing && call.can_answer, |row| {
+                                    row.child(primary_btn("calls-tab-answer", "Answer").on_click(
+                                        cx.listener(move |this, _, _, _| {
+                                            let bt = this.core.bluetooth.clone();
+                                            let cid = cid_ans.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = bt.set_call_audio_route(peer_id, true).await;
+                                                let _ = bt
+                                                    .send_call_command(
+                                                        peer_id,
+                                                        cid,
+                                                        anchor_sdk::calls::CallCommandAction::Answer,
+                                                        false,
+                                                        true,
+                                                    )
+                                                    .await;
+                                            });
+                                        }),
+                                    ))
+                                })
+                                .when(is_ringing, |row| {
+                                    row.child(quiet_btn("calls-tab-decline", "Decline").on_click(
+                                        cx.listener(move |this, _, _, _| {
+                                            let bt = this.core.bluetooth.clone();
+                                            let cid = cid_dec.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = bt
+                                                    .send_call_command(
+                                                        peer_id,
+                                                        cid,
+                                                        anchor_sdk::calls::CallCommandAction::Decline,
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .await;
+                                            });
+                                        }),
+                                    ))
+                                })
+                                .when(!is_ringing, |row| {
+                                    row.child(
+                                        seg_btn(
+                                            "calls-tab-mute",
+                                            if muted { "Unmute" } else { "Mute" },
+                                            muted,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let bt = this.core.bluetooth.clone();
+                                            let cid = cid_mute.clone();
+                                            let next = !muted;
+                                            this.rt.spawn(async move {
+                                                if audio_on_pc {
+                                                    let _ = bt.set_mic_muted(next).await;
+                                                }
+                                                let _ = bt
+                                                    .send_call_command(
+                                                        peer_id,
+                                                        cid,
+                                                        anchor_sdk::calls::CallCommandAction::SetMute,
+                                                        next,
+                                                        audio_on_pc,
+                                                    )
+                                                    .await;
+                                            });
+                                        })),
+                                    )
+                                    .when(bt_connected, |r| {
+                                        r.child(
+                                            seg_btn(
+                                                "calls-tab-route",
+                                                if audio_on_pc {
+                                                    "Audio: PC"
+                                                } else {
+                                                    "Audio: Phone"
+                                                },
+                                                audio_on_pc,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let bt = this.core.bluetooth.clone();
+                                                let cid = cid_route.clone();
+                                                let next = !audio_on_pc;
+                                                this.rt.spawn(async move {
+                                                    let _ =
+                                                        bt.set_call_audio_route(peer_id, next).await;
+                                                    let _ = bt
+                                                        .send_call_command(
+                                                            peer_id,
+                                                            cid,
+                                                            anchor_sdk::calls::CallCommandAction::SetAudioRoute,
+                                                            muted,
+                                                            next,
+                                                        )
+                                                        .await;
+                                                });
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        quiet_btn("calls-tab-end", "End call")
+                                            .border_color(theme::danger())
+                                            .text_color(theme::danger())
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let bt = this.core.bluetooth.clone();
+                                                let cid = cid_end.clone();
+                                                this.rt.spawn(async move {
+                                                    let _ = bt.end_call(peer_id, Some(cid)).await;
+                                                });
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            // Dialer input at top
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_subhead("Dial number"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text_input_box(
+                                    "call-number-input",
+                                    &self.call_number_draft,
+                                    "Enter phone number or search contacts…",
+                                    dial_focused,
+                                    false,
+                                )
+                                .flex_1()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        this.active_input = ActiveInput::CallNumber;
+                                        this.call_number_draft.handle_mouse_down(event);
+                                        window.focus(&this.focus_handle);
+                                        cx.notify();
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _window, cx| {
+                                        if this.active_input == ActiveInput::CallNumber
+                                            && this.call_number_draft.handle_mouse_move(event)
+                                        {
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                            .when(has_query, |row| {
+                                row.child(quiet_btn("call-number-clear", "Clear").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.call_number_draft.clear();
+                                        this.call_dial_feedback = None;
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(primary_btn("call-dial-btn", "Call").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.submit_dial_call(peer_id, cx);
+                                }),
+                            )),
+                    )
+                    .when_some(feedback, |col, msg| {
+                        col.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::warning())
+                                .child(msg),
+                        )
+                    }),
+            )
+            // Contacts list
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_subhead(&format!(
+                                "Contacts ({})",
+                                filtered_contacts.len()
+                            )))
+                            .child(quiet_btn("calls-refresh-contacts", "Refresh").on_click(
+                                cx.listener(move |this, _, _, _| {
+                                    let sms = this.core.sms.clone();
+                                    this.rt.spawn(async move {
+                                        sms.request_conversations(peer_id).await;
+                                    });
+                                }),
+                            )),
+                    )
+                    .child(if filtered_contacts.is_empty() {
+                        let msg = if all_contacts.is_empty() {
+                            "No synced contacts yet — connect your phone to load contacts, or enter any number above to call."
+                        } else {
+                            "No matching contacts — press Call to dial the entered number."
+                        };
+                        empty_state(msg).into_any_element()
+                    } else {
+                        div()
+                            .id("calls-contacts-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .border_t_1()
+                            .border_color(theme::border())
+                            .flex()
+                            .flex_col()
+                            .children(filtered_contacts.into_iter().enumerate().map(
+                                |(idx, contact)| {
+                                    let number = contact.address.clone();
+                                    let name = contact.display_name.clone();
+                                    let subtitle = if name != number {
+                                        number.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                    list_row(
+                                        name,
+                                        subtitle,
+                                        Some(
+                                            quiet_btn(
+                                                SharedString::from(format!("call-contact-{idx}")),
+                                                "Call",
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.call_dial_feedback = None;
+                                                let bt = this.core.bluetooth.clone();
+                                                let sys = this.core.system.clone();
+                                                let num = number.clone();
+                                                this.rt.spawn(async move {
+                                                    if let Err(err) =
+                                                        bt.dial_call(peer_id, num.clone()).await
+                                                    {
+                                                        sys.push_log(format!(
+                                                            "failed to dial {num}: {err}"
+                                                        ));
+                                                    } else {
+                                                        sys.push_log(format!("dialing {num}"));
+                                                    }
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .into_any_element(),
+                                        ),
+                                    )
+                                },
+                            ))
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CallContact {
+    display_name: String,
+    address: String,
+}
+
+fn normalize_phone_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+fn extract_call_contacts(threads: &[anchor_core::SmsThreadSummary]) -> Vec<CallContact> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for thread in threads {
+        let addr = thread.address.trim();
+        if addr.is_empty() || anchor_core::sanitize_phone_number(addr).is_err() {
+            continue;
+        }
+        let digits = normalize_phone_digits(addr);
+        let dedupe_key = if digits.is_empty() {
+            addr.to_ascii_lowercase()
+        } else {
+            digits
+        };
+        if !seen.insert(dedupe_key) {
+            continue;
+        }
+        let display_name = if thread.display_name.trim().is_empty() {
+            addr.to_string()
+        } else {
+            thread.display_name.trim().to_string()
+        };
+        out.push(CallContact {
+            display_name,
+            address: addr.to_string(),
+        });
+    }
+    out
+}
+
+fn filter_call_contacts<'a>(contacts: &'a [CallContact], query: &str) -> Vec<&'a CallContact> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return contacts.iter().collect();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let query_digits = normalize_phone_digits(trimmed);
+    contacts
+        .iter()
+        .filter(|c| {
+            c.display_name.to_ascii_lowercase().contains(&lower)
+                || c.address.to_ascii_lowercase().contains(&lower)
+                || (!query_digits.is_empty()
+                    && normalize_phone_digits(&c.address).contains(&query_digits))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod call_contacts_tests {
+    use super::*;
+    use anchor_core::SmsThreadSummary;
+
+    fn thread(id: i64, name: &str, address: &str) -> SmsThreadSummary {
+        SmsThreadSummary {
+            thread_id: id,
+            display_name: name.into(),
+            address: address.into(),
+            avatar_jpeg: Vec::new(),
+            last_body: String::new(),
+            last_timestamp_ms: 0,
+            unread: false,
+        }
+    }
+
+    #[test]
+    fn extract_deduplicates_by_digits_and_skips_non_dialable() {
+        let threads = vec![
+            thread(1, "Alex Rivera", "+1 (555) 014-2000"),
+            thread(2, "Alex Duplicate", "+15550142000"),
+            thread(3, "Bank Alerts", "ALERT"),
+            thread(4, "", "+1 555-0199"),
+        ];
+        let contacts = extract_call_contacts(&threads);
+        assert_eq!(contacts.len(), 2);
+        assert_eq!(contacts[0].display_name, "Alex Rivera");
+        assert_eq!(contacts[0].address, "+1 (555) 014-2000");
+        assert_eq!(contacts[1].display_name, "+1 555-0199");
+        assert_eq!(contacts[1].address, "+1 555-0199");
+    }
+
+    #[test]
+    fn filter_matches_by_name_formatted_number_and_digits() {
+        let contacts = vec![
+            CallContact {
+                display_name: "Alex Rivera".into(),
+                address: "+1 (555) 014-2000".into(),
+            },
+            CallContact {
+                display_name: "Maya Chen".into(),
+                address: "+1 555-0199".into(),
+            },
+        ];
+        assert_eq!(filter_call_contacts(&contacts, "").len(), 2);
+        assert_eq!(filter_call_contacts(&contacts, "maya").len(), 1);
+        assert_eq!(filter_call_contacts(&contacts, "5550142").len(), 1);
+        assert_eq!(filter_call_contacts(&contacts, "9999").len(), 0);
     }
 }

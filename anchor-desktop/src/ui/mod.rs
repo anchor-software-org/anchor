@@ -14,8 +14,8 @@ use std::collections::HashSet;
 
 use anchor_core::AnchorCore;
 use anchor_sdk::{
-    IncomingPairingInfo, PeerEvent, PeerId, PeerSnapshot, camera, commands, files, media, screen,
-    sms,
+    IncomingPairingInfo, PeerEvent, PeerId, PeerSnapshot, calls, camera, commands, files, media,
+    screen, sms,
 };
 use gpui::{
     AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -37,6 +37,7 @@ enum PeerTab {
     Display,
     Files,
     Messages,
+    Calls,
     Camera,
     Media,
     Commands,
@@ -49,6 +50,7 @@ impl PeerTab {
             PeerTab::Display => "Display",
             PeerTab::Files => "Files",
             PeerTab::Messages => "Messages",
+            PeerTab::Calls => "Calls",
             PeerTab::Camera => "Camera",
             PeerTab::Media => "Media",
             PeerTab::Commands => "Commands",
@@ -61,6 +63,7 @@ impl PeerTab {
             PeerTab::Display => icons::IC_SAILBOAT,
             PeerTab::Files => icons::IC_FOLDER,
             PeerTab::Messages => icons::IC_MESSAGE,
+            PeerTab::Calls => icons::IC_PHONE,
             PeerTab::Camera => icons::IC_CAMERA,
             PeerTab::Media => icons::IC_MUSIC,
             PeerTab::Commands => icons::IC_TERMINAL,
@@ -78,6 +81,7 @@ impl PeerTab {
                 PeerTab::Display,
                 PeerTab::Files,
                 PeerTab::Messages,
+                PeerTab::Calls,
                 PeerTab::Camera,
                 PeerTab::Media,
             ];
@@ -91,6 +95,9 @@ impl PeerTab {
         }
         if peer.has_capability(sms::CAPABILITY_NAME, sms::CAPABILITY_MAJOR) {
             tabs.push(PeerTab::Messages);
+        }
+        if peer.has_capability(calls::CAPABILITY_NAME, calls::CAPABILITY_MAJOR) {
+            tabs.push(PeerTab::Calls);
         }
         if peer.has_capability(camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR) {
             tabs.push(PeerTab::Camera);
@@ -171,6 +178,7 @@ enum ActiveInput {
     CmdShell,
     VirtualWidth,
     VirtualHeight,
+    CallNumber,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +221,8 @@ pub struct AnchorApp {
     cmd_name_draft: TextFieldState,
     cmd_shell_draft: TextFieldState,
     cmd_detach_draft: bool,
+    call_number_draft: TextFieldState,
+    call_dial_feedback: Option<String>,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
     themes_panel: gpui::Entity<themes_view::ThemesPanel>,
 }
@@ -308,6 +318,8 @@ impl AnchorApp {
             cmd_name_draft: TextFieldState::default(),
             cmd_shell_draft: TextFieldState::default(),
             cmd_detach_draft: false,
+            call_number_draft: TextFieldState::default(),
+            call_dial_feedback: None,
             messages_panel,
             themes_panel,
         }
@@ -369,6 +381,32 @@ impl AnchorApp {
         cx.notify();
     }
 
+    fn submit_dial_call(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
+        let raw = self.call_number_draft.text().trim().to_string();
+        match anchor_core::sanitize_phone_number(&raw) {
+            Ok(number) => {
+                self.call_dial_feedback = None;
+                let bt = self.core.bluetooth.clone();
+                let system = self.core.system.clone();
+                self.rt.spawn(async move {
+                    if let Err(err) = bt.dial_call(peer_id, number.clone()).await {
+                        system.push_log(format!("failed to dial {number}: {err}"));
+                    } else {
+                        system.push_log(format!("dialing {number}"));
+                    }
+                });
+            }
+            Err(_) => {
+                self.call_dial_feedback = Some(if raw.is_empty() {
+                    "Enter a phone number or select a contact below".to_string()
+                } else {
+                    "Enter a valid phone number or click Call on a matching contact".to_string()
+                });
+            }
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -403,11 +441,19 @@ impl AnchorApp {
             return;
         }
         if !self.palette_open {
-            // Route keyboard input to focused inline text boxes (Logs search, Command creation, Virtual display).
+            // Route keyboard input to focused inline text boxes (Logs search, Command creation, Virtual display, Call dialer).
             let target = if self.active_input != ActiveInput::None {
                 self.active_input
             } else if self.route == Route::Global(GlobalView::System) {
                 ActiveInput::LogSearch
+            } else if matches!(
+                self.route,
+                Route::Peer {
+                    tab: PeerTab::Calls,
+                    ..
+                }
+            ) {
+                ActiveInput::CallNumber
             } else {
                 ActiveInput::None
             };
@@ -432,13 +478,28 @@ impl AnchorApp {
                             ..Default::default()
                         },
                     ),
+                    ActiveInput::CallNumber => {
+                        (&mut self.call_number_draft, TextFieldOpts::default())
+                    }
                     ActiveInput::None => unreachable!(),
                 };
                 match field.handle_key_down(event, cx, opts) {
-                    TextFieldKeyOutcome::Changed => cx.notify(),
+                    TextFieldKeyOutcome::Changed => {
+                        if target == ActiveInput::CallNumber {
+                            self.call_dial_feedback = None;
+                        }
+                        cx.notify();
+                    }
                     TextFieldKeyOutcome::Escape => {
                         if target == ActiveInput::LogSearch {
                             self.log_search.clear();
+                        } else if target == ActiveInput::CallNumber {
+                            if !self.call_number_draft.is_empty() {
+                                self.call_number_draft.clear();
+                                self.call_dial_feedback = None;
+                            } else {
+                                self.active_input = ActiveInput::None;
+                            }
                         } else {
                             self.active_input = ActiveInput::None;
                         }
@@ -461,6 +522,13 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Submit => {
                         if matches!(target, ActiveInput::CmdName | ActiveInput::CmdShell) {
                             self.submit_new_command(cx);
+                        } else if target == ActiveInput::CallNumber
+                            && let Route::Peer {
+                                id,
+                                tab: PeerTab::Calls,
+                            } = self.route
+                        {
+                            self.submit_dial_call(id, cx);
                         }
                     }
                     TextFieldKeyOutcome::Ignored => {}

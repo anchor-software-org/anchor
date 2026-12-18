@@ -28,6 +28,7 @@ object CallsProtocol {
         val action: CallCommandAction,
         val muted: Boolean,
         val audioOnPc: Boolean,
+        val phoneNumber: String = "",
     )
 
     data class PairOffer(
@@ -111,11 +112,13 @@ object CallsProtocol {
         action: CallCommandAction,
         muted: Boolean = false,
         audioOnPc: Boolean = false,
+        phoneNumber: String = "",
     ): ByteArray = CallCommand.newBuilder()
         .setCallId(callId)
         .setAction(action)
         .setMuted(muted)
         .setAudioOnPc(audioOnPc)
+        .setPhoneNumber(phoneNumber)
         .build()
         .toByteArray()
 
@@ -125,6 +128,7 @@ object CallsProtocol {
             action = it.action,
             muted = it.muted,
             audioOnPc = it.audioOnPc,
+            phoneNumber = it.phoneNumber,
         )
     }
 

@@ -34,6 +34,7 @@ enum CallCommandAction {
   CALL_COMMAND_ACTION_HANGUP = 3;
   CALL_COMMAND_ACTION_SET_MUTE = 4;
   CALL_COMMAND_ACTION_SET_AUDIO_ROUTE = 5;
+  CALL_COMMAND_ACTION_DIAL = 6;
 }
 
 message CallCommand {
@@ -41,6 +42,7 @@ message CallCommand {
   CallCommandAction action = 2;
   bool muted = 3;
   bool audio_on_pc = 4;
+  string phone_number = 5;
 }
 
 message BluetoothPairOffer {

@@ -655,6 +655,204 @@ async fn calls_capability_ringing_answer_mute_route_hangup_and_disconnect_cleanu
     phone.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_capability_dial_validation_and_end_call_over_quic() {
+    use anchor_sdk::{LinkPreference, PeerEvent, SessionEvent, calls};
+
+    let (d_id, d_fp) = make_cert();
+    let (p_id, p_fp) = make_cert();
+    let desktop_peer = PeerId([0xC3; NODE_ID_BYTES]);
+    let phone_peer = PeerId([0xC4; NODE_ID_BYTES]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = AnchorCore::start(CoreConfig {
+        endpoint: EndpointConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            identity: d_id,
+            session_identity: SessionIdentity {
+                node_id: desktop_peer.0,
+                display_name: "Workstation".into(),
+                device_kind: v2::DeviceKind::Desktop as i32,
+                endpoints: vec![v2::EndpointAdvertisement {
+                    endpoint_id: "io.anchor.desktop".into(),
+                    capabilities: vec![calls::advertisement()],
+                }],
+            },
+        },
+        shared_folder: dir.path().to_path_buf(),
+        environment: EnvironmentCapabilities::default(),
+        output_backend: Box::new(VirtualOutputBackend::default()),
+    })
+    .unwrap();
+
+    let phone = PeersHandle::start(EndpointConfig {
+        bind_address: "127.0.0.1:0".parse().unwrap(),
+        identity: p_id,
+        session_identity: SessionIdentity {
+            node_id: phone_peer.0,
+            display_name: "Pixel 9 Pro".into(),
+            device_kind: v2::DeviceKind::Phone as i32,
+            endpoints: vec![],
+        },
+    })
+    .unwrap();
+
+    core.peers
+        .add_trusted_peer(TrustedPeer {
+            id: phone_peer,
+            display_name: "Pixel 9 Pro".into(),
+            device_kind: v2::DeviceKind::Phone as i32,
+            certificate_fingerprint: p_fp,
+            server_name: "anchor.local".into(),
+        })
+        .await
+        .unwrap();
+    core.peers
+        .record_address(
+            phone_peer,
+            PeerEndpoint::Udp(phone.local_addr()),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+    phone
+        .add_trusted_peer(TrustedPeer {
+            id: desktop_peer,
+            display_name: "Workstation".into(),
+            device_kind: v2::DeviceKind::Desktop as i32,
+            certificate_fingerprint: d_fp,
+            server_name: "anchor.local".into(),
+        })
+        .await
+        .unwrap();
+    phone
+        .record_address(
+            desktop_peer,
+            PeerEndpoint::Udp(core.peers.local_addr()),
+            LinkKind::LanWifi,
+        )
+        .await
+        .unwrap();
+    core.peers.connect(phone_peer).await.unwrap();
+
+    let mut phone_ev = phone.subscribe();
+    let (_, sess) = phone
+        .session_for(desktop_peer, LinkPreference::Fastest)
+        .await
+        .unwrap()
+        .expect("phone session");
+    let (_, cid) = sess
+        .request_capability_open(
+            "io.anchor.desktop",
+            calls::CAPABILITY_NAME,
+            calls::CAPABILITY_MAJOR,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Validation rejects empty, whitespace, and non-dialable strings.
+    assert!(core.bluetooth.dial_call(phone_peer, "").await.is_err());
+    assert!(core.bluetooth.dial_call(phone_peer, "   ").await.is_err());
+    assert!(
+        core.bluetooth
+            .dial_call(phone_peer, "not-a-number")
+            .await
+            .is_err()
+    );
+
+    // 2. Desktop dials a valid number -> Phone receives CallCommandAction::Dial over QUIC.
+    core.bluetooth
+        .dial_call(phone_peer, "  +1 (555) 019-9000  ")
+        .await
+        .unwrap();
+
+    let dial_received = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(PeerEvent::SessionEvent {
+                event:
+                    SessionEvent::CapabilityRecord {
+                        type_url, payload, ..
+                    },
+                ..
+            }) = phone_ev.recv().await
+                && type_url == calls::COMMAND_TYPE_URL
+            {
+                return calls::decode_command(&payload).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("phone should receive Dial command");
+    assert_eq!(dial_received.action, calls::CallCommandAction::Dial as i32);
+    assert_eq!(dial_received.phone_number, "+1 (555) 019-9000");
+
+    // 3. Phone reports active outgoing call -> Desktop calls end_call(None) -> Phone receives Hangup.
+    sess.send_record(
+        cid,
+        calls::STATE_TYPE_URL,
+        calls::encode_state(calls::CallState {
+            call_id: "c-200".into(),
+            caller_name: "Jordan Lee".into(),
+            caller_number: "+1 (555) 019-9000".into(),
+            phase: calls::CallStatePhase::Active as i32,
+            muted: false,
+            audio_on_pc: true,
+            started_at_unix_ms: 1_700_000_000_000,
+            can_answer: false,
+            can_hangup: true,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut bt_rx = core.bluetooth.watch();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if bt_rx
+                .borrow()
+                .call_audio
+                .active_call
+                .as_ref()
+                .is_some_and(|c| c.call_id == "c-200" && c.phase == CallPhase::Active)
+            {
+                return;
+            }
+            bt_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("desktop should observe active outgoing call");
+
+    core.bluetooth.end_call(phone_peer, None).await.unwrap();
+
+    let hangup_received = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(PeerEvent::SessionEvent {
+                event:
+                    SessionEvent::CapabilityRecord {
+                        type_url, payload, ..
+                    },
+                ..
+            }) = phone_ev.recv().await
+                && type_url == calls::COMMAND_TYPE_URL
+            {
+                return calls::decode_command(&payload).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("phone should receive Hangup command");
+    assert_eq!(
+        hangup_received.action,
+        calls::CallCommandAction::Hangup as i32
+    );
+    assert_eq!(hangup_received.call_id, "c-200");
+
+    core.shutdown().await;
+    phone.shutdown().await;
+}
+
 #[derive(Clone, Debug)]
 enum BtAction {
     Power(bool),
