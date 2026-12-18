@@ -988,6 +988,30 @@ class NetworkPlugin(
                             .put("timestamp", notification.postedAtUnixMs / 1000L)
                     }
                 }
+                NotificationsProtocol.INVOKE_ACTION_TYPE_URL -> {
+                    val invoke = NotificationsProtocol.decodeInvokeAction(event.payload)
+                    JSONObject().apply {
+                        put("plugin_id", "foghorn").put("type", "invoke_action")
+                            .put("notification_id", invoke.notificationId)
+                            .put("action_id", invoke.actionId)
+                    }
+                }
+                NotificationsProtocol.REPLY_TYPE_URL -> {
+                    val reply = NotificationsProtocol.decodeReply(event.payload)
+                    JSONObject().apply {
+                        put("plugin_id", "foghorn").put("type", "reply")
+                            .put("notification_id", reply.notificationId)
+                            .put("action_id", reply.actionId)
+                            .put("reply_text", reply.replyText)
+                    }
+                }
+                NotificationsProtocol.DISMISSED_TYPE_URL -> {
+                    val dismissed = NotificationsProtocol.decodeDismissed(event.payload)
+                    JSONObject().apply {
+                        put("plugin_id", "foghorn").put("type", "dismiss")
+                            .put("notification_id", dismissed.notificationId)
+                    }
+                }
                 ScreenProtocol.OUTPUT_LIST_TYPE_URL -> {
                     val outputs = ScreenProtocol.decodeOutputList(event.payload)
                     JSONObject().apply {
