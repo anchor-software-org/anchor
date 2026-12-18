@@ -368,6 +368,34 @@ fn main() {
     // Bidirectional Linux desktop notifications (Phone -> notify-rust, Desktop dbus-monitor -> Phone).
     desktop_notifications::spawn(core.clone(), rt_handle.clone());
 
+    // Instant URL Handoff: open validated inbound http(s):// URLs from connected peers.
+    {
+        let mut url_rx = core.subscribe_open_url();
+        let sys = core.system.clone();
+        rt.spawn(async move {
+            loop {
+                match url_rx.recv().await {
+                    Ok(ev) => match anchor::platform::portal::open_url(&ev.url) {
+                        Ok(()) => {
+                            sys.push_log(format!(
+                                "opened URL from peer {:02x}{:02x}…: {}",
+                                ev.peer.0[0], ev.peer.0[1], ev.url
+                            ));
+                        }
+                        Err(err) => {
+                            sys.push_log(format!(
+                                "rejected URL from peer {:02x}{:02x}…: {err}",
+                                ev.peer.0[0], ev.peer.0[1]
+                            ));
+                        }
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                }
+            }
+        });
+    }
+
     // Spawn native Linux Wayland StatusNotifierItem system tray icon.
     let (tray_ready_tx, mut tray_ready_rx) = tokio::sync::oneshot::channel();
     {

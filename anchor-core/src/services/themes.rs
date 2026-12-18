@@ -7,6 +7,12 @@ const MAX_SYNCED_THEMES: usize = 64;
 const MAX_THEME_JSON_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenUrlEvent {
+    pub peer: PeerId,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncedThemeEntry {
     pub id: String,
     pub name: String,
@@ -33,11 +39,13 @@ pub struct ThemesHandle {
     open_outbound: std::sync::Arc<tokio::sync::Mutex<HashMap<(PeerId, SessionGen), u64>>>,
     state_tx: watch::Sender<ThemesState>,
     state_rx: watch::Receiver<ThemesState>,
+    open_url_tx: broadcast::Sender<OpenUrlEvent>,
 }
 
 impl ThemesHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (state_tx, state_rx) = watch::channel(ThemesState::default());
+        let (open_url_tx, _) = broadcast::channel(64);
         let open_outbound = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
         let mut peer_events = peers.subscribe();
@@ -45,6 +53,7 @@ impl ThemesHandle {
         let ev_tx = state_tx.clone();
         let ev_rx = state_rx.clone();
         let ev_cache = open_outbound.clone();
+        let ev_open_url_tx = open_url_tx.clone();
         tokio::spawn(async move {
             loop {
                 match peer_events.recv().await {
@@ -135,6 +144,18 @@ impl ThemesHandle {
                             });
                         }
                     }
+                    Ok(PeerEvent::SessionEvent {
+                        peer,
+                        event:
+                            anchor_sdk::SessionEvent::CapabilityRecord {
+                                type_url, payload, ..
+                            },
+                        ..
+                    }) if type_url == anchor_sdk::device::OPEN_URL_TYPE_URL => {
+                        if let Ok(url) = anchor_sdk::device::decode_validated_open_url(&payload) {
+                            let _ = ev_open_url_tx.send(OpenUrlEvent { peer, url });
+                        }
+                    }
                     Ok(PeerEvent::Disconnected { peer, generation }) => {
                         ev_cache.lock().await.remove(&(peer, generation));
                         ev_tx.send_modify(|s| {
@@ -152,7 +173,41 @@ impl ThemesHandle {
             open_outbound,
             state_tx,
             state_rx,
+            open_url_tx,
         }
+    }
+
+    pub fn subscribe_open_url(&self) -> broadcast::Receiver<OpenUrlEvent> {
+        self.open_url_tx.subscribe()
+    }
+
+    pub async fn send_open_url(&self, peer: PeerId, url: String) -> Result<(), String> {
+        let payload = anchor_sdk::device::encode_open_url(&url)?;
+        let Some((session_gen, session)) = self
+            .peers
+            .session_for(peer, LinkPreference::Fastest)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Err("peer not connected".into());
+        };
+        let mut cache = self.open_outbound.lock().await;
+        let cid = crate::wire::ensure_capability_open(
+            &self.peers,
+            peer,
+            session_gen,
+            &session,
+            anchor_sdk::device::CAPABILITY_NAME,
+            anchor_sdk::device::CAPABILITY_MAJOR,
+            &mut cache,
+        )
+        .await?;
+        drop(cache);
+        session
+            .send_record(cid, anchor_sdk::device::OPEN_URL_TYPE_URL, payload)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub fn state(&self) -> ThemesState {

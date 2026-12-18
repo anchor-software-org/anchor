@@ -29,4 +29,4 @@ pub use system::{
     CapabilityStatus, DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, SessionKind,
     SystemHandle, SystemState, WindowControlsMode,
 };
-pub use themes::{RemoteThemeCatalog, SyncedThemeEntry, ThemesHandle, ThemesState};
+pub use themes::{OpenUrlEvent, RemoteThemeCatalog, SyncedThemeEntry, ThemesHandle, ThemesState};

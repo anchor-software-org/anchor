@@ -8,15 +8,40 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.content.IntentCompat
 import com.anchor.data.ConnectionStatus
+import org.anchor.sdk.DeviceProtocol
 
 /**
- * Invisible entry point for the system share sheet. Grabs the shared content
- * URI(s), hands them to [com.anchor.plugin.FileTransferPlugin.sendFile], and
- * finishes immediately — the transfer runs in the process-scoped plugin.
+ * Invisible entry point for the system share sheet.
+ *
+ * - If a `text/plain` share contains a valid `http(s)://` URL, sends it via
+ *   Instant URL Handoff (`OpenUrl` on `org.anchor.device@1`) so the desktop
+ *   opens it directly in its default browser.
+ * - Otherwise grabs the shared content URI(s), hands them to
+ *   [com.anchor.plugin.FileTransferPlugin.sendFile], and finishes immediately.
  */
 class ShareActivity : ComponentActivity() {
 
-    private companion object { const val TAG = "anchor.share" }
+    companion object {
+        private const val TAG = "anchor.share"
+
+        /**
+         * Extract the first valid `http://` or `https://` URL from shared text.
+         * Handles both bare URLs and "Title\nhttps://example.com" shares.
+         */
+        fun extractSharedUrl(text: String?): String? {
+            if (text.isNullOrBlank()) return null
+            DeviceProtocol.validateHandoffUrlOrNull(text)?.let { return it }
+            for (rawToken in text.split(Regex("\\s+"))) {
+                val candidate = rawToken.trim().trimEnd(',', '.', ')', ']', '>', '"', '\'')
+                if (candidate.startsWith("http://", ignoreCase = true) ||
+                    candidate.startsWith("https://", ignoreCase = true)
+                ) {
+                    DeviceProtocol.validateHandoffUrlOrNull(candidate)?.let { return it }
+                }
+            }
+            return null
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,9 +49,20 @@ class ShareActivity : ComponentActivity() {
         val app = application as AnchorApplication
         app.ensurePluginsStarted()
 
+        val sharedUrl = extractSharedTextUrl(intent)
         val uris = extractUris(intent)
-        Log.i(TAG, "Share intent action=${intent.action} type=${intent.type} data=${intent.data} clipData=${intent.clipData?.itemCount} uris=${uris.size} state=${app.connectionState.value.status}")
+        Log.i(TAG, "Share intent action=${intent.action} type=${intent.type} hasUrl=${sharedUrl != null} uris=${uris.size} state=${app.connectionState.value.status}")
         when {
+            sharedUrl != null -> {
+                if (app.connectionState.value.status != ConnectionStatus.CONNECTED) {
+                    toast("Open Anchor and connect to your computer first")
+                } else if (app.networkPlugin.sendOpenUrl(sharedUrl)) {
+                    Log.i(TAG, "Dispatched OpenUrl handoff to desktop")
+                    toast("Opening link on your computer…")
+                } else {
+                    toast("Computer is not ready to open links")
+                }
+            }
             uris.isEmpty() ->
                 toast("Nothing to send to your computer")
             app.connectionState.value.status != ConnectionStatus.CONNECTED ->
@@ -41,6 +77,15 @@ class ShareActivity : ComponentActivity() {
             }
         }
         finish()
+    }
+
+    private fun extractSharedTextUrl(intent: Intent): String? {
+        if (intent.action != Intent.ACTION_SEND) return null
+        val mime = intent.type ?: return null
+        if (!mime.startsWith("text/", ignoreCase = true)) return null
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
+            ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+        return extractSharedUrl(text)
     }
 
     private fun extractUris(intent: Intent): List<Uri> = when (intent.action) {

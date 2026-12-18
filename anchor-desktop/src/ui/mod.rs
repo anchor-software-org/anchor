@@ -171,6 +171,7 @@ enum ActiveInput {
     CmdShell,
     VirtualWidth,
     VirtualHeight,
+    SendUrl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +214,8 @@ pub struct AnchorApp {
     cmd_name_draft: TextFieldState,
     cmd_shell_draft: TextFieldState,
     cmd_detach_draft: bool,
+    send_url_draft: TextFieldState,
+    send_url_error: Option<String>,
     messages_panel: gpui::Entity<messages::MessagesPanel>,
     themes_panel: gpui::Entity<themes_view::ThemesPanel>,
 }
@@ -308,6 +311,8 @@ impl AnchorApp {
             cmd_name_draft: TextFieldState::default(),
             cmd_shell_draft: TextFieldState::default(),
             cmd_detach_draft: false,
+            send_url_draft: TextFieldState::default(),
+            send_url_error: None,
             messages_panel,
             themes_panel,
         }
@@ -331,6 +336,39 @@ impl AnchorApp {
         let pid = peer.id;
         self.messages_panel
             .update(cx, |panel, cx| panel.set_peer(pid, cx));
+        cx.notify();
+    }
+
+    fn submit_send_url(&mut self, peer_id: PeerId, cx: &mut Context<Self>) {
+        let raw = self.send_url_draft.text().to_string();
+        match anchor_sdk::device::validate_handoff_url(&raw) {
+            Ok(validated) => {
+                self.send_url_draft.clear();
+                self.send_url_error = None;
+                self.active_input = ActiveInput::None;
+                let core = self.core.clone();
+                let url_for_log = validated.clone();
+                self.rt.spawn(async move {
+                    match core.send_open_url(peer_id, validated).await {
+                        Ok(()) => {
+                            core.system.push_log(format!(
+                                "sent URL to peer {:02x}{:02x}…: {url_for_log}",
+                                peer_id.0[0], peer_id.0[1]
+                            ));
+                        }
+                        Err(err) => {
+                            core.system.push_log(format!(
+                                "failed to send URL to peer {:02x}{:02x}…: {err}",
+                                peer_id.0[0], peer_id.0[1]
+                            ));
+                        }
+                    }
+                });
+            }
+            Err(err) => {
+                self.send_url_error = Some(err);
+            }
+        }
         cx.notify();
     }
 
@@ -432,10 +470,16 @@ impl AnchorApp {
                             ..Default::default()
                         },
                     ),
+                    ActiveInput::SendUrl => (&mut self.send_url_draft, TextFieldOpts::default()),
                     ActiveInput::None => unreachable!(),
                 };
                 match field.handle_key_down(event, cx, opts) {
-                    TextFieldKeyOutcome::Changed => cx.notify(),
+                    TextFieldKeyOutcome::Changed => {
+                        if target == ActiveInput::SendUrl {
+                            self.send_url_error = None;
+                        }
+                        cx.notify();
+                    }
                     TextFieldKeyOutcome::Escape => {
                         if target == ActiveInput::LogSearch {
                             self.log_search.clear();
@@ -461,6 +505,10 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Submit => {
                         if matches!(target, ActiveInput::CmdName | ActiveInput::CmdShell) {
                             self.submit_new_command(cx);
+                        } else if target == ActiveInput::SendUrl
+                            && let Route::Peer { id, .. } = self.route
+                        {
+                            self.submit_send_url(id, cx);
                         }
                     }
                     TextFieldKeyOutcome::Ignored => {}
