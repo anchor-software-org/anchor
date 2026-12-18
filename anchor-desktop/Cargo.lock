@@ -117,7 +117,6 @@ dependencies = [
 [[package]]
 name = "anchor-pipewire"
 version = "0.1.0"
-source = "git+https://github.com/anchor-software-org/anchor-pipewire?rev=22a62af27c63b35cdec528a75df81645ba0c54d6#22a62af27c63b35cdec528a75df81645ba0c54d6"
 dependencies = [
  "libc",
 ]

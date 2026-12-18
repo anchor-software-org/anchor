@@ -98,5 +98,5 @@ pub fn try_create_gpu_buf(state: &mut AnchorState) -> Result<DrmBufParams, Strin
     }
     let modifier = drm::buffer::DrmModifier::from(0u64);
 
-    Ok(DrmBufParams { fd, bo: std::sync::Arc::new(bo), stride, offset, modifier })
+    Ok(DrmBufParams { fd, bo: Some(std::sync::Arc::new(bo)), stride, offset, modifier })
 }

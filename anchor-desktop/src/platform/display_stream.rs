@@ -190,7 +190,10 @@ fn run_capture_and_stream(
     let vaapi_ctx = VaapiDeviceCtx::try_new("auto");
     let mut encoder: Option<VaapiEncoder> = None;
     let mut enc_dims = (0u32, 0u32);
-    let mut cpu_fallback = false;
+    let mut cpu_fallback = vaapi_ctx.is_none();
+    if cpu_fallback {
+        let _ = backend.prefer_cpu_capture();
+    }
     let mut seq = 0u64;
     let started = Instant::now();
     let sys_settings = system.state().settings;
@@ -277,22 +280,50 @@ fn run_capture_and_stream(
         let encoded_au: Option<Vec<u8>> = if !cpu_fallback
             && let Some(dmabuf) = frame.dma_buf.as_ref()
         {
-            match enc.encode_dmabuf(
-                dmabuf.fd.as_raw_fd(),
-                dmabuf.stride,
-                dmabuf.offset,
-                dmabuf.modifier.into(),
-                fourcc,
-            ) {
-                Ok((au, _)) => Some(au),
-                Err(err) => {
-                    system.push_log(format!(
-                        "DMA-BUF encode unavailable ({err}); switching to CPU capture"
-                    ));
-                    cpu_fallback = true;
-                    let _ = backend.prefer_cpu_capture();
-                    None
+            if enc.selected_encoder == "h264_vaapi" {
+                match enc.encode_dmabuf(
+                    dmabuf.fd.as_raw_fd(),
+                    dmabuf.stride,
+                    dmabuf.offset,
+                    dmabuf.modifier.into(),
+                    fourcc,
+                ) {
+                    Ok((au, _)) => Some(au),
+                    Err(err) => {
+                        system.push_log(format!(
+                            "DMA-BUF encode unavailable ({err}); switching to CPU capture"
+                        ));
+                        cpu_fallback = true;
+                        let _ = backend.prefer_cpu_capture();
+                        None
+                    }
                 }
+            } else if enc.vpp_available {
+                match enc.encode_dmabuf_vpp(
+                    dmabuf.fd.as_raw_fd(),
+                    dmabuf.stride,
+                    dmabuf.offset,
+                    dmabuf.modifier.into(),
+                    fourcc,
+                ) {
+                    Ok(packets) => Some(packets.into_iter().flatten().collect()),
+                    Err(err) => {
+                        system.push_log(format!(
+                            "DMA-BUF VPP encode unavailable ({err}); switching to CPU capture"
+                        ));
+                        cpu_fallback = true;
+                        let _ = backend.prefer_cpu_capture();
+                        None
+                    }
+                }
+            } else {
+                system.push_log(format!(
+                    "Encoder {} does not support DMA-BUF import; switching to CPU capture",
+                    enc.selected_encoder
+                ));
+                cpu_fallback = true;
+                let _ = backend.prefer_cpu_capture();
+                None
             }
         } else {
             let pixels = frame
@@ -402,7 +433,11 @@ fn run_capture_and_stream(
                                     "h": enc_dims.1,
                                     "fps": fps,
                                     "bitrate_kbps": bitrate_kbps,
-                                    "capture_mode": if cpu_fallback { "cpu" } else { "dmabuf" },
+                                    "capture_mode": if !cpu_fallback && frame.dma_buf.is_some() {
+                                        "dmabuf"
+                                    } else {
+                                        "cpu"
+                                    },
                                     "capture_avg_us": stats_capture_us / stats_frames as u64,
                                     "capture_max_us": stats_capture_max_us,
                                     "capture_errs": stats_capture_errs,

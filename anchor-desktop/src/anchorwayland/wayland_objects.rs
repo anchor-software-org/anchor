@@ -16,18 +16,35 @@ use wayland_protocols_wlr::screencopy::v1::client::zwlr_screencopy_manager_v1::Z
 #[derive(Debug)]
 pub struct DrmBufParams {
     pub fd: OwnedFd,
-    pub bo: Arc<BufferObject<()>>,
+    pub bo: Option<Arc<BufferObject<()>>>,
     pub stride: u32,
     pub offset: u32,
     pub modifier: DrmModifier,
 }
 
 impl DrmBufParams {
+    /// Construct from an externally owned DMA-BUF fd (e.g. PipeWire `SPA_DATA_DmaBuf`)
+    /// with no local GBM `BufferObject` backing.
+    pub fn from_dmabuf_fd(
+        fd: OwnedFd,
+        stride: u32,
+        offset: u32,
+        modifier: DrmModifier,
+    ) -> Self {
+        Self {
+            fd,
+            bo: None,
+            stride,
+            offset,
+            modifier,
+        }
+    }
+
     /// Fallible clone — duplicates the fd without panicking on failure.
     pub fn try_clone(&self) -> Result<Self, String> {
         Ok(Self {
             fd: self.fd.try_clone().map_err(|e| format!("Failed to dup DMA-BUF fd: {}", e))?,
-            bo: Arc::clone(&self.bo),
+            bo: self.bo.as_ref().map(Arc::clone),
             stride: self.stride,
             offset: self.offset,
             modifier: self.modifier,
@@ -44,7 +61,7 @@ impl DrmBufParams {
     ) -> Result<Self, String> {
         Ok(Self {
             fd: fd.try_clone().map_err(|e| format!("Failed to dup DMA-BUF fd: {}", e))?,
-            bo: Arc::clone(bo),
+            bo: Some(Arc::clone(bo)),
             stride,
             offset,
             modifier,
@@ -268,4 +285,29 @@ pub struct WloutputInfo {
     pub description: String,
     pub x: i32,
     pub y: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn drm_buf_params_from_dmabuf_fd_and_try_clone() {
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let fd = OwnedFd::from(dev_null);
+        let orig_raw = fd.as_raw_fd();
+        let params = DrmBufParams::from_dmabuf_fd(fd, 7680, 64, DrmModifier::from(0u64));
+        assert!(params.bo.is_none());
+        assert_eq!(params.stride, 7680);
+        assert_eq!(params.offset, 64);
+        assert_eq!(u64::from(params.modifier), 0);
+
+        let cloned = params.try_clone().expect("try_clone should dup fd");
+        assert!(cloned.bo.is_none());
+        assert_ne!(cloned.fd.as_raw_fd(), orig_raw);
+        assert_eq!(cloned.stride, 7680);
+        assert_eq!(cloned.offset, 64);
+        assert_eq!(u64::from(cloned.modifier), 0);
+    }
 }
