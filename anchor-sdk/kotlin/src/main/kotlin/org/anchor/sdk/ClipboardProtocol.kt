@@ -17,6 +17,41 @@ object ClipboardProtocol {
     const val CLEAR_TYPE_URL =
         "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear"
 
+    /** Maximum PNG payload size accepted for `org.anchor.clipboard@1` (900 KiB, under 1 MiB limit). */
+    const val MAX_PNG_BYTES = 900 * 1024
+
+    /** Canonical 8-byte PNG signature (`\x89PNG\r\n\x1a\n`). */
+    val PNG_MAGIC = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+    )
+
+    sealed class ClipboardContent {
+        data class Text(val text: String) : ClipboardContent()
+        data class Png(val bytes: ByteArray) : ClipboardContent() {
+            override fun equals(other: Any?): Boolean =
+                this === other || (other is Png && bytes.contentEquals(other.bytes))
+
+            override fun hashCode(): Int = bytes.contentHashCode()
+        }
+    }
+
+    fun isValidPng(bytes: ByteArray): Boolean {
+        if (bytes.size < PNG_MAGIC.size || bytes.size > MAX_PNG_BYTES) return false
+        for (i in PNG_MAGIC.indices) {
+            if (bytes[i] != PNG_MAGIC[i]) return false
+        }
+        return true
+    }
+
+    fun validatePng(bytes: ByteArray) {
+        require(bytes.size <= MAX_PNG_BYTES) {
+            "PNG payload too large (${bytes.size} bytes, max $MAX_PNG_BYTES bytes)"
+        }
+        require(isValidPng(bytes)) {
+            "payload does not start with PNG magic bytes"
+        }
+    }
+
     fun advertisement(): CapabilityAdvertisement = CapabilityAdvertisement.newBuilder()
         .setName(CAPABILITY_NAME)
         .setMajor(CAPABILITY_MAJOR)
@@ -49,12 +84,23 @@ object ClipboardProtocol {
             .toByteArray()
     }
 
+    fun encodePublishPng(originNodeId: ByteArray, revision: Long, png: ByteArray): ByteArray {
+        validatePng(png)
+        return encodePng(originNodeId, revision, png)
+    }
+
     data class Publication(
         val originNodeId: ByteArray,
         val revision: Long,
         val text: String? = null,
         val png: ByteArray? = null,
-    )
+    ) {
+        fun content(): ClipboardContent? = when {
+            text != null -> ClipboardContent.Text(text)
+            png != null -> ClipboardContent.Png(png)
+            else -> null
+        }
+    }
 
     data class Clear(val originNodeId: ByteArray, val revision: Long)
 
@@ -67,6 +113,8 @@ object ClipboardProtocol {
             png = publish.png.toByteArray().takeIf { publish.hasPng() },
         )
     }
+
+    fun decodePublishContent(bytes: ByteArray): ClipboardContent? = decodePublish(bytes).content()
 
     fun encodeClear(originNodeId: ByteArray, revision: Long): ByteArray {
         require(originNodeId.size == 32) { "originNodeId must be exactly 32 bytes" }

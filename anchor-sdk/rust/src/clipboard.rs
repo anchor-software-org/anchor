@@ -17,6 +17,46 @@ pub const PUBLISH_TYPE_URL: &str =
 pub const CLEAR_TYPE_URL: &str =
     "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear";
 
+/// Maximum PNG payload size accepted for `org.anchor.clipboard@1` records,
+/// leaving generous headroom beneath the 1 MiB SDK control-record ceiling.
+pub const MAX_PNG_BYTES: usize = 900 * 1024;
+
+/// Canonical 8-byte PNG signature (`\x89PNG\r\n\x1a\n`).
+pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PngValidationError {
+    #[error("payload does not start with PNG magic bytes")]
+    InvalidMagic,
+    #[error("PNG payload too large ({size} bytes, max {max} bytes)")]
+    PayloadTooLarge { size: usize, max: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Text(String),
+    Png(Vec<u8>),
+}
+
+/// Validate that `bytes` starts with the PNG signature and fits within `MAX_PNG_BYTES`.
+pub fn validate_png(bytes: &[u8]) -> Result<(), PngValidationError> {
+    if bytes.len() > MAX_PNG_BYTES {
+        return Err(PngValidationError::PayloadTooLarge {
+            size: bytes.len(),
+            max: MAX_PNG_BYTES,
+        });
+    }
+    if bytes.len() < PNG_MAGIC.len() || !bytes.starts_with(&PNG_MAGIC) {
+        return Err(PngValidationError::InvalidMagic);
+    }
+    Ok(())
+}
+
+/// Convenience predicate for `validate_png(bytes).is_ok()`.
+pub fn is_valid_png(bytes: &[u8]) -> bool {
+    validate_png(bytes).is_ok()
+}
+
 pub fn advertisement() -> v2::CapabilityAdvertisement {
     v2::CapabilityAdvertisement {
         name: CAPABILITY_NAME.into(),
@@ -68,8 +108,36 @@ pub fn encode_png(
     .encode_to_vec()
 }
 
+/// Validate `png` (magic bytes + `<= MAX_PNG_BYTES`) and encode a `ClipboardPublish` record.
+pub fn encode_publish_png(
+    origin_node_id: [u8; NODE_ID_BYTES],
+    revision: u64,
+    png: impl Into<Vec<u8>>,
+) -> Result<Vec<u8>, PngValidationError> {
+    let png = png.into();
+    validate_png(&png)?;
+    Ok(encode_png(origin_node_id, revision, png))
+}
+
 pub fn decode_publish(bytes: &[u8]) -> Result<ClipboardPublish, prost::DecodeError> {
     ClipboardPublish::decode(bytes)
+}
+
+pub fn decode_content(publish: ClipboardPublish) -> Option<ClipboardContent> {
+    match publish.content? {
+        v2::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text) => {
+            Some(ClipboardContent::Text(text))
+        }
+        v2::capabilities::clipboard::clipboard_publish::Content::Png(png) => {
+            Some(ClipboardContent::Png(png))
+        }
+    }
+}
+
+pub fn decode_publish_content(
+    bytes: &[u8],
+) -> Result<Option<ClipboardContent>, prost::DecodeError> {
+    Ok(decode_content(decode_publish(bytes)?))
 }
 
 pub fn encode_clear(origin_node_id: [u8; NODE_ID_BYTES], revision: u64) -> Vec<u8> {
@@ -114,6 +182,55 @@ mod tests {
         assert_eq!(
             message.origin_node_id.unwrap().value,
             vec![9; NODE_ID_BYTES]
+        );
+    }
+
+    #[test]
+    fn png_round_trip_uses_canonical_type() {
+        let mut png = PNG_MAGIC.to_vec();
+        png.extend_from_slice(&[0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R']);
+        let bytes = encode_publish_png([5; NODE_ID_BYTES], 12, png.clone()).unwrap();
+        let message = decode_publish(&bytes).unwrap();
+        assert_eq!(message.revision, 12);
+        assert_eq!(
+            message.origin_node_id.as_ref().unwrap().value,
+            vec![5; NODE_ID_BYTES]
+        );
+        assert_eq!(decode_content(message), Some(ClipboardContent::Png(png.clone())));
+        assert_eq!(
+            decode_publish_content(&bytes).unwrap(),
+            Some(ClipboardContent::Png(png))
+        );
+    }
+
+    #[test]
+    fn decode_content_handles_text() {
+        let bytes = encode_text([3; NODE_ID_BYTES], 2, "abc");
+        assert_eq!(
+            decode_publish_content(&bytes).unwrap(),
+            Some(ClipboardContent::Text("abc".into()))
+        );
+    }
+
+    #[test]
+    fn encode_publish_png_rejects_invalid_magic_and_oversized() {
+        assert_eq!(
+            encode_publish_png([1; NODE_ID_BYTES], 1, b"not a png".to_vec()),
+            Err(PngValidationError::InvalidMagic)
+        );
+        assert_eq!(
+            encode_publish_png([1; NODE_ID_BYTES], 1, Vec::new()),
+            Err(PngValidationError::InvalidMagic)
+        );
+
+        let mut oversized = PNG_MAGIC.to_vec();
+        oversized.resize(MAX_PNG_BYTES + 1, 0);
+        assert_eq!(
+            encode_publish_png([1; NODE_ID_BYTES], 1, oversized),
+            Err(PngValidationError::PayloadTooLarge {
+                size: MAX_PNG_BYTES + 1,
+                max: MAX_PNG_BYTES,
+            })
         );
     }
 }
