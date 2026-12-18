@@ -27,13 +27,14 @@ use std::{
 };
 
 use anchor_core::{OutputBackend, OutputId, OutputInfo as CoreOutputInfo};
-use anchor_pipewire::{PipeWireVideoStream, PixelFormat as PwPixelFormat};
+use anchor_pipewire::{PipeWireFrameData, PipeWireVideoStream, PixelFormat as PwPixelFormat};
 use ashpd::desktop::{
     PersistMode, Session,
     open_uri::{OpenDirectoryRequest, OpenFileRequest},
     remote_desktop::{DeviceType, KeyState, RemoteDesktop},
     screencast::{CursorMode, Screencast, SourceType, Stream},
 };
+use drm::buffer::DrmModifier;
 
 use crate::anchorwayland::{
     capture_backend::{CaptureBackend, CapturedFrame, OutputInfo, PixelFormat},
@@ -41,6 +42,7 @@ use crate::anchorwayland::{
         InputBackend, OutputGeometry,
         wayland::{hid_usage_to_evdev, modifier_to_evdev, special_key_to_evdev},
     },
+    wayland_objects::DrmBufParams,
 };
 
 // Run `ashpd` (`async-io` / `zbus`) futures synchronously from dedicated OS
@@ -473,6 +475,7 @@ pub struct PortalCaptureBackend {
     session: Option<Arc<ActivePortalSession>>,
     stream: Option<PipeWireVideoStream>,
     active_output_idx: usize,
+    prefer_cpu: bool,
 }
 
 impl PortalCaptureBackend {
@@ -482,6 +485,7 @@ impl PortalCaptureBackend {
             session: None,
             stream: None,
             active_output_idx: 0,
+            prefer_cpu: false,
         }
     }
 
@@ -495,6 +499,7 @@ impl PortalCaptureBackend {
             .get(output_index)
             .or_else(|| sess.streams.first())
             .ok_or_else(|| "portal session has no video streams".to_string())?;
+        let allow_dmabuf = !self.prefer_cpu;
         let fd = match sess.open_pipewire_fd() {
             Ok(fd) => fd,
             Err(err) => {
@@ -511,13 +516,21 @@ impl PortalCaptureBackend {
                 let node_id = fresh_target.node_id;
                 self.session = Some(fresh);
                 self.stream = None;
-                self.stream = Some(PipeWireVideoStream::connect(fd, node_id)?);
+                self.stream = Some(PipeWireVideoStream::connect_with_dmabuf(
+                    fd,
+                    node_id,
+                    allow_dmabuf,
+                )?);
                 self.active_output_idx = output_index;
                 return Ok(());
             }
         };
         self.stream = None;
-        self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
+        self.stream = Some(PipeWireVideoStream::connect_with_dmabuf(
+            fd,
+            target.node_id,
+            allow_dmabuf,
+        )?);
         self.active_output_idx = output_index;
         Ok(())
     }
@@ -552,16 +565,35 @@ impl CaptureBackend for PortalCaptureBackend {
             .as_mut()
             .ok_or_else(|| "PipeWire stream not connected".to_string())?
             .next_frame(Duration::from_millis(500))?;
-        Ok(CapturedFrame {
-            dma_buf: None,
-            pixels: Some(frame.pixels),
-            cpu_buffer: None,
-            width: frame.width,
-            height: frame.height,
-            stride: frame.stride,
-            format: map_pixel_format(frame.format),
-            timestamp_us: 0,
-        })
+        let format = map_pixel_format(frame.format);
+        match frame.data {
+            PipeWireFrameData::DmaBuf(dma) => {
+                let fd = dma
+                    .fd
+                    .try_clone()
+                    .map_err(|e| format!("failed to dup PipeWire DMA-BUF fd: {e}"))?;
+                let params = DrmBufParams::from_dmabuf_fd(
+                    fd,
+                    dma.stride,
+                    dma.offset,
+                    DrmModifier::from(dma.modifier),
+                );
+                Ok(CapturedFrame::from_dmabuf(
+                    params,
+                    frame.width,
+                    frame.height,
+                    dma.stride,
+                    format,
+                ))
+            }
+            PipeWireFrameData::Pixels(pixels) => Ok(CapturedFrame::from_pixels(
+                pixels,
+                frame.width,
+                frame.height,
+                frame.stride,
+                format,
+            )),
+        }
     }
 
     fn get_outputs(&self) -> Vec<OutputInfo> {
@@ -585,10 +617,14 @@ impl CaptureBackend for PortalCaptureBackend {
     }
 
     fn supports_zero_copy_encoding(&self) -> bool {
-        false
+        !self.prefer_cpu
     }
 
     fn prefer_cpu_capture(&mut self) -> Result<(), String> {
+        self.prefer_cpu = true;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.prefer_cpu()?;
+        }
         Ok(())
     }
 
