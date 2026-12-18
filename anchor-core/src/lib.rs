@@ -43,11 +43,12 @@ pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferR
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
     CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
-    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
-    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
-    RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
-    SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
-    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState, WindowControlsMode,
+    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MAX_NOTIFICATION_ACTIONS,
+    MAX_REPLY_TEXT_BYTES, MediaHandle, MediaState, MediaTarget, MediaTrack, NotificationActionItem,
+    NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog,
+    RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview, SmsChatMessage, SmsError,
+    SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle,
+    SystemState, ThemesHandle, ThemesState, WindowControlsMode, extract_otp,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -249,13 +250,14 @@ impl AnchorCore {
         let clipboard = ClipboardHandle::spawn(peers.clone());
         let files = FilesHandle::spawn(peers.clone(), shared_folder);
         let camera = CameraHandle::new();
-        let notifications = NotificationsHandle::spawn(peers.clone());
+        let system = SystemHandle::new(environment);
+        let notifications =
+            NotificationsHandle::spawn(peers.clone(), clipboard.clone(), system.clone());
         let sms = SmsHandle::spawn(peers.clone());
         let media = MediaHandle::spawn(peers.clone());
         let commands = CommandsHandle::spawn(peers.clone());
         let themes = ThemesHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
-        let system = SystemHandle::new(environment);
         let extensions = match extensions_paths {
             Some((dir, enabled_path)) => {
                 ExtensionsHandle::spawn(peers.clone(), system.clone(), dir, enabled_path)

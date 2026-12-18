@@ -73,34 +73,36 @@ class NotificationPlugin(
         logListenerState("start-before-callback")
 
         // Register callback for local notifications from NotificationListenerService
-        AnchorNotificationListener.onNotificationPostedCallback = cb@{ pkg, appName, title, body, iconBase64 ->
+        AnchorNotificationListener.onNotificationPostedCallback = cb@{ payload ->
             if (!prefs.getBoolean("notif_send_enabled", true)) {
-                Log.d(TAG, "Foghorn: send disabled, dropping notification from $appName")
+                Log.d(TAG, "Foghorn: send disabled, dropping notification from ${payload.appName}")
                 return@cb
             }
             val ignored = prefs.getStringSet("notif_ignored_apps", emptySet()) ?: emptySet()
-            if (pkg in ignored) {
-                Log.d(TAG, "Foghorn: $pkg is ignored, dropping notification")
+            if (payload.packageName in ignored) {
+                Log.d(TAG, "Foghorn: ${payload.packageName} is ignored, dropping notification")
                 return@cb
             }
-            Log.i(TAG, "Foghorn: forwarding Android notification to desktop from $appName: $title")
+            Log.i(TAG, "Foghorn: forwarding Android notification to desktop from ${payload.appName}: ${payload.title}")
             val sdk = sdkCapability
             if (sdk != null) {
                 val postedAt = System.currentTimeMillis()
-                val iconBytes = if (!iconBase64.isNullOrBlank()) {
-                    runCatching { android.util.Base64.decode(iconBase64, android.util.Base64.DEFAULT) }
+                val iconBytes = if (!payload.iconBase64.isNullOrBlank()) {
+                    runCatching { android.util.Base64.decode(payload.iconBase64, android.util.Base64.DEFAULT) }
                         .getOrDefault(ByteArray(0))
                 } else {
                     ByteArray(0)
                 }
                 val posted = NotificationsProtocol.encodePosted(
-                    notificationId = "android:${pkg}:${postedAt}",
-                    applicationId = pkg,
-                    applicationName = appName,
-                    title = title,
-                    body = body,
+                    notificationId = payload.key,
+                    applicationId = payload.packageName,
+                    applicationName = payload.appName,
+                    title = payload.title,
+                    body = payload.body,
                     postedAtUnixMs = postedAt,
                     appIconPng = iconBytes,
+                    actions = payload.actions,
+                    dismissible = payload.dismissible,
                 )
                 sdkScope?.launch(Dispatchers.IO) {
                     runCatching {
@@ -109,15 +111,15 @@ class NotificationPlugin(
                             posted,
                         )
                     }.onSuccess {
-                        Log.i(TAG, "Sent notification through Anchor SDK: $title")
+                        Log.i(TAG, "Sent notification through Anchor SDK: ${payload.title}")
                     }.onFailure { error ->
                         Log.w(TAG, "SDK notification send failed: ${error.message}")
                     }
                 }
                 return@cb
             }
-            val iconField = if (iconBase64 != null) ""","icon_base64":"$iconBase64"""" else ""
-            val json = """{"plugin_id":"foghorn","type":"notification","source":"android","app_package":"$pkg","app_name":"${appName.replace("\"", "\\\"")}","title":"${title.replace("\"", "\\\"")}","body":"${body.replace("\"", "\\\"")}","timestamp":${System.currentTimeMillis() / 1000}$iconField}"""
+            val iconField = if (payload.iconBase64 != null) ""","icon_base64":"${payload.iconBase64}"""" else ""
+            val json = """{"plugin_id":"foghorn","type":"notification","source":"android","app_package":"${payload.packageName}","app_name":"${payload.appName.replace("\"", "\\\"")}","title":"${payload.title.replace("\"", "\\\"")}","body":"${payload.body.replace("\"", "\\\"")}","timestamp":${System.currentTimeMillis() / 1000}$iconField}"""
             broker.send(
                 AnchorEvent(
                     target = AnchorTarget.Device,
@@ -125,9 +127,25 @@ class NotificationPlugin(
                 )
             )
         }
+
+        // Forward local Android notification removals to desktop.
+        AnchorNotificationListener.onNotificationDismissedCallback = cb@{ key ->
+            val sdk = sdkCapability ?: return@cb
+            val dismissed = NotificationsProtocol.encodeDismissed(key)
+            sdkScope?.launch(Dispatchers.IO) {
+                runCatching {
+                    sdk.sendRecord(
+                        NotificationsProtocol.DISMISSED_TYPE_URL,
+                        dismissed,
+                    )
+                }.onFailure { error ->
+                    Log.w(TAG, "SDK notification dismiss send failed: ${error.message}")
+                }
+            }
+        }
         logListenerState("start-after-callback")
 
-        // Listen for incoming desktop notifications
+        // Listen for incoming desktop notifications & remote action/reply/dismiss requests.
         listenJob = scope.launch {
             broker.events.collect { event ->
                 if (event.target is AnchorTarget.Service &&
@@ -149,6 +167,23 @@ class NotificationPlugin(
         Log.i(TAG, "SDK notifications capability attached (session=${capability.sessionId})")
     }
 
+    private fun sendActionResult(notificationId: String, actionId: String, ok: Boolean, error: String) {
+        val sdk = sdkCapability ?: return
+        val bytes = NotificationsProtocol.encodeActionResult(
+            notificationId = notificationId,
+            actionId = actionId,
+            ok = ok,
+            error = error,
+        )
+        sdkScope?.launch(Dispatchers.IO) {
+            runCatching {
+                sdk.sendRecord(NotificationsProtocol.ACTION_RESULT_TYPE_URL, bytes)
+            }.onFailure { err ->
+                Log.w(TAG, "SDK notification action result send failed: ${err.message}")
+            }
+        }
+    }
+
     private fun handleIncoming(event: AnchorEvent) {
         val msg = event.message
         if (msg !is AnchorMessage.Json) return
@@ -156,7 +191,34 @@ class NotificationPlugin(
         try {
             val json = Json.parseToJsonElement(msg.payload).jsonObject
             val type = json["type"]?.jsonPrimitive?.content ?: return
-            if (type != "notification") return
+            when (type) {
+                "invoke_action" -> {
+                    val notificationId = json["notification_id"]?.jsonPrimitive?.content ?: return
+                    val actionId = json["action_id"]?.jsonPrimitive?.content ?: return
+                    val outcome = AnchorNotificationListener.invokeAction(notificationId, actionId)
+                    sendActionResult(notificationId, actionId, outcome.ok, outcome.error)
+                    return
+                }
+                "reply" -> {
+                    val notificationId = json["notification_id"]?.jsonPrimitive?.content ?: return
+                    val actionId = json["action_id"]?.jsonPrimitive?.content ?: return
+                    val replyText = json["reply_text"]?.jsonPrimitive?.content ?: ""
+                    val outcome = AnchorNotificationListener.sendInlineReply(
+                        notificationId,
+                        actionId,
+                        replyText,
+                    )
+                    sendActionResult(notificationId, actionId, outcome.ok, outcome.error)
+                    return
+                }
+                "dismiss" -> {
+                    val notificationId = json["notification_id"]?.jsonPrimitive?.content ?: return
+                    AnchorNotificationListener.dismissNotification(notificationId)
+                    return
+                }
+                "notification" -> {}
+                else -> return
+            }
 
             val source = json["source"]?.jsonPrimitive?.content ?: return
             // Only show notifications from the desktop
@@ -223,6 +285,7 @@ class NotificationPlugin(
     override fun stop() {
         logListenerState("stop-before-clear")
         AnchorNotificationListener.onNotificationPostedCallback = null
+        AnchorNotificationListener.onNotificationDismissedCallback = null
         sdkCapability = null
         listenJob?.cancel()
         listenJob = null
