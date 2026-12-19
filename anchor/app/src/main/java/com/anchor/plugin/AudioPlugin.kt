@@ -513,8 +513,8 @@ class AudioPlugin(
                     sampleRate = sampleRate,
                     channels = channels,
                 )
-                while (isActive && _isDesktopAudioPlaying.value) {
-                    val raw = runCatching { flow.receive() }.getOrNull() ?: break
+                while (isActive && playbackFlow === flow) {
+                    val raw = flow.receive(1) { true }
                     val pkt = VideoFrameProtocol.decode(raw) ?: continue
                     if (pkt.header.kind != VideoFrameProtocol.KIND_AUDIO ||
                         pkt.header.capabilitySessionId != capSessionId ||
@@ -571,18 +571,23 @@ class AudioPlugin(
                         }
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Desktop playback stopped: ${e.message}")
+                Log.w(TAG, "Desktop playback failed on flow ${flow.flowId}", e)
             } finally {
                 runCatching { track.stop() }
                 runCatching { track.release() }
                 runCatching { opusDecoder?.stop() }
                 runCatching { opusDecoder?.release() }
-                _isDesktopAudioPlaying.value = false
-                sendStatusAsync(
-                    direction = AudioProtocol.DIRECTION_DESKTOP_TO_PHONE,
-                    state = AudioProtocol.STATE_STOPPED,
-                )
+                Log.i(TAG, "Desktop playback ended: flow=${flow.flowId} active=$isActive current=${playbackFlow?.flowId}")
+                if (playbackFlow === flow) {
+                    _isDesktopAudioPlaying.value = false
+                    sendStatusAsync(
+                        direction = AudioProtocol.DIRECTION_DESKTOP_TO_PHONE,
+                        state = AudioProtocol.STATE_STOPPED,
+                    )
+                }
             }
         }
     }

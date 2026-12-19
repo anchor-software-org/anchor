@@ -911,10 +911,7 @@ class NetworkPlugin(
                                 session.queueEvent(event)
                             }
                         }
-                        is AnchorSessionEvent.DatagramFlowClosed -> {
-                            onSdkRecord(event)
-                            session.queueEvent(event)
-                        }
+                        is AnchorSessionEvent.DatagramFlowClosed -> onSdkRecord(event)
                         is AnchorSessionEvent.SessionClosed -> {
                             Log.i(TAG, "SDK peer closed the session (reason=${event.reasonValue})")
                             finishSdkSession(generation)
