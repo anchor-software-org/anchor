@@ -904,6 +904,17 @@ class NetworkPlugin(
                             onSdkRecord(event)
                             routeSdkRecord(event)
                         }
+                        is AnchorSessionEvent.DatagramFlowOpenRequested -> {
+                            if (event.payloadTypeUrl == AudioProtocol.FRAME_TYPE_URL) {
+                                onSdkRecord(event)
+                            } else {
+                                session.queueEvent(event)
+                            }
+                        }
+                        is AnchorSessionEvent.DatagramFlowClosed -> {
+                            onSdkRecord(event)
+                            session.queueEvent(event)
+                        }
                         is AnchorSessionEvent.SessionClosed -> {
                             Log.i(TAG, "SDK peer closed the session (reason=${event.reasonValue})")
                             finishSdkSession(generation)

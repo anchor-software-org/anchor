@@ -177,7 +177,8 @@ class AudioPlugin(
                 scope.launch(Dispatchers.IO) {
                     val flow = runCatching {
                         session.acceptDatagramFlow(event.requestId, event.flowId)
-                    }.getOrNull() ?: return@launch
+                    }.onFailure { Log.w(TAG, "Audio flow acceptance failed", it) }
+                        .getOrNull() ?: return@launch
                     startDesktopPlayback(cap.sessionId, flow)
                 }
             }
@@ -504,6 +505,8 @@ class AudioPlugin(
 
             try {
                 track.play()
+                var firstWrite = true
+                Log.i(TAG, "Desktop playback started: flow=${flow.flowId} rate=$sampleRate channels=$channels")
                 sendStatusAsync(
                     direction = AudioProtocol.DIRECTION_DESKTOP_TO_PHONE,
                     state = AudioProtocol.STATE_STREAMING,
@@ -557,7 +560,16 @@ class AudioPlugin(
                         assembled
                     }
 
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                    var offset = 0
+                    while (offset < pcm.size && isActive) {
+                        val written = track.write(pcm, offset, pcm.size - offset, AudioTrack.WRITE_BLOCKING)
+                        check(written > 0) { "AudioTrack write failed: $written" }
+                        offset += written
+                        if (firstWrite) {
+                            Log.i(TAG, "First desktop audio written: $written bytes")
+                            firstWrite = false
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Desktop playback stopped: ${e.message}")
