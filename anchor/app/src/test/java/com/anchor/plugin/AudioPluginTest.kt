@@ -14,7 +14,7 @@ import org.junit.Test
 
 class AudioPluginTest {
     @Test
-    fun startMicRejectedWithoutRecordAudioPermissionAndNeverPromotesFgs() {
+    fun micWaitsForPermissionAndIgnoresCancelledRequest() {
         val fgsEvents = mutableListOf<Boolean>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
@@ -39,8 +39,16 @@ class AudioPluginTest {
             )
 
             assertFalse(plugin.isMicStreaming.value)
+            val first = checkNotNull(plugin.micPermissionRequest.value)
+            plugin.stopMicStreaming()
+            plugin.startMicStreaming()
+            val retry = checkNotNull(plugin.micPermissionRequest.value)
+            plugin.finishMicPermission(first, true)
+            assertEquals(retry, plugin.micPermissionRequest.value)
+            plugin.finishMicPermission(retry, false)
+            assertEquals(null, plugin.micPermissionRequest.value)
             assertNotNull(plugin.lastError.value)
-            assertTrue(plugin.lastError.value!!.contains("RECORD_AUDIO"))
+            assertFalse(plugin.isMicStreaming.value)
             assertTrue(fgsEvents.isEmpty())
         } finally {
             scope.cancel()

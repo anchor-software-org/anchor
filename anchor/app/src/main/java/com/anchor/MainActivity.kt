@@ -143,7 +143,7 @@ import kotlin.math.abs
 
 // ─── Navigation ─────────────────────────────────────────────────────────
 
-enum class Screen { Main, Sideboat, Settings, Themes, Notifications, NotificationApps, Sms, RemoteInput, Clipboard, Camera, Media, Commands, Extensions, Files }
+enum class Screen { Main, Sideboat, Settings, Themes, Notifications, NotificationApps, Sms, RemoteInput, Clipboard, Camera, Audio, Media, Commands, Extensions, Files }
 
 private const val TIMING_TAG = "anchor.timing"
 private const val STREAM_TOUCH_MOTION_INTERVAL_NS = 33_000_000L
@@ -177,6 +177,7 @@ class MainActivity : ComponentActivity() {
 
     private fun screenFromIntent(intent: Intent?): Screen? = when (intent?.getStringExtra("open_screen")) {
         "media" -> Screen.Media
+        "audio" -> Screen.Audio
         else -> null
     }
 
@@ -367,7 +368,8 @@ private fun Modifier.streamTouchInput(
 @Composable
 fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
     val viewModel = viewModel<MainViewModel>()
-    var currentScreen by remember { mutableStateOf(Screen.Main) }
+    var currentScreen by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(Screen.Main) }
+    com.anchor.ui.MicrophonePermission(viewModel.audioPlugin)
     var focusedExtensionId by remember { mutableStateOf<String?>(null) }
 
     // Route deep-link intents (e.g. media notification tap) to the requested screen.
@@ -529,6 +531,12 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     viewModel = viewModel,
                     onBack = { currentScreen = Screen.Main },
                     onMenuClick = { scope.launch { drawerState.open() } }
+                )
+                Screen.Audio -> com.anchor.ui.AudioScreen(
+                    audio = viewModel.audioPlugin,
+                    connected = connectionState.status == ConnectionStatus.CONNECTED,
+                    onMenuClick = { scope.launch { drawerState.open() } },
+                    onBack = { currentScreen = Screen.Main },
                 )
                 Screen.Media -> MediaScreen(
                     viewModel = viewModel,
@@ -718,6 +726,7 @@ private fun DrawerContentLayout(
         DrawerItem(R.drawable.ic_sailboat, "Sideboat", currentScreen == Screen.Sideboat) { onNavigate(Screen.Sideboat) }
         DrawerItem(R.drawable.ic_mouse_pointer, "Remote Input", currentScreen == Screen.RemoteInput) { onNavigate(Screen.RemoteInput) }
         DrawerItem(R.drawable.ic_camera, "Camera", currentScreen == Screen.Camera) { onNavigate(Screen.Camera) }
+        DrawerItem(R.drawable.ic_audio, "Audio", currentScreen == Screen.Audio) { onNavigate(Screen.Audio) }
         DrawerItem(R.drawable.ic_music, "Media", currentScreen == Screen.Media) { onNavigate(Screen.Media) }
         DrawerItem(R.drawable.ic_terminal, "Commands", currentScreen == Screen.Commands) { onNavigate(Screen.Commands) }
         DrawerItem(R.drawable.ic_sliders, "Extensions", currentScreen == Screen.Extensions && focusedExtensionId == null) { onNavigate(Screen.Extensions) }

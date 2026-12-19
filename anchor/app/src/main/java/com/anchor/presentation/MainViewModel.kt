@@ -46,6 +46,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val clipboardPlugin = app.clipboardPlugin
     val fileTransferPlugin = app.fileTransferPlugin
     val cameraPlugin = app.cameraPlugin
+    val audioPlugin = app.audioPlugin
     val mediaPlugin = app.mediaPlugin
     val commandsPlugin = app.commandsPlugin
     val extensionsPlugin = app.extensionsPlugin

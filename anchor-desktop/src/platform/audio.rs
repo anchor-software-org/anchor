@@ -136,6 +136,11 @@ async fn run_audio_bridge(core: AnchorCore) {
                                         core.clone(),
                                     ));
                                     mic_flows.insert(peer, ActiveMicFlow { flow_id, task });
+                                    // A phone can start capture from its own microphone button.
+                                    if core.audio.state().mic_source_peer.is_none() {
+                                        core.audio.set_mic_source_peer(Some(peer));
+                                        core.audio.set_mic_status("Starting…");
+                                    }
                                 }
                             }
                             SessionEvent::DatagramFlowClosed { flow_id } => {
@@ -158,7 +163,14 @@ async fn run_audio_bridge(core: AnchorCore) {
                                     && let Ok(status) = audio::decode_status(&payload)
                                 {
                                     let label = status_label(status.state, &status.error_message);
-                                    if status.direction == audio::AudioDirection::PhoneToDesktop as i32 {
+                                    if status.direction == audio::AudioDirection::PhoneToDesktop as i32
+                                        && core.audio.state().mic_source_peer == Some(peer)
+                                    {
+                                        if status.state == audio::AudioStreamState::Failed as i32
+                                            || status.state == audio::AudioStreamState::Stopped as i32
+                                        {
+                                            core.audio.set_mic_source_peer(None);
+                                        }
                                         core.audio.set_mic_status(label);
                                     } else if status.direction == audio::AudioDirection::DesktopToPhone as i32 {
                                         core.audio.set_desktop_status(label);
@@ -225,7 +237,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                         let sink = ensure_mic_sink(&mut mic_sink, &core);
                         if sink.is_none() {
                             core.audio.set_mic_status("PipeWire unavailable");
-                        } else {
+                        } else if !mic_flows.contains_key(&new_peer) {
                             core.audio.set_mic_status("Starting…");
                             send_audio_control(
                                 &core,
@@ -445,7 +457,7 @@ async fn run_mic_datagram_receiver(
         };
 
         let state = audio_watch.borrow().clone();
-        if state.mic_source_peer.is_some() && state.mic_source_peer != Some(peer) {
+        if state.mic_source_peer != Some(peer) {
             continue;
         }
         if frames_received == 0 {
@@ -615,7 +627,11 @@ fn status_label(state: i32, error_message: &str) -> String {
     if state == audio::AudioStreamState::Streaming as i32 {
         "Streaming".into()
     } else if state == audio::AudioStreamState::Starting as i32 {
-        "Starting…".into()
+        if error_message.is_empty() {
+            "Starting…".into()
+        } else {
+            error_message.into()
+        }
     } else if state == audio::AudioStreamState::Failed as i32 {
         if error_message.is_empty() {
             "Failed".into()

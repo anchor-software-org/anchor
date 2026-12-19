@@ -835,7 +835,7 @@ impl AnchorApp {
                     .p(px(12.0))
                     .bg(theme::surface())
                     .border_1()
-                    .border_color(if mic_active {
+                    .border_color(if mic_active && audio.mic_status == "Streaming" {
                         theme::green()
                     } else {
                         theme::border()
@@ -882,7 +882,9 @@ impl AnchorApp {
                                 el.child(
                                     primary_btn(
                                         "audio-mic-toggle",
-                                        if mic_active {
+                                        if mic_active && audio.mic_status != "Streaming" {
+                                            "Cancel"
+                                        } else if mic_active {
                                             "Stop mic"
                                         } else {
                                             "Use as mic"

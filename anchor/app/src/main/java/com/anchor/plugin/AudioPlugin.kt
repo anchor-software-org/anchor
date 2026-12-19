@@ -76,6 +76,12 @@ class AudioPlugin(
 
     private val _isMicStreaming = MutableStateFlow(false)
     val isMicStreaming = _isMicStreaming.asStateFlow()
+    private val _micStarting = MutableStateFlow(false)
+    val micStarting = _micStarting.asStateFlow()
+    private val _micPermissionRequest = MutableStateFlow<Long?>(null)
+    val micPermissionRequest = _micPermissionRequest.asStateFlow()
+    private var requestId = 0L
+    private var pendingConfig: MicConfig? = null
 
     private val _isMicMuted = MutableStateFlow(false)
     val isMicMuted = _isMicMuted.asStateFlow()
@@ -88,6 +94,9 @@ class AudioPlugin(
 
     private val _isDesktopAudioPlaying = MutableStateFlow(false)
     val isDesktopAudioPlaying = _isDesktopAudioPlaying.asStateFlow()
+    private val _playbackStarting = MutableStateFlow(false)
+    val playbackStarting = _playbackStarting.asStateFlow()
+    private var playbackRequest: Job? = null
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError = _lastError.asStateFlow()
@@ -234,19 +243,36 @@ class AudioPlugin(
         }
     }
 
-    fun startMicStreaming(config: MicConfig = MicConfig()) {
-        val scope = pluginScope ?: return
-        if (!hasRecordPermission()) {
-            val msg = "RECORD_AUDIO permission required"
-            _lastError.value = msg
-            _isMicStreaming.value = false
+    @Synchronized
+    fun finishMicPermission(id: Long, granted: Boolean) {
+        if (_micPermissionRequest.value != id) return
+        val config = pendingConfig ?: return
+        pendingConfig = null
+        _micPermissionRequest.value = null
+        if (granted && hasRecordPermission()) {
+            startMicStreaming(config)
+        } else {
+            _lastError.value = "Microphone permission denied"
             sendStatusAsync(
                 direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
                 state = AudioProtocol.STATE_FAILED,
-                codec = config.codecValue,
-                sampleRate = config.sampleRateHz,
-                channels = config.channels,
-                error = msg,
+                error = "Microphone permission denied",
+            )
+        }
+    }
+
+    @Synchronized
+    fun startMicStreaming(config: MicConfig = MicConfig()) {
+        val scope = pluginScope ?: return
+        if (!hasRecordPermission()) {
+            pendingConfig = config
+            if (_micPermissionRequest.value != null) return
+            _lastError.value = null
+            _micPermissionRequest.value = ++requestId
+            sendStatusAsync(
+                direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
+                state = AudioProtocol.STATE_STARTING,
+                error = "Open Anchor on phone to allow microphone",
             )
             return
         }
@@ -259,15 +285,32 @@ class AudioPlugin(
 
         stopMicStreaming(sendStatus = false)
         _lastError.value = null
-        _isMicStreaming.value = true
+        _micStarting.value = true
         onMicFgsChange(true)
 
         micJob = scope.launch(Dispatchers.IO) {
-            val flow = runCatching { cap.openDatagramFlow(AudioProtocol.FRAME_TYPE_URL) }
-                .onFailure { err ->
-                    _lastError.value = err.message ?: "failed to open audio datagram flow"
-                    _isMicStreaming.value = false
-                    onMicFgsChange(false)
+            try {
+                val flow = cap.openDatagramFlow(AudioProtocol.FRAME_TYPE_URL)
+                synchronized(this@AudioPlugin) {
+                    if (!isActive) {
+                        scope.launch { runCatching { flow.close() } }
+                        return@launch
+                    }
+                    micFlow = flow
+                }
+                val customFactory = micPipelineFactory
+                if (customFactory != null) {
+                    customFactory(config, cap, flow).join()
+                } else {
+                    runMicCaptureLoop(config, cap, flow)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (err: Exception) {
+                synchronized(this@AudioPlugin) {
+                    if (!isActive) return@launch
+                    _lastError.value = err.message ?: "Microphone capture failed"
+                    stopMicStreaming(sendStatus = false)
                     sendStatusAsync(
                         direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
                         state = AudioProtocol.STATE_FAILED,
@@ -277,25 +320,21 @@ class AudioPlugin(
                         error = _lastError.value.orEmpty(),
                     )
                 }
-                .getOrNull() ?: return@launch
-
-            micFlow = flow
-            val customFactory = micPipelineFactory
-            if (customFactory != null) {
-                customFactory(config, cap, flow).join()
-                return@launch
             }
-
-            runMicCaptureLoop(config, cap, flow)
         }
     }
 
+    @Synchronized
     fun stopMicStreaming(sendStatus: Boolean = true) {
-        val wasActive = _isMicStreaming.value || micJob != null
+        val wasActive = micJob != null
+        val wasPending = pendingConfig != null
+        pendingConfig = null
+        _micPermissionRequest.value = null
         micJob?.cancel()
         micJob = null
         val flow = micFlow
         micFlow = null
+        _micStarting.value = false
         _isMicStreaming.value = false
         if (wasActive) {
             onMicFgsChange(false)
@@ -303,7 +342,7 @@ class AudioPlugin(
         if (flow != null) {
             pluginScope?.launch(Dispatchers.IO) { runCatching { flow.close() } }
         }
-        if (sendStatus && wasActive) {
+        if (sendStatus && (wasActive || wasPending)) {
             sendStatusAsync(
                 direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
                 state = AudioProtocol.STATE_STOPPED,
@@ -338,15 +377,7 @@ class AudioPlugin(
         )
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
-            _lastError.value = "AudioRecord failed to initialize"
-            _isMicStreaming.value = false
-            onMicFgsChange(false)
-            sendStatusAsync(
-                direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
-                state = AudioProtocol.STATE_FAILED,
-                error = "AudioRecord failed to initialize",
-            )
-            return
+            error("AudioRecord failed to initialize")
         }
 
         var aec: AcousticEchoCanceler? = null
@@ -369,32 +400,37 @@ class AudioPlugin(
             AudioProtocol.CODEC_PCM_S16LE
         }
 
-        sendStatusAsync(
-            direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
-            state = AudioProtocol.STATE_STREAMING,
-            codec = effectiveCodec,
-            sampleRate = config.sampleRateHz,
-            channels = config.channels,
-            bitrateKbps = if (effectiveCodec == AudioProtocol.CODEC_OPUS) {
-                config.targetBitrateKbps
-            } else {
-                (config.sampleRateHz * config.channels * 16) / 1000
-            },
-        )
-
         val pcmBuf = ByteArray(frameBytes)
         val info = MediaCodec.BufferInfo()
 
         try {
-            recorder.startRecording()
-            while (pluginScope?.isActive == true && _isMicStreaming.value) {
+            synchronized(this) {
+                if (micFlow !== flow) return
+                recorder.startRecording()
+                check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                _isMicStreaming.value = true
+                _micStarting.value = false
+                sendStatusAsync(
+                    direction = AudioProtocol.DIRECTION_PHONE_TO_DESKTOP,
+                    state = AudioProtocol.STATE_STREAMING,
+                    codec = effectiveCodec,
+                    sampleRate = config.sampleRateHz,
+                    channels = config.channels,
+                    bitrateKbps = if (effectiveCodec == AudioProtocol.CODEC_OPUS) {
+                        config.targetBitrateKbps
+                    } else {
+                        (config.sampleRateHz * config.channels * 16) / 1000
+                    },
+                )
+            }
+            while (micFlow === flow) {
                 var offset = 0
-                while (offset < frameBytes && _isMicStreaming.value) {
+                while (offset < frameBytes && micFlow === flow) {
                     val read = recorder.read(pcmBuf, offset, frameBytes - offset)
-                    if (read <= 0) break
+                    check(read >= 0) { "Microphone read failed: $read" }
                     offset += read
                 }
-                if (offset < frameBytes) continue
+                if (micFlow !== flow) break
                 if (_isMicMuted.value) continue
 
                 val seq = micSequence.getAndIncrement()
@@ -424,16 +460,12 @@ class AudioPlugin(
                     payload = pcmBuf,
                 )
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Mic capture loop stopped: ${e.message}")
         } finally {
             runCatching { recorder.stop() }
             runCatching { aec?.release() }
             runCatching { recorder.release() }
             runCatching { opusEncoder?.stop() }
             runCatching { opusEncoder?.release() }
-            _isMicStreaming.value = false
-            onMicFgsChange(false)
         }
     }
 
@@ -457,6 +489,39 @@ class AudioPlugin(
         )
         for (pkt in packets) {
             runCatching { flow.send(pkt) }
+        }
+    }
+
+    fun requestDesktopPlayback(start: Boolean) {
+        val cap = sdkCapability
+        if (cap == null) {
+            _lastError.value = "Audio is not connected yet"
+            return
+        }
+        val direction = AudioProtocol.DIRECTION_DESKTOP_TO_PHONE
+        _lastError.value = null
+        if (!start) stopDesktopPlayback()
+        _playbackStarting.value = start
+        playbackRequest = pluginScope?.launch(Dispatchers.IO) {
+            try {
+                if (start) {
+                    cap.sendRecord(AudioProtocol.START_TYPE_URL, AudioProtocol.encodeStart(
+                        directionValue = direction, channels = 2, targetBitrateKbps = 128, aecEnabled = false,
+                    ))
+                    kotlinx.coroutines.delay(8000)
+                    if (_playbackStarting.value) {
+                        _playbackStarting.value = false
+                        _lastError.value = "Desktop audio did not start. Check the desktop connection."
+                    }
+                } else {
+                    cap.sendRecord(AudioProtocol.STOP_TYPE_URL, AudioProtocol.encodeStop(direction))
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _playbackStarting.value = false
+                _lastError.value = e.message ?: "Unable to control desktop audio"
+            }
         }
     }
 
@@ -593,6 +658,9 @@ class AudioPlugin(
     }
 
     fun stopDesktopPlayback() {
+        playbackRequest?.cancel()
+        playbackRequest = null
+        _playbackStarting.value = false
         playbackJob?.cancel()
         playbackJob = null
         val flow = playbackFlow

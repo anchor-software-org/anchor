@@ -41,6 +41,7 @@ class AnchorConnectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_STOP_MIC -> (application as AnchorApplication).audioPlugin.stopMicStreaming()
             ACTION_START -> {
                 currentHost = intent.getStringExtra(EXTRA_HOST) ?: "desktop"
                 micFgsActive = false
@@ -112,6 +113,7 @@ class AnchorConnectionService : Service() {
     private fun buildNotification(host: String, micActive: Boolean = false): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+            if (micActive) putExtra("open_screen", "audio")
         }
         val pendingIntent = PendingIntent.getActivity(
             this, 0, openIntent,
@@ -131,11 +133,21 @@ class AnchorConnectionService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(pendingIntent)
+            .apply {
+                if (micActive) {
+                    val stop = Intent(this@AnchorConnectionService, AnchorConnectionService::class.java)
+                        .setAction(ACTION_STOP_MIC)
+                    addAction(0, "Stop mic", PendingIntent.getService(
+                        this@AnchorConnectionService, 1, stop, PendingIntent.FLAG_IMMUTABLE
+                    ))
+                }
+            }
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
     companion object {
+        private const val ACTION_STOP_MIC = "com.anchor.STOP_MIC"
         const val ACTION_START = "com.anchor.START_FOREGROUND"
         const val ACTION_STOP = "com.anchor.STOP_FOREGROUND"
         const val ACTION_ENABLE_MIC_FGS = "com.anchor.ENABLE_MIC_FGS"
