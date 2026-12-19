@@ -30,10 +30,26 @@ import org.anchor.sdk.AudioProtocol
 import org.anchor.sdk.VideoFrameProtocol
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private const val TAG = "anchor.audio"
 private const val DEFAULT_SAMPLE_RATE = 48_000
 private const val DEFAULT_FRAME_DURATION_MS = 20
+
+/** Apply gain before either codec and return the absolute peak for the phone meter. */
+internal fun amplifyMicPcm(pcm: ByteArray, gain: Float): Int {
+    var peak = 0
+    for (i in pcm.indices step 2) {
+        val sample = (pcm[i].toInt() and 0xff) or (pcm[i + 1].toInt() shl 8)
+        val scaled = (sample * gain).roundToInt().coerceIn(-32768, 32767)
+        peak = maxOf(peak, abs(scaled))
+        pcm[i] = scaled.toByte()
+        pcm[i + 1] = (scaled shr 8).toByte()
+    }
+    return peak
+}
 
 /**
  * Bidirectional audio streaming plugin (`org.anchor.audio@1`).
@@ -91,6 +107,15 @@ class AudioPlugin(
 
     private val _micGain = MutableStateFlow(1.0f)
     val micGain = _micGain.asStateFlow()
+    private val _micBoostDb = MutableStateFlow(0)
+    val micBoostDb = _micBoostDb.asStateFlow()
+    private val _micPeak = MutableStateFlow(0)
+    val micPeak = _micPeak.asStateFlow()
+    internal val routing = context?.let { MicRouting(it) }
+
+    fun setMicBoostDb(db: Int) {
+        _micBoostDb.value = db.coerceIn(0, 18)
+    }
 
     private val _isDesktopAudioPlaying = MutableStateFlow(false)
     val isDesktopAudioPlaying = _isDesktopAudioPlaying.asStateFlow()
@@ -116,10 +141,12 @@ class AudioPlugin(
 
     override fun start(scope: CoroutineScope) {
         pluginScope = scope
+        routing?.start()
     }
 
     override fun stop() {
         onTransportStopped()
+        routing?.stop()
     }
 
     fun attachSdkSession(session: AnchorSession, capability: AnchorCapability) {
@@ -206,7 +233,7 @@ class AudioPlugin(
                 if (ctrl.directionValue == AudioProtocol.DIRECTION_PHONE_TO_DESKTOP) {
                     _isMicMuted.value = ctrl.muted
                     _isAecEnabled.value = ctrl.aecEnabled
-                    if (ctrl.gain > 0f) _micGain.value = ctrl.gain
+                    if (ctrl.gain.isFinite() && ctrl.gain > 0f) _micGain.value = ctrl.gain.coerceAtMost(4f)
                     startMicStreaming(
                         MicConfig(
                             codecValue = ctrl.codecValue.takeIf { it != 0 } ?: AudioProtocol.CODEC_OPUS,
@@ -237,7 +264,7 @@ class AudioPlugin(
             }
             AudioProtocol.CONTROL_SET_GAIN -> {
                 if (ctrl.directionValue == AudioProtocol.DIRECTION_PHONE_TO_DESKTOP) {
-                    _micGain.value = ctrl.gain.coerceIn(0f, 4f)
+                    if (ctrl.gain.isFinite()) _micGain.value = ctrl.gain.coerceIn(0f, 4f)
                 }
             }
         }
@@ -334,6 +361,7 @@ class AudioPlugin(
         micJob = null
         val flow = micFlow
         micFlow = null
+        _micPeak.value = 0
         _micStarting.value = false
         _isMicStreaming.value = false
         if (wasActive) {
@@ -406,8 +434,10 @@ class AudioPlugin(
         try {
             synchronized(this) {
                 if (micFlow !== flow) return
+                routing?.attach(recorder)
                 recorder.startRecording()
                 check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                routing?.updateActive()
                 _isMicStreaming.value = true
                 _micStarting.value = false
                 sendStatusAsync(
@@ -423,6 +453,8 @@ class AudioPlugin(
                     },
                 )
             }
+            var peak = 0
+            var meterFrames = 0
             while (micFlow === flow) {
                 var offset = 0
                 while (offset < frameBytes && micFlow === flow) {
@@ -431,7 +463,17 @@ class AudioPlugin(
                     offset += read
                 }
                 if (micFlow !== flow) break
-                if (_isMicMuted.value) continue
+                val muted = _isMicMuted.value
+                if (!muted) {
+                    val gain = _micGain.value * 10f.pow(_micBoostDb.value / 20f)
+                    peak = maxOf(peak, amplifyMicPcm(pcmBuf, gain))
+                }
+                if (++meterFrames == 5) {
+                    _micPeak.value = peak
+                    peak = 0
+                    meterFrames = 0
+                }
+                if (muted) continue
 
                 val seq = micSequence.getAndIncrement()
                 val ptsUs = seq * (DEFAULT_FRAME_DURATION_MS * 1000L)
@@ -461,6 +503,7 @@ class AudioPlugin(
                 )
             }
         } finally {
+            routing?.detach(recorder)
             runCatching { recorder.stop() }
             runCatching { aec?.release() }
             runCatching { recorder.release() }

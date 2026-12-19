@@ -22,7 +22,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.anchor.R
 import com.anchor.plugin.AudioPlugin
+import com.anchor.plugin.MicRouting
 import com.anchor.ui.theme.*
+import kotlin.math.log10
+import kotlin.math.roundToInt
 
 // A desktop request may arrive on any screen or while the phone is locked.
 @Composable
@@ -124,7 +127,10 @@ fun AudioScreen(audio: AudioPlugin, connected: Boolean, onMenuClick: () -> Unit,
                         startLabel = "Use as mic", stopLabel = "Stop mic",
                         onStart = { audio.startMicStreaming() },
                         onStop = { audio.stopMicStreaming() },
-                    )
+                    ) {
+                        audio.routing?.let { MicPicker(it, recording) }
+                        MicLevel(audio, recording && !muted)
+                    }
                 }
             }
             error?.let { Text(it, color = AnchorRed) }
@@ -133,10 +139,72 @@ fun AudioScreen(audio: AudioPlugin, connected: Boolean, onMenuClick: () -> Unit,
 }
 
 @Composable
+private fun MicPicker(routing: MicRouting, recording: Boolean) {
+    val inputs by routing.inputs.collectAsState()
+    val selected by routing.selected.collectAsState()
+    val active by routing.active.collectAsState()
+    val warning by routing.warning.collectAsState()
+    var expanded by remember { mutableStateOf(false) }
+    val label = inputs.find { it.id == selected }?.label ?: "System default"
+    Box {
+        AnchorQuietButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("Input: $label ▾")
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(text = { Text("System default") }, onClick = {
+                expanded = false
+                routing.select(null)
+            })
+            inputs.forEach { mic ->
+                DropdownMenuItem(text = { Text(mic.label) }, onClick = {
+                    expanded = false
+                    routing.select(mic.id)
+                })
+            }
+        }
+    }
+    if (recording) Text("Active: ${active ?: "Checking…"}", color = NordLight1, fontSize = 13.sp)
+    warning?.let { Text(it, color = AnchorRed, fontSize = 13.sp) }
+}
+
+@Composable
+private fun MicLevel(audio: AudioPlugin, live: Boolean) {
+    val boost by audio.micBoostDb.collectAsState()
+    val peak by audio.micPeak.collectAsState()
+    if (live) {
+        val db = if (peak == 0) -96f else 20f * log10(peak / 32768f)
+        val hot = db > -1f
+        Text(
+            when {
+                hot -> "Peak near limit · Reduce boost"
+                peak == 0 -> "No signal"
+                else -> "Peak ${db.roundToInt()} dBFS"
+            },
+            color = if (hot) AnchorRed else NordLight1,
+            fontSize = 13.sp,
+        )
+        LinearProgressIndicator(
+            progress = { ((db + 60) / 60).coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(),
+            color = if (hot) AnchorRed else AnchorGreen,
+            trackColor = NordDark2,
+        )
+    }
+    Text("Mic boost · +$boost dB", color = NordLight1, fontSize = 14.sp)
+    Slider(
+        value = boost.toFloat(),
+        onValueChange = { audio.setMicBoostDb(it.roundToInt()) },
+        valueRange = 0f..18f,
+        steps = 5,
+    )
+}
+
+@Composable
 private fun AudioControl(
     modifier: Modifier,
     title: String, detail: String, active: Boolean, pending: Boolean, connected: Boolean,
     startLabel: String, stopLabel: String, onStart: () -> Unit, onStop: () -> Unit,
+    extra: @Composable () -> Unit = {},
 ) {
     Surface(modifier = modifier, color = NordDark1, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -151,6 +219,7 @@ private fun AudioControl(
                     Text(startLabel)
                 }
             }
+            extra()
         }
     }
 }
