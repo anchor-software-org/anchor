@@ -59,6 +59,7 @@ impl Node {
                 keyboard_input: CapabilityStatus::available("zwp-virtual-keyboard"),
                 clipboard: CapabilityStatus::available("wl-clipboard"),
                 webcam_sink: CapabilityStatus::available("v4l2loopback"),
+                audio_bridge: CapabilityStatus::available("pipewire"),
             },
             output_backend: Box::new(VirtualOutputBackend::default()),
         })

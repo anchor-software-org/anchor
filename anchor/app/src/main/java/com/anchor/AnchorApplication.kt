@@ -16,6 +16,7 @@ import com.anchor.core.MessageBroker
 import com.anchor.data.ConnectionState
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.TrustedStore
+import com.anchor.plugin.AudioPlugin
 import com.anchor.plugin.CallsPlugin
 import com.anchor.plugin.CameraPlugin
 import com.anchor.plugin.ClipboardPlugin
@@ -91,6 +92,9 @@ class AnchorApplication : Application() {
             onSdkCameraReady = { session, capability ->
                 cameraPlugin.attachSdkSession(session, capability)
             },
+            onSdkAudioReady = { session, capability ->
+                audioPlugin.attachSdkSession(session, capability)
+            },
             onSdkSmsReady = { capability -> smsPlugin.attachSdkSession(capability) },
             onSdkCommandsReady = { capability -> commandsPlugin.attachSdkSession(capability) },
             onSdkExtensionsReady = { capability -> extensionsPlugin.attachSdkSession(capability) },
@@ -99,6 +103,7 @@ class AnchorApplication : Application() {
                 fileTransferPlugin.onTransportStopped()
                 clipboardPlugin.onTransportStopped()
                 extensionsPlugin.onTransportStopped()
+                audioPlugin.onTransportStopped()
             },
             onSdkRecord = { event ->
                 clipboardPlugin.handleSdkRecord(event)
@@ -107,6 +112,7 @@ class AnchorApplication : Application() {
                 commandsPlugin.handleSdkRecord(event)
                 extensionsPlugin.handleSdkRecord(event)
                 cameraPlugin.handleSdkRecord(event)
+                audioPlugin.handleSdkRecord(event)
                 if (event is org.anchor.sdk.AnchorSessionEvent.CapabilityRecord) {
                     callsPlugin.handleSdkRecord(event)
                 }
@@ -131,6 +137,7 @@ class AnchorApplication : Application() {
         )
     }
     val cameraPlugin: CameraPlugin by lazy { CameraPlugin(broker, this, networkPlugin) }
+    val audioPlugin: AudioPlugin by lazy { AudioPlugin(this) }
     val mediaPlugin by lazy { MediaPlugin(broker, this) }
     val callsPlugin by lazy { CallsPlugin(this) }
     val commandsPlugin by lazy { CommandsPlugin(broker) }
@@ -197,6 +204,7 @@ class AnchorApplication : Application() {
         clipboardPlugin.start(processScope)
         inputPlugin.start(processScope)
         cameraPlugin.start(processScope)
+        audioPlugin.start(processScope)
         mediaPlugin.start(processScope)
         callsPlugin.start(processScope)
         commandsPlugin.start(processScope)
