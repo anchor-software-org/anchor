@@ -19,7 +19,27 @@ pub const CLEAR_TYPE_URL: &str =
 
 /// Maximum PNG payload size accepted for `org.anchor.clipboard@1` records,
 /// leaving generous headroom beneath the 1 MiB SDK control-record ceiling.
-pub const MAX_PNG_BYTES: usize = 900 * 1024;
+pub const INLINE_PNG_BYTES: usize = 900 * 1024;
+pub const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+pub const PNG_STREAM_TYPE_URL: &str =
+    "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPngStream";
+
+pub fn png_header(revision: u64, size: u32, digest: [u8; 32]) -> [u8; 44] {
+    let mut header = [0; 44];
+    header[..8].copy_from_slice(&revision.to_be_bytes());
+    header[8..12].copy_from_slice(&size.to_be_bytes());
+    header[12..].copy_from_slice(&digest);
+    header
+}
+
+pub fn parse_png_header(header: &[u8; 44]) -> Option<(u64, usize, [u8; 32])> {
+    let size = u32::from_be_bytes(header[8..12].try_into().ok()?) as usize;
+    (INLINE_PNG_BYTES < size && size <= MAX_PNG_BYTES).then_some((
+        u64::from_be_bytes(header[..8].try_into().ok()?),
+        size,
+        header[12..].try_into().ok()?,
+    ))
+}
 
 /// Canonical 8-byte PNG signature (`\x89PNG\r\n\x1a\n`).
 pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
@@ -61,7 +81,11 @@ pub fn advertisement() -> v2::CapabilityAdvertisement {
     v2::CapabilityAdvertisement {
         name: CAPABILITY_NAME.into(),
         major: CAPABILITY_MAJOR,
-        record_type_urls: vec![PUBLISH_TYPE_URL.into(), CLEAR_TYPE_URL.into()],
+        record_type_urls: vec![
+            PUBLISH_TYPE_URL.into(),
+            CLEAR_TYPE_URL.into(),
+            PNG_STREAM_TYPE_URL.into(),
+        ],
         supports_datagrams: false,
     }
 }
@@ -108,7 +132,7 @@ pub fn encode_png(
     .encode_to_vec()
 }
 
-/// Validate `png` (magic bytes + `<= MAX_PNG_BYTES`) and encode a `ClipboardPublish` record.
+/// Validate an inline PNG and encode a `ClipboardPublish` record.
 pub fn encode_publish_png(
     origin_node_id: [u8; NODE_ID_BYTES],
     revision: u64,
@@ -116,6 +140,12 @@ pub fn encode_publish_png(
 ) -> Result<Vec<u8>, PngValidationError> {
     let png = png.into();
     validate_png(&png)?;
+    if png.len() > INLINE_PNG_BYTES {
+        return Err(PngValidationError::PayloadTooLarge {
+            size: png.len(),
+            max: INLINE_PNG_BYTES,
+        });
+    }
     Ok(encode_png(origin_node_id, revision, png))
 }
 
@@ -172,6 +202,22 @@ mod tests {
             Some(v2::capabilities::clipboard::clipboard_publish::Content::TextUtf8(text))
                 if text == "hello"
         ));
+    }
+
+    #[test]
+    fn stream_header_matches_android_and_enforces_bounds() {
+        let header = png_header(9, 1 << 20, [7; 32]);
+        assert_eq!(&header[..12], &[0, 0, 0, 0, 0, 0, 0, 9, 0, 16, 0, 0]);
+        assert_eq!(parse_png_header(&header), Some((9, 1 << 20, [7; 32])));
+        for (size, valid) in [
+            (INLINE_PNG_BYTES, false),
+            (INLINE_PNG_BYTES + 1, true),
+            (MAX_PNG_BYTES, true),
+            (MAX_PNG_BYTES + 1, false),
+        ] {
+            let header = png_header(1, size as u32, [0; 32]);
+            assert_eq!(parse_png_header(&header).is_some(), valid);
+        }
     }
 
     #[test]

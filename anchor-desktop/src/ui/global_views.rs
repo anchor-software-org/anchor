@@ -319,8 +319,11 @@ impl AnchorApp {
                                         }))
                                     })
                                     .child(
-                                        primary_btn("g-clip-send-local", "Send desktop clipboard")
+                                        primary_btn("g-clip-send-local", if crate::platform::clipboard::file_offer().is_some() {
+                                            "Send image as file (>64 MiB)"
+                                        } else { "Send desktop clipboard" })
                                             .on_click(cx.listener({
+                                                let offer = crate::platform::clipboard::file_offer();
                                                 let targets = targets.clone();
                                                 move |this, _, _, _| {
                                                     let tgts = if targets.is_empty() {
@@ -340,6 +343,15 @@ impl AnchorApp {
                                                         targets.clone()
                                                     };
                                                     if tgts.is_empty() {
+                                                        return;
+                                                    }
+                                                    if let Some(file) = offer.clone() {
+                                                        let files = this.core.files.clone();
+                                                        this.rt.spawn(async move {
+                                                            for peer in tgts {
+                                                                let _ = files.send_files(peer, vec![file.path().to_owned()]).await;
+                                                            }
+                                                        });
                                                         return;
                                                     }
                                                     let c = this.core.clipboard.clone();
@@ -432,7 +444,7 @@ impl AnchorApp {
                                                     let tgts = send_targets.clone();
                                                     this.rt.spawn(async move {
                                                         if let Some(png) = p {
-                                                            let _ = c.send_png(png, &tgts).await;
+                                                            let _ = c.send_png(png.to_vec(), &tgts).await;
                                                         } else {
                                                             let _ = c.send_text(t, &tgts).await;
                                                         }

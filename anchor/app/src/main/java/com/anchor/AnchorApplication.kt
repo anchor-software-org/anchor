@@ -59,7 +59,7 @@ class AnchorApplication : Application() {
 
     val videoPlugin by lazy { VideoPlugin(broker) }
     val inputPlugin by lazy { InputPlugin(broker) }
-    val clipboardPlugin by lazy { ClipboardPlugin(broker, this) }
+    val clipboardPlugin by lazy { ClipboardPlugin(broker, this) { fileTransferPlugin.sendFile(it) } }
     val notificationPlugin by lazy { NotificationPlugin(broker, this) }
     val smsPlugin by lazy { SmsPlugin(broker, this) }
     val networkPlugin: NetworkPlugin by lazy {
@@ -97,6 +97,7 @@ class AnchorApplication : Application() {
             onSdkFilesReady = { capability -> fileTransferPlugin.attachSdkSession(capability) },
             onSdkTransportStopped = {
                 fileTransferPlugin.onTransportStopped()
+                clipboardPlugin.onTransportStopped()
                 extensionsPlugin.onTransportStopped()
             },
             onSdkRecord = { event ->
@@ -111,7 +112,11 @@ class AnchorApplication : Application() {
                 }
             },
             onSdkStreamAccepted = { accepted ->
-                fileTransferPlugin.onSdkStreamAccepted(accepted)
+                if (accepted.payloadTypeUrl == org.anchor.sdk.ClipboardProtocol.PNG_STREAM_TYPE_URL) {
+                    clipboardPlugin.onSdkStreamAccepted(accepted)
+                } else {
+                    fileTransferPlugin.onSdkStreamAccepted(accepted)
+                }
             },
             onSdkThemeCatalog = { catalog ->
                 themeStore.onRemoteCatalogReceived(catalog.themes, catalog.activeThemeId)

@@ -17,8 +17,46 @@ object ClipboardProtocol {
     const val CLEAR_TYPE_URL =
         "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardClear"
 
-    /** Maximum PNG payload size accepted for `org.anchor.clipboard@1` (900 KiB, under 1 MiB limit). */
-    const val MAX_PNG_BYTES = 900 * 1024
+    const val INLINE_PNG_BYTES = 900 * 1024
+    const val MAX_PNG_BYTES = 64 * 1024 * 1024
+    const val PNG_STREAM_TYPE_URL =
+        "type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPngStream"
+
+    fun sendStream(capability: AnchorCapability, revision: Long, png: ByteArray) {
+        require(png.size > INLINE_PNG_BYTES && isValidPng(png))
+        val header = java.nio.ByteBuffer.allocate(44).putLong(revision).putInt(png.size)
+            .put(java.security.MessageDigest.getInstance("SHA-256").digest(png))
+        val stream = capability.openStream(PNG_STREAM_TYPE_URL)
+        stream.send(header.array())
+        for (offset in png.indices step 65536) {
+            val end = minOf(offset + 65536, png.size)
+            stream.send(png.copyOfRange(offset, end), finish = end == png.size)
+        }
+    }
+
+    suspend fun receiveStream(peer: ByteArray, receive: suspend () -> AnchorStreamData): Publication {
+        val header = java.nio.ByteBuffer.allocate(44)
+        var body: java.nio.ByteBuffer? = null
+        do {
+            val chunk = receive()
+            val n = minOf(header.remaining(), chunk.bytes.size)
+            header.put(chunk.bytes, 0, n)
+            if (!header.hasRemaining()) {
+                if (body == null) {
+                    val size = header.getInt(8)
+                    require(size in (INLINE_PNG_BYTES + 1)..MAX_PNG_BYTES)
+                    body = java.nio.ByteBuffer.allocate(size)
+                }
+                require(chunk.bytes.size - n <= body.remaining())
+                body.put(chunk.bytes, n, chunk.bytes.size - n)
+            }
+        } while (!chunk.finished)
+        val png = requireNotNull(body).also { require(!it.hasRemaining()) }.array()
+        validatePng(png)
+        require(java.security.MessageDigest.getInstance("SHA-256").digest(png)
+            .contentEquals(header.array().copyOfRange(12, 44)))
+        return Publication(peer, header.getLong(0), png = png)
+    }
 
     /** Canonical 8-byte PNG signature (`\x89PNG\r\n\x1a\n`). */
     val PNG_MAGIC = byteArrayOf(
@@ -57,6 +95,7 @@ object ClipboardProtocol {
         .setMajor(CAPABILITY_MAJOR)
         .addRecordTypeUrls(PUBLISH_TYPE_URL)
         .addRecordTypeUrls(CLEAR_TYPE_URL)
+        .addRecordTypeUrls(PNG_STREAM_TYPE_URL)
         .build()
 
     fun endpointAdvertisement(): EndpointAdvertisement = EndpointAdvertisement.newBuilder()
@@ -75,6 +114,7 @@ object ClipboardProtocol {
     }
 
     fun encodePng(originNodeId: ByteArray, revision: Long, png: ByteArray): ByteArray {
+        require(png.size <= INLINE_PNG_BYTES)
         require(originNodeId.size == 32) { "originNodeId must be exactly 32 bytes" }
         return ClipboardPublish.newBuilder()
             .setOriginNodeId(NodeId.newBuilder().setValue(ByteString.copyFrom(originNodeId)))

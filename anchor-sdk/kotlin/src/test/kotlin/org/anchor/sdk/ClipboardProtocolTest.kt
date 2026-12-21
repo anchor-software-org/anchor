@@ -6,6 +6,29 @@ import org.junit.Test
 
 class ClipboardProtocolTest {
     @Test
+    fun fragmentedStreamRequiresDigestLengthAndFin() = kotlinx.coroutines.runBlocking {
+        val png = ClipboardProtocol.PNG_MAGIC.copyOf(1024 * 1024)
+        val header = byteArrayOf(0,0,0,0,0,0,0,9, 0,16,0,0) +
+            java.security.MessageDigest.getInstance("SHA-256").digest(png)
+        suspend fun decode(bytes: ByteArray): ClipboardProtocol.Publication {
+            val chunks = ArrayDeque(listOf(
+                AnchorStreamData(bytes.copyOfRange(0, 3), false),
+                AnchorStreamData(bytes.copyOfRange(3, 55), false),
+                AnchorStreamData(bytes.copyOfRange(55, bytes.size), false),
+                AnchorStreamData(byteArrayOf(), true)
+            ))
+            return ClipboardProtocol.receiveStream(ByteArray(32)) { chunks.removeFirst() }
+        }
+        val result = decode(header + png)
+        assertEquals(9L, result.revision)
+        assertArrayEquals(png, result.png)
+        for (bad in listOf(header + png + 1.toByte(), header + png.copyOf(png.size - 1),
+            header + png.also { it[20] = 1 }, header.also { it[8] = 5 } + png)) {
+            check(runCatching { decode(bad) }.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
+
+    @Test
     fun textRoundTrip() {
         val origin = ByteArray(32) { 7 }
         val decoded = ClipboardProtocol.decodePublish(

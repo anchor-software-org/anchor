@@ -380,6 +380,7 @@ async fn clipboard_png_bidirectional_sync_echo_suppression_and_validation_over_q
     // 4. Reverse direction: B publishes a fresh PNG back to A over QUIC.
     let mut png_b = clipboard::PNG_MAGIC.to_vec();
     png_b.extend_from_slice(b"\x00\x00\x00\x0dIHDRsample-png-payload-b");
+    png_b.resize(2 * 1024 * 1024 + 13, 0x5a);
     let sent_back = b
         .core
         .clipboard

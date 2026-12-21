@@ -23,6 +23,12 @@ use tokio::runtime::Handle as TokioHandle;
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 
+static FILE_OFFER: RwLock<Option<std::sync::Arc<tempfile::NamedTempFile>>> = RwLock::new(None);
+
+pub fn file_offer() -> Option<std::sync::Arc<tempfile::NamedTempFile>> {
+    FILE_OFFER.read().ok()?.clone()
+}
+
 static AUTO_SEND_ENABLED: AtomicBool = AtomicBool::new(true);
 static LOCAL_WRITER: OnceLock<Result<ClipboardWriter, String>> = OnceLock::new();
 static LAST_LOCAL_TEXT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
@@ -58,12 +64,26 @@ pub fn set_auto_send_enabled(enabled: bool) {
     AUTO_SEND_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-/// Write UTF-8 text into the local desktop clipboard via `anchor-wl-clipboard`.
-pub fn set_local_clipboard(text: &str) -> Result<(), String> {
+// The native zwlr writer dispatches pending events without reading the socket,
+// leaving Sway's paste pipe open indefinitely. Use the ext backend directly
+// on Wayland so the source services Send requests until selection changes.
+fn write_selection(data: &[u8], png: bool) -> Result<(), String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        use wl_clipboard_rs::copy::{MimeType, Options, Source};
+        let mime = if png { MimeType::Specific("image/png".into()) } else { MimeType::Text };
+        return Options::new().copy(Source::Bytes(data.into()), mime).map_err(|e| e.to_string());
+    }
     let writer = local_writer()?;
-    writer
-        .set_text(text)
-        .map_err(|e| format!("clipboard write failed: {e}"))?;
+    if png {
+        writer.set_image_png(data)
+    } else {
+        writer.set_text(std::str::from_utf8(data).map_err(|e| e.to_string())?)
+    }.map_err(|e| e.to_string())
+}
+
+/// Write UTF-8 text into the local desktop clipboard.
+pub fn set_local_clipboard(text: &str) -> Result<(), String> {
+    write_selection(text.as_bytes(), false)?;
     if let Ok(mut guard) = last_local_cache().write() {
         *guard = Some(text.to_string());
     }
@@ -73,13 +93,10 @@ pub fn set_local_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Write PNG image bytes into the local desktop clipboard via `anchor-wl-clipboard`.
+/// Write PNG image bytes into the local desktop clipboard.
 pub fn set_local_clipboard_png(png: &[u8]) -> Result<(), String> {
     sdk_clipboard::validate_png(png).map_err(|e| format!("clipboard PNG rejected: {e}"))?;
-    let writer = local_writer()?;
-    writer
-        .set_image_png(png)
-        .map_err(|e| format!("clipboard PNG write failed: {e}"))?;
+    write_selection(png, true)?;
     if let Ok(mut guard) = last_local_png_cache().write() {
         *guard = Some(png.to_vec());
     }
@@ -218,6 +235,7 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                 match event {
                     ClipboardEvent::Changed(content) => match content.mime_type {
                         MimeType::TextPlain | MimeType::TextPlainUtf8 => {
+                            *FILE_OFFER.write().unwrap() = None;
                             if content.data.len() > MAX_TEXT_BYTES {
                                 continue;
                             }
@@ -237,6 +255,27 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                             deadline = Some(Instant::now() + DEBOUNCE);
                         }
                         MimeType::ImagePng => {
+                            *FILE_OFFER.write().unwrap() = None;
+                            if content.data.len() > sdk_clipboard::MAX_PNG_BYTES && content.data.starts_with(&sdk_clipboard::PNG_MAGIC) {
+                                pending = None;
+                                deadline = None;
+                                *last_local_cache().write().unwrap() = None;
+                                *last_local_png_cache().write().unwrap() = None;
+                                let staged = tempfile::Builder::new().prefix("clipboard-").suffix(".png").tempfile()
+                                    .and_then(|mut file| {
+                                        std::io::Write::write_all(&mut file, &content.data)?;
+                                        Ok(std::sync::Arc::new(file))
+                                    });
+                                let message = if staged.is_ok() {
+                                    "Image exceeds 64 MiB. Open Anchor → Clipboard to send it as a file."
+                                } else {
+                                    "Could not stage clipboard image. Send the original from Files."
+                                };
+                                *FILE_OFFER.write().unwrap() = staged.ok();
+                                core.system.push_log(message);
+                                let _ = notify_rust::Notification::new().summary("Anchor").body(message).show();
+                                continue;
+                            }
                             if sdk_clipboard::validate_png(&content.data).is_err() {
                                 continue;
                             }
@@ -252,6 +291,7 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                         MimeType::Custom(_) => {}
                     },
                     ClipboardEvent::Cleared => {
+                        *FILE_OFFER.write().unwrap() = None;
                         pending = None;
                         deadline = None;
                         if let Ok(mut guard) = last_local_cache().write() {

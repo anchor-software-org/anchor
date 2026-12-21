@@ -21,7 +21,7 @@ const MAX_SEEN_OPS: usize = 256;
 pub struct ClipboardItem {
     pub hash: String,
     pub text: String,
-    pub png: Option<Vec<u8>>,
+    pub png: Option<bytes::Bytes>,
     pub source: Option<PeerId>,
     pub operation_id: OperationId,
 }
@@ -30,7 +30,7 @@ pub struct ClipboardItem {
 pub struct ClipboardState {
     pub history: Vec<ClipboardItem>,
     pub last_applied_text: Option<String>,
-    pub last_applied_png: Option<Vec<u8>>,
+    pub last_applied_png: Option<bytes::Bytes>,
     pub last_applied_png_hash: Option<[u8; 32]>,
     pub outbound_sent_count: u64,
 }
@@ -173,7 +173,7 @@ impl ClipboardHandle {
     }
 
     /// Explicitly send a PNG image over `anchor/2` QUIC to the chosen `targets`.
-    /// Validates PNG magic bytes and enforces the 900 KiB payload cap.
+    /// Validates PNG magic bytes and enforces the 64 MiB payload cap.
     pub async fn send_png(
         &self,
         png: Vec<u8>,
@@ -218,7 +218,7 @@ impl ClipboardHandle {
     }
 
     /// Apply a PNG clipboard payload received from `source`.
-    /// Validates PNG magic bytes and enforces the 900 KiB payload cap.
+    /// Validates PNG magic bytes and enforces the 64 MiB payload cap.
     /// Returns `Ok(true)` if applied, or `Ok(false)` if suppressed as a duplicate `OperationId`.
     /// By invariant, receiving from a peer NEVER triggers outbound rebroadcasts.
     pub async fn receive_png_from_peer(
@@ -268,7 +268,7 @@ impl ClipboardHandle {
     }
 
     /// Handle a local OS PNG clipboard change: validates PNG magic bytes and
-    /// size (`<= 900 KiB`), suppresses echoes of PNGs recently applied from a
+    /// size (`<= 64 MiB`), suppresses echoes of PNGs recently applied from a
     /// remote peer or already sent, and sends fresh local copies to `targets`.
     /// Returns `Ok(true)` if sent, `Ok(false)` if suppressed.
     pub async fn publish_local_png(
@@ -342,7 +342,7 @@ async fn run_clipboard_actor(
                     &mut open_outbound,
                     &mut state,
                     &targets,
-                    &encoded,
+                    Publication::Record(&encoded),
                 )
                 .await;
                 let _ = state_tx.send(state.clone());
@@ -358,7 +358,9 @@ async fn run_clipboard_actor(
                     continue;
                 }
                 let op_id = OperationId(ids.next());
-                let hash = hex_sha256(&png);
+                let png = bytes::Bytes::from(png);
+                let digest = sha256_bytes(&png);
+                let hash = format_hex(&digest);
                 let summary = format_png_summary(png.len());
                 push_history(
                     &mut state.history,
@@ -371,13 +373,22 @@ async fn run_clipboard_actor(
                     },
                 );
 
-                let encoded = clipboard::encode_png(local_node_id, op_id.0, png);
+                let encoded;
+                let publication = if png.len() > clipboard::INLINE_PNG_BYTES {
+                    Publication::Stream(
+                        clipboard::png_header(op_id.0, png.len() as u32, digest),
+                        &png,
+                    )
+                } else {
+                    encoded = clipboard::encode_png(local_node_id, op_id.0, png.to_vec());
+                    Publication::Record(&encoded)
+                };
                 let results = send_publish_record(
                     &peers,
                     &mut open_outbound,
                     &mut state,
                     &targets,
-                    &encoded,
+                    publication,
                 )
                 .await;
                 let _ = state_tx.send(state.clone());
@@ -479,7 +490,8 @@ async fn run_clipboard_actor(
                                 text,
                             ),
                             Some(clipboard::ClipboardContent::Png(png))
-                                if clipboard::validate_png(&png).is_ok() =>
+                                if png.len() <= clipboard::INLINE_PNG_BYTES
+                                    && clipboard::validate_png(&png).is_ok() =>
                             {
                                 apply_incoming_png(
                                     &mut state,
@@ -510,12 +522,17 @@ async fn run_clipboard_actor(
     }
 }
 
+enum Publication<'a> {
+    Record(&'a [u8]),
+    Stream([u8; 44], &'a [u8]),
+}
+
 async fn send_publish_record(
     peers: &PeersHandle,
     open_outbound: &mut HashMap<(PeerId, SessionGen), u64>,
     state: &mut ClipboardState,
     targets: &[PeerId],
-    encoded: &[u8],
+    publication: Publication<'_>,
 ) -> Vec<(PeerId, OperationState)> {
     let mut results = Vec::with_capacity(targets.len());
 
@@ -607,9 +624,29 @@ async fn send_publish_record(
 
         match cap_id {
             Ok(cid) => {
-                match session
-                    .send_record(cid, clipboard::PUBLISH_TYPE_URL, encoded.to_vec())
+                let send = async {
+                    match &publication {
+                        Publication::Record(encoded) => {
+                            session
+                                .send_record(cid, clipboard::PUBLISH_TYPE_URL, encoded.to_vec())
+                                .await
+                        }
+                        Publication::Stream(header, png) => {
+                            let mut stream = session
+                                .open_stream(cid, clipboard::PNG_STREAM_TYPE_URL)
+                                .await?;
+                            stream.send.write_all(header).await?;
+                            for chunk in png.chunks(64 * 1024) {
+                                stream.send.write_all(chunk).await?;
+                            }
+                            stream.send.finish()
+                        }
+                    }
+                };
+                match tokio::time::timeout(std::time::Duration::from_secs(120), send)
                     .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
                 {
                     Ok(()) => {
                         state.outbound_sent_count += 1;
@@ -694,6 +731,7 @@ fn apply_incoming_png(
         return false;
     }
 
+    let png = bytes::Bytes::from(png);
     let hash_bytes = sha256_bytes(&png);
     let hash = format_hex(&hash_bytes);
     let summary = format_png_summary(png.len());
@@ -724,6 +762,15 @@ fn push_history(history: &mut Vec<ClipboardItem>, item: ClipboardItem) {
     history.retain(|existing| existing.hash != item.hash);
     history.insert(0, item);
     history.truncate(MAX_HISTORY);
+    let mut remaining = clipboard::MAX_PNG_BYTES;
+    history.retain(|entry| {
+        let size = entry.png.as_ref().map_or(0, |p| p.len());
+        if size > remaining {
+            return false;
+        }
+        remaining -= size;
+        true
+    });
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
