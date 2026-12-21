@@ -249,7 +249,11 @@ impl AnchorCore {
         let display = DisplayHandle::spawn(peers.clone(), output_backend);
         let input = InputHandle::spawn(peers.clone());
         let clipboard = ClipboardHandle::spawn(peers.clone());
-        let files = FilesHandle::spawn(peers.clone(), shared_folder);
+        let files = FilesHandle::spawn_with_clipboard(
+            peers.clone(),
+            shared_folder,
+            Some(clipboard.clone()),
+        );
         let camera = CameraHandle::new();
         let audio = AudioHandle::new();
         let notifications = NotificationsHandle::spawn(peers.clone());

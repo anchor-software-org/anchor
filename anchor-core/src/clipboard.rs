@@ -21,6 +21,7 @@ const MAX_SEEN_OPS: usize = 256;
 pub struct ClipboardItem {
     pub hash: String,
     pub text: String,
+    pub png: Option<bytes::Bytes>,
     pub source: Option<PeerId>,
     pub operation_id: OperationId,
 }
@@ -29,6 +30,8 @@ pub struct ClipboardItem {
 pub struct ClipboardState {
     pub history: Vec<ClipboardItem>,
     pub last_applied_text: Option<String>,
+    pub last_applied_png: Option<bytes::Bytes>,
+    pub last_applied_png_hash: Option<[u8; 32]>,
     pub outbound_sent_count: u64,
 }
 
@@ -38,8 +41,25 @@ pub enum ClipboardError {
     NoTargets,
     #[error("history item {0} not found")]
     NotFound(String),
+    #[error("invalid PNG clipboard payload: {0}")]
+    InvalidPng(String),
+    #[error("clipboard PNG payload too large ({size} bytes, max {max} bytes)")]
+    PayloadTooLarge { size: usize, max: usize },
     #[error("clipboard service shut down")]
     Closed,
+}
+
+impl From<clipboard::PngValidationError> for ClipboardError {
+    fn from(err: clipboard::PngValidationError) -> Self {
+        match err {
+            clipboard::PngValidationError::InvalidMagic => {
+                ClipboardError::InvalidPng(err.to_string())
+            }
+            clipboard::PngValidationError::PayloadTooLarge { size, max } => {
+                ClipboardError::PayloadTooLarge { size, max }
+            }
+        }
+    }
 }
 
 enum Cmd {
@@ -48,10 +68,21 @@ enum Cmd {
         targets: Vec<PeerId>,
         reply: oneshot::Sender<Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError>>,
     },
+    SendPng {
+        png: Vec<u8>,
+        targets: Vec<PeerId>,
+        reply: oneshot::Sender<Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError>>,
+    },
     ReceiveFromPeer {
         source: PeerId,
         op_id: OperationId,
         text: String,
+        reply: Option<oneshot::Sender<bool>>,
+    },
+    ReceivePngFromPeer {
+        source: PeerId,
+        op_id: OperationId,
+        png: Vec<u8>,
         reply: Option<oneshot::Sender<bool>>,
     },
     WireEvent {
@@ -141,6 +172,29 @@ impl ClipboardHandle {
         rx.await.map_err(|_| ClipboardError::Closed)?
     }
 
+    /// Explicitly send a PNG image over `anchor/2` QUIC to the chosen `targets`.
+    /// Validates PNG magic bytes and enforces the 64 MiB payload cap.
+    pub async fn send_png(
+        &self,
+        png: Vec<u8>,
+        targets: &[PeerId],
+    ) -> Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError> {
+        clipboard::validate_png(&png)?;
+        if targets.is_empty() {
+            return Err(ClipboardError::NoTargets);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Cmd::SendPng {
+                png,
+                targets: targets.to_vec(),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| ClipboardError::Closed)?;
+        rx.await.map_err(|_| ClipboardError::Closed)?
+    }
+
     /// Apply a clipboard value received from `source`.
     /// Returns `true` if applied, or `false` if suppressed as a duplicate `OperationId`.
     /// By invariant, receiving from a peer NEVER triggers outbound rebroadcasts.
@@ -156,6 +210,30 @@ impl ClipboardHandle {
                 source,
                 op_id,
                 text: text.into(),
+                reply: Some(tx),
+            })
+            .await
+            .map_err(|_| ClipboardError::Closed)?;
+        rx.await.map_err(|_| ClipboardError::Closed)
+    }
+
+    /// Apply a PNG clipboard payload received from `source`.
+    /// Validates PNG magic bytes and enforces the 64 MiB payload cap.
+    /// Returns `Ok(true)` if applied, or `Ok(false)` if suppressed as a duplicate `OperationId`.
+    /// By invariant, receiving from a peer NEVER triggers outbound rebroadcasts.
+    pub async fn receive_png_from_peer(
+        &self,
+        source: PeerId,
+        op_id: OperationId,
+        png: Vec<u8>,
+    ) -> Result<bool, ClipboardError> {
+        clipboard::validate_png(&png)?;
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Cmd::ReceivePngFromPeer {
+                source,
+                op_id,
+                png,
                 reply: Some(tx),
             })
             .await
@@ -182,11 +260,42 @@ impl ClipboardHandle {
         if state
             .history
             .first()
-            .is_some_and(|item| item.source.is_none() && item.text == text)
+            .is_some_and(|item| item.source.is_none() && item.png.is_none() && item.text == text)
         {
             return Ok(false);
         }
         self.send_text(text, targets).await.map(|_| true)
+    }
+
+    /// Handle a local OS PNG clipboard change: validates PNG magic bytes and
+    /// size (`<= 64 MiB`), suppresses echoes of PNGs recently applied from a
+    /// remote peer or already sent, and sends fresh local copies to `targets`.
+    /// Returns `Ok(true)` if sent, `Ok(false)` if suppressed.
+    pub async fn publish_local_png(
+        &self,
+        png: Vec<u8>,
+        targets: &[PeerId],
+    ) -> Result<bool, ClipboardError> {
+        clipboard::validate_png(&png)?;
+        if targets.is_empty() {
+            return Ok(false);
+        }
+        let hash_bytes = sha256_bytes(&png);
+        let hash_hex = format_hex(&hash_bytes);
+        let state = self.state_rx.borrow().clone();
+        if state.last_applied_png_hash == Some(hash_bytes)
+            || state.last_applied_png.as_deref() == Some(png.as_slice())
+        {
+            return Ok(false);
+        }
+        if state
+            .history
+            .first()
+            .is_some_and(|item| item.source.is_none() && item.hash == hash_hex)
+        {
+            return Ok(false);
+        }
+        self.send_png(png, targets).await.map(|_| true)
     }
 
     pub async fn clear_history(&self) {
@@ -221,127 +330,67 @@ async fn run_clipboard_actor(
                     ClipboardItem {
                         hash,
                         text: text.clone(),
+                        png: None,
                         source: None,
                         operation_id: op_id,
                     },
                 );
 
-                let encoded = clipboard::encode_text(local_node_id, op_id.0, text.clone());
-                let mut results = Vec::with_capacity(targets.len());
-
-                for target in targets {
-                    let Some((session_gen, session)) = peers
-                        .session_for(target, LinkPreference::Fastest)
-                        .await
-                        .ok()
-                        .flatten()
-                    else {
-                        results.push((
-                            target,
-                            OperationState::Failed {
-                                reason: "peer not connected".into(),
-                            },
-                        ));
-                        continue;
-                    };
-
-                    // Ensure clipboard capability is open on this session.
-                    let cap_id = if let Some(&existing) = open_outbound.get(&(target, session_gen))
-                    {
-                        Ok(existing)
-                    } else if let Some((ep_id, _)) = session.peer().find_capability(
-                        None,
-                        clipboard::CAPABILITY_NAME,
-                        clipboard::CAPABILITY_MAJOR,
-                    ) {
-                        let ep_id = ep_id.to_string();
-                        let mut wait_rx = peers.subscribe();
-                        match session
-                            .request_capability_open(
-                                &ep_id,
-                                clipboard::CAPABILITY_NAME,
-                                clipboard::CAPABILITY_MAJOR,
-                            )
-                            .await
-                        {
-                            Ok((req_id, cid)) => {
-                                // Wait for CapabilityOpened per anchor/2 contract before sending records.
-                                let opened = tokio::time::timeout(
-                                    std::time::Duration::from_secs(3),
-                                    async {
-                                        loop {
-                                            match wait_rx.recv().await {
-                                                Ok(PeerEvent::SessionEvent {
-                                                    peer: ev_peer,
-                                                    generation: ev_gen,
-                                                    event:
-                                                        SessionEvent::CapabilityOpened {
-                                                            response_to,
-                                                            capability_session_id,
-                                                        },
-                                                }) if ev_peer == target
-                                                    && ev_gen == session_gen
-                                                    && response_to == req_id
-                                                    && capability_session_id == cid =>
-                                                {
-                                                    return Ok(cid);
-                                                }
-                                                Ok(PeerEvent::Disconnected {
-                                                    peer: ev_peer,
-                                                    generation: ev_gen,
-                                                }) if ev_peer == target && ev_gen == session_gen => {
-                                                    return Err("peer disconnected".to_string());
-                                                }
-                                                Err(broadcast::error::RecvError::Closed) => {
-                                                    return Err("event bus closed".to_string());
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    },
-                                )
-                                .await;
-                                match opened {
-                                    Ok(Ok(cid)) => {
-                                        open_outbound.insert((target, session_gen), cid);
-                                        Ok(cid)
-                                    }
-                                    Ok(Err(e)) => Err(e),
-                                    Err(_) => Err("timed out waiting for CapabilityOpened".into()),
-                                }
-                            }
-                            Err(e) => Err(e.to_string()),
-                        }
-                    } else {
-                        Err("peer does not advertise clipboard".into())
-                    };
-
-                    match cap_id {
-                        Ok(cid) => {
-                            match session
-                                .send_record(cid, clipboard::PUBLISH_TYPE_URL, encoded.clone())
-                                .await
-                            {
-                                Ok(()) => {
-                                    state.outbound_sent_count += 1;
-                                    results.push((target, OperationState::Sent));
-                                }
-                                Err(e) => {
-                                    open_outbound.remove(&(target, session_gen));
-                                    results.push((
-                                        target,
-                                        OperationState::Failed {
-                                            reason: e.to_string(),
-                                        },
-                                    ));
-                                }
-                            }
-                        }
-                        Err(reason) => {
-                            results.push((target, OperationState::Failed { reason }));
-                        }
-                    }
+                let encoded = clipboard::encode_text(local_node_id, op_id.0, text);
+                let results = send_publish_record(
+                    &peers,
+                    &mut open_outbound,
+                    &mut state,
+                    &targets,
+                    Publication::Record(&encoded),
+                )
+                .await;
+                let _ = state_tx.send(state.clone());
+                let _ = reply.send(Ok((op_id, results)));
+            }
+            Cmd::SendPng {
+                png,
+                targets,
+                reply,
+            } => {
+                if let Err(err) = clipboard::validate_png(&png) {
+                    let _ = reply.send(Err(err.into()));
+                    continue;
                 }
+                let op_id = OperationId(ids.next());
+                let png = bytes::Bytes::from(png);
+                let digest = sha256_bytes(&png);
+                let hash = format_hex(&digest);
+                let summary = format_png_summary(png.len());
+                push_history(
+                    &mut state.history,
+                    ClipboardItem {
+                        hash,
+                        text: summary,
+                        png: Some(png.clone()),
+                        source: None,
+                        operation_id: op_id,
+                    },
+                );
+
+                let encoded;
+                let publication = if png.len() > clipboard::INLINE_PNG_BYTES {
+                    Publication::Stream(
+                        clipboard::png_header(op_id.0, png.len() as u32, digest),
+                        &png,
+                    )
+                } else {
+                    encoded = clipboard::encode_png(local_node_id, op_id.0, png.to_vec());
+                    Publication::Record(&encoded)
+                };
+                let results = send_publish_record(
+                    &peers,
+                    &mut open_outbound,
+                    &mut state,
+                    &targets,
+                    publication,
+                )
+                .await;
                 let _ = state_tx.send(state.clone());
                 let _ = reply.send(Ok((op_id, results)));
             }
@@ -359,6 +408,31 @@ async fn run_clipboard_actor(
                     op_id,
                     text,
                 );
+                if applied {
+                    let _ = state_tx.send(state.clone());
+                }
+                if let Some(tx) = reply {
+                    let _ = tx.send(applied);
+                }
+            }
+            Cmd::ReceivePngFromPeer {
+                source,
+                op_id,
+                png,
+                reply,
+            } => {
+                let applied = if clipboard::validate_png(&png).is_ok() {
+                    apply_incoming_png(
+                        &mut state,
+                        &mut seen_order,
+                        &mut seen_set,
+                        source,
+                        op_id,
+                        png,
+                    )
+                } else {
+                    false
+                };
                 if applied {
                     let _ = state_tx.send(state.clone());
                 }
@@ -404,21 +478,32 @@ async fn run_clipboard_actor(
                 SessionEvent::CapabilityRecord {
                     type_url, payload, ..
                 } if type_url == clipboard::PUBLISH_TYPE_URL => {
-                    if let Ok(publish) = clipboard::decode_publish(&payload)
-                        && let Some(
-                            anchor_sdk::v2::capabilities::clipboard::clipboard_publish::Content::TextUtf8(
+                    if let Ok(publish) = clipboard::decode_publish(&payload) {
+                        let revision = OperationId(publish.revision);
+                        let applied = match clipboard::decode_content(publish) {
+                            Some(clipboard::ClipboardContent::Text(text)) => apply_incoming(
+                                &mut state,
+                                &mut seen_order,
+                                &mut seen_set,
+                                peer,
+                                revision,
                                 text,
                             ),
-                        ) = publish.content
-                    {
-                        let applied = apply_incoming(
-                            &mut state,
-                            &mut seen_order,
-                            &mut seen_set,
-                            peer,
-                            OperationId(publish.revision),
-                            text,
-                        );
+                            Some(clipboard::ClipboardContent::Png(png))
+                                if png.len() <= clipboard::INLINE_PNG_BYTES
+                                    && clipboard::validate_png(&png).is_ok() =>
+                            {
+                                apply_incoming_png(
+                                    &mut state,
+                                    &mut seen_order,
+                                    &mut seen_set,
+                                    peer,
+                                    revision,
+                                    png,
+                                )
+                            }
+                            _ => false,
+                        };
                         if applied {
                             let _ = state_tx.send(state.clone());
                         }
@@ -437,13 +522,161 @@ async fn run_clipboard_actor(
     }
 }
 
-fn apply_incoming(
+enum Publication<'a> {
+    Record(&'a [u8]),
+    Stream([u8; 44], &'a [u8]),
+}
+
+async fn send_publish_record(
+    peers: &PeersHandle,
+    open_outbound: &mut HashMap<(PeerId, SessionGen), u64>,
     state: &mut ClipboardState,
+    targets: &[PeerId],
+    publication: Publication<'_>,
+) -> Vec<(PeerId, OperationState)> {
+    let mut results = Vec::with_capacity(targets.len());
+
+    for &target in targets {
+        let Some((session_gen, session)) = peers
+            .session_for(target, LinkPreference::Fastest)
+            .await
+            .ok()
+            .flatten()
+        else {
+            results.push((
+                target,
+                OperationState::Failed {
+                    reason: "peer not connected".into(),
+                },
+            ));
+            continue;
+        };
+
+        // Ensure clipboard capability is open on this session.
+        let cap_id = if let Some(&existing) = open_outbound.get(&(target, session_gen)) {
+            Ok(existing)
+        } else if let Some((ep_id, _)) = session.peer().find_capability(
+            None,
+            clipboard::CAPABILITY_NAME,
+            clipboard::CAPABILITY_MAJOR,
+        ) {
+            let ep_id = ep_id.to_string();
+            let mut wait_rx = peers.subscribe();
+            match session
+                .request_capability_open(
+                    &ep_id,
+                    clipboard::CAPABILITY_NAME,
+                    clipboard::CAPABILITY_MAJOR,
+                )
+                .await
+            {
+                Ok((req_id, cid)) => {
+                    // Wait for CapabilityOpened per anchor/2 contract before sending records.
+                    let opened = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        async {
+                            loop {
+                                match wait_rx.recv().await {
+                                    Ok(PeerEvent::SessionEvent {
+                                        peer: ev_peer,
+                                        generation: ev_gen,
+                                        event:
+                                            SessionEvent::CapabilityOpened {
+                                                response_to,
+                                                capability_session_id,
+                                            },
+                                    }) if ev_peer == target
+                                        && ev_gen == session_gen
+                                        && response_to == req_id
+                                        && capability_session_id == cid =>
+                                    {
+                                        return Ok(cid);
+                                    }
+                                    Ok(PeerEvent::Disconnected {
+                                        peer: ev_peer,
+                                        generation: ev_gen,
+                                    }) if ev_peer == target && ev_gen == session_gen => {
+                                        return Err("peer disconnected".to_string());
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => {
+                                        return Err("event bus closed".to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    match opened {
+                        Ok(Ok(cid)) => {
+                            open_outbound.insert((target, session_gen), cid);
+                            Ok(cid)
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("timed out waiting for CapabilityOpened".into()),
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            Err("peer does not advertise clipboard".into())
+        };
+
+        match cap_id {
+            Ok(cid) => {
+                let send = async {
+                    match &publication {
+                        Publication::Record(encoded) => {
+                            session
+                                .send_record(cid, clipboard::PUBLISH_TYPE_URL, encoded.to_vec())
+                                .await
+                        }
+                        Publication::Stream(header, png) => {
+                            let mut stream = session
+                                .open_stream(cid, clipboard::PNG_STREAM_TYPE_URL)
+                                .await?;
+                            stream.send.write_all(header).await?;
+                            for chunk in png.chunks(64 * 1024) {
+                                stream.send.write_all(chunk).await?;
+                            }
+                            stream.send.finish()
+                        }
+                    }
+                };
+                match tokio::time::timeout(std::time::Duration::from_secs(120), send)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        state.outbound_sent_count += 1;
+                        results.push((target, OperationState::Sent));
+                    }
+                    Err(e) => {
+                        open_outbound.remove(&(target, session_gen));
+                        results.push((
+                            target,
+                            OperationState::Failed {
+                                reason: e.to_string(),
+                            },
+                        ));
+                    }
+                }
+            }
+            Err(reason) => {
+                results.push((target, OperationState::Failed { reason }));
+            }
+        }
+    }
+
+    results
+}
+
+fn record_seen_op(
     seen_order: &mut VecDeque<(PeerId, OperationId)>,
     seen_set: &mut HashSet<(PeerId, OperationId)>,
     source: PeerId,
     op_id: OperationId,
-    text: String,
 ) -> bool {
     let key = (source, op_id);
     if seen_set.contains(&key) {
@@ -456,6 +689,20 @@ fn apply_incoming(
     }
     seen_order.push_back(key);
     seen_set.insert(key);
+    true
+}
+
+fn apply_incoming(
+    state: &mut ClipboardState,
+    seen_order: &mut VecDeque<(PeerId, OperationId)>,
+    seen_set: &mut HashSet<(PeerId, OperationId)>,
+    source: PeerId,
+    op_id: OperationId,
+    text: String,
+) -> bool {
+    if !record_seen_op(seen_order, seen_set, source, op_id) {
+        return false;
+    }
 
     let hash = hex_sha256(text.as_bytes());
     push_history(
@@ -463,6 +710,7 @@ fn apply_incoming(
         ClipboardItem {
             hash,
             text: text.clone(),
+            png: None,
             source: Some(source),
             operation_id: op_id,
         },
@@ -471,18 +719,76 @@ fn apply_incoming(
     true
 }
 
+fn apply_incoming_png(
+    state: &mut ClipboardState,
+    seen_order: &mut VecDeque<(PeerId, OperationId)>,
+    seen_set: &mut HashSet<(PeerId, OperationId)>,
+    source: PeerId,
+    op_id: OperationId,
+    png: Vec<u8>,
+) -> bool {
+    if !record_seen_op(seen_order, seen_set, source, op_id) {
+        return false;
+    }
+
+    let png = bytes::Bytes::from(png);
+    let hash_bytes = sha256_bytes(&png);
+    let hash = format_hex(&hash_bytes);
+    let summary = format_png_summary(png.len());
+    push_history(
+        &mut state.history,
+        ClipboardItem {
+            hash,
+            text: summary,
+            png: Some(png.clone()),
+            source: Some(source),
+            operation_id: op_id,
+        },
+    );
+    state.last_applied_png = Some(png);
+    state.last_applied_png_hash = Some(hash_bytes);
+    true
+}
+
+fn format_png_summary(len: usize) -> String {
+    if len >= 1024 {
+        format!("[PNG image · {:.1} KiB]", len as f64 / 1024.0)
+    } else {
+        format!("[PNG image · {len} B]")
+    }
+}
+
 fn push_history(history: &mut Vec<ClipboardItem>, item: ClipboardItem) {
     history.retain(|existing| existing.hash != item.hash);
     history.insert(0, item);
     history.truncate(MAX_HISTORY);
+    let mut remaining = clipboard::MAX_PNG_BYTES;
+    history.retain(|entry| {
+        let size = entry.png.as_ref().map_or(0, |p| p.len());
+        if size > remaining {
+            return false;
+        }
+        remaining -= size;
+        true
+    });
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn format_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    format_hex(&sha256_bytes(bytes))
 }

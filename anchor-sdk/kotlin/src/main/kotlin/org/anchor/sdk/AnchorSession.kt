@@ -132,6 +132,7 @@ class AnchorSession private constructor(
     private val inboundStreamBuffers = mutableMapOf<Long, ByteArrayOutputStream>()
     private val acceptedInboundStreams = ArrayDeque<AcceptedAnchorStream>()
     private val knownDataStreams = mutableSetOf<Long>()
+    private val discardedStreams = mutableSetOf<Long>()
     private val queuedDatagrams = mutableMapOf<Long, ArrayDeque<ByteArray>>()
     private val datagramRoutes = mutableSetOf<Long>()
     private val queueLock = Any()
@@ -501,8 +502,22 @@ class AnchorSession private constructor(
         }
     }
 
+    internal fun discardStream(streamId: Long) {
+        synchronized(queueLock) {
+            queuedStreamData.remove(streamId)?.forEach { streamQueueAccounting.dequeue(it.bytes.size) }
+            if (streamId !in finishedStreams) discardedStreams.add(streamId)
+        }
+    }
+
     private fun handleDataStreamChunk(event: QuicEvent.StreamData) {
         synchronized(queueLock) {
+            if (event.streamId in discardedStreams) {
+                if (event.finished) {
+                    discardedStreams.remove(event.streamId)
+                    finishedStreams.add(event.streamId)
+                }
+                return
+            }
             if (finishedStreams.contains(event.streamId)) {
                 invalidStreams.add(event.streamId)
                 return
@@ -850,6 +865,9 @@ class AnchorDatagramFlow internal constructor(
 }
 
 class AnchorStream internal constructor(private val session: AnchorSession, val streamId: Long) {
+    /** Release queued and future inbound chunks when abandoning a receive. */
+    fun discardIncoming() = session.discardStream(streamId)
+
     fun send(bytes: ByteArray, finish: Boolean = false) = session.transport.sendStream(streamId, bytes, finish)
 
     suspend fun receive(): AnchorStreamData = session.readStream(streamId)
