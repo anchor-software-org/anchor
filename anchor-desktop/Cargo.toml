@@ -20,7 +20,7 @@ ffmpeg-vendor = [
 [dependencies]
 anchor-core = { path = "../anchor-core" }
 anchor-sdk = { path = "../anchor-sdk/rust" }
-anchor-pipewire = { git = "https://github.com/anchor-software-org/anchor-pipewire", rev = "22a62af27c63b35cdec528a75df81645ba0c54d6" }
+anchor-pipewire = { git = "https://github.com/anchor-software-org/anchor-pipewire.git", rev = "fe9c5a2ef586d8c702a000f4532a7b5ef16562e2" }
 anchor-wl-clipboard = { git = "https://github.com/anchor-software-org/anchor-wl-clipboard", rev = "a76c760f6abc057d04662da8cc9a8bb28f3de13e" }
 ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
 base64 = "0.22"

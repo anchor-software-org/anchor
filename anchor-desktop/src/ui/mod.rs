@@ -14,8 +14,8 @@ use std::collections::HashSet;
 
 use anchor_core::AnchorCore;
 use anchor_sdk::{
-    IncomingPairingInfo, PeerEvent, PeerId, PeerSnapshot, camera, commands, files, media, screen,
-    sms,
+    IncomingPairingInfo, PeerEvent, PeerId, PeerSnapshot, audio, camera, commands, files, media,
+    screen, sms,
 };
 use gpui::{
     AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
@@ -38,6 +38,7 @@ enum PeerTab {
     Files,
     Messages,
     Camera,
+    Audio,
     Media,
     Commands,
 }
@@ -50,6 +51,7 @@ impl PeerTab {
             PeerTab::Files => "Files",
             PeerTab::Messages => "Messages",
             PeerTab::Camera => "Camera",
+            PeerTab::Audio => "Audio",
             PeerTab::Media => "Media",
             PeerTab::Commands => "Commands",
         }
@@ -62,6 +64,7 @@ impl PeerTab {
             PeerTab::Files => icons::IC_FOLDER,
             PeerTab::Messages => icons::IC_MESSAGE,
             PeerTab::Camera => icons::IC_CAMERA,
+            PeerTab::Audio => icons::IC_SLIDERS,
             PeerTab::Media => icons::IC_MUSIC,
             PeerTab::Commands => icons::IC_TERMINAL,
         }
@@ -79,6 +82,7 @@ impl PeerTab {
                 PeerTab::Files,
                 PeerTab::Messages,
                 PeerTab::Camera,
+                PeerTab::Audio,
                 PeerTab::Media,
             ];
         }
@@ -94,6 +98,9 @@ impl PeerTab {
         }
         if peer.has_capability(camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR) {
             tabs.push(PeerTab::Camera);
+        }
+        if peer.has_capability(audio::CAPABILITY_NAME, audio::CAPABILITY_MAJOR) {
+            tabs.push(PeerTab::Audio);
         }
         if peer.has_capability(media::CAPABILITY_NAME, media::CAPABILITY_MAJOR) {
             tabs.push(PeerTab::Media);
@@ -226,6 +233,7 @@ impl AnchorApp {
         let mut files_watch = core.files.watch();
         let mut system_watch = core.system.watch();
         let mut camera_watch = core.camera.watch();
+        let mut audio_watch = core.audio.watch();
         let mut notif_watch = core.notifications.watch();
         let mut sms_watch = core.sms.watch();
         let mut media_watch = core.media.watch();
@@ -252,6 +260,7 @@ impl AnchorApp {
                     res = files_watch.changed() => { if res.is_err() { break; } None },
                     res = system_watch.changed() => { if res.is_err() { break; } None },
                     res = camera_watch.changed() => { if res.is_err() { break; } None },
+                    res = audio_watch.changed() => { if res.is_err() { break; } None },
                     res = notif_watch.changed() => { if res.is_err() { break; } None },
                     res = sms_watch.changed() => { if res.is_err() { break; } None },
                     res = media_watch.changed() => { if res.is_err() { break; } None },

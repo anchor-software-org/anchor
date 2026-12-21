@@ -42,12 +42,13 @@ pub use extensions::{
 pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferRecord};
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
-    CameraHandle, CameraState, CapabilityStatus, CommandError, CommandsHandle, CommandsState,
-    DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, MediaHandle, MediaState,
-    MediaTarget, MediaTrack, NotificationItem, NotificationsHandle, PendingSms, RemoteCommandRun,
-    RemoteThemeCatalog, RunningCommand, SavedCommand, SessionKind, SmsAttachmentPreview,
-    SmsChatMessage, SmsError, SmsHandle, SmsState, SmsThreadMessages, SmsThreadSummary,
-    SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle, ThemesState, WindowControlsMode,
+    AudioCodecChoice, AudioHandle, AudioState, CameraHandle, CameraState, CapabilityStatus,
+    CommandError, CommandsHandle, CommandsState, DesktopSettings, EnvironmentCapabilities,
+    LinkPriorityPolicy, MediaHandle, MediaState, MediaTarget, MediaTrack, NotificationItem,
+    NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog, RunningCommand,
+    SavedCommand, SessionKind, SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle, SmsState,
+    SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle,
+    ThemesState, WindowControlsMode,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 
@@ -61,6 +62,7 @@ pub struct AnchorCore {
     pub clipboard: ClipboardHandle,
     pub files: FilesHandle,
     pub camera: CameraHandle,
+    pub audio: AudioHandle,
     pub notifications: NotificationsHandle,
     pub sms: SmsHandle,
     pub media: MediaHandle,
@@ -249,6 +251,7 @@ impl AnchorCore {
         let clipboard = ClipboardHandle::spawn(peers.clone());
         let files = FilesHandle::spawn(peers.clone(), shared_folder);
         let camera = CameraHandle::new();
+        let audio = AudioHandle::new();
         let notifications = NotificationsHandle::spawn(peers.clone());
         let sms = SmsHandle::spawn(peers.clone());
         let media = MediaHandle::spawn(peers.clone());
@@ -314,7 +317,9 @@ impl AnchorCore {
                         ));
                         let is_cam = capability_name == anchor_sdk::camera::CAPABILITY_NAME
                             && capability_major == anchor_sdk::camera::CAPABILITY_MAJOR;
-                        if is_cam
+                        let is_audio = capability_name == anchor_sdk::audio::CAPABILITY_NAME
+                            && capability_major == anchor_sdk::audio::CAPABILITY_MAJOR;
+                        if (is_cam || is_audio)
                             && let Ok(Some((cur_gen, session))) = cap_peers
                                 .session_for(peer, anchor_sdk::LinkPreference::Fastest)
                                 .await
@@ -397,6 +402,7 @@ impl AnchorCore {
             clipboard,
             files,
             camera,
+            audio,
             notifications,
             sms,
             media,

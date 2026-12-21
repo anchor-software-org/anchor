@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -54,6 +54,82 @@ const FIRST_RECORD_HEADER_BYTES: usize = CONTROL_MAGIC.len() + 2;
 /// Default maximum unacknowledged datagram backlog admitted into Quinn's send
 /// queue before `send_datagram` rejects with `DatagramSendError::QueueFull`.
 const DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES: usize = 512 * 1024;
+const MAX_DEMUX_FLOWS: usize = 64;
+const FLOW_QUEUE_CAPACITY: usize = 256;
+
+struct FlowQueue {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    rx: Arc<Mutex<tokio::sync::mpsc::Receiver<Bytes>>>,
+}
+
+impl FlowQueue {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(FLOW_QUEUE_CAPACITY);
+        Self {
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+}
+
+struct DatagramDemux {
+    started: AtomicBool,
+    closed: AtomicBool,
+    flows: std::sync::Mutex<FxHashMap<u64, FlowQueue>>,
+}
+
+impl DatagramDemux {
+    fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            flows: std::sync::Mutex::new(FxHashMap::default()),
+        }
+    }
+
+    fn ensure_started(self: &Arc<Self>, connection: &quinn::Connection) {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let conn = connection.clone();
+            let demux = Arc::clone(self);
+            tokio::spawn(async move {
+                while let Ok(bytes) = conn.read_datagram().await {
+                    if let Some(flow_id) = crate::video_frame::datagram_flow_id(&bytes) {
+                        let tx = {
+                            let mut map = demux.flows.lock().unwrap();
+                            if let Some(entry) = map.get(&flow_id) {
+                                Some(entry.tx.clone())
+                            } else if map.len() < MAX_DEMUX_FLOWS {
+                                let entry = map.entry(flow_id).or_insert_with(FlowQueue::new);
+                                Some(entry.tx.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(tx) = tx {
+                            // Non-blocking send: a lagging flow drops its own excess
+                            // datagrams instead of stalling other concurrent flows.
+                            let _ = tx.try_send(bytes);
+                        }
+                    }
+                }
+                demux.closed.store(true, Ordering::Release);
+                if let Ok(mut map) = demux.flows.lock() {
+                    map.clear();
+                }
+            });
+        }
+    }
+
+    fn unregister_flow(&self, flow_id: u64) {
+        if let Ok(mut map) = self.flows.lock() {
+            map.remove(&flow_id);
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -482,6 +558,7 @@ pub struct Session {
     next_capability_id: Arc<AtomicU64>,
     next_flow_id: Arc<AtomicU64>,
     open_capabilities: Arc<RwLock<FxHashMap<u64, OpenCapability>>>,
+    datagram_demux: Arc<DatagramDemux>,
     max_datagram_backlog_bytes: usize,
 }
 
@@ -586,6 +663,7 @@ impl Session {
             next_capability_id: Arc::new(AtomicU64::new(first_id)),
             next_flow_id: Arc::new(AtomicU64::new(first_id)),
             open_capabilities: Arc::new(RwLock::new(FxHashMap::default())),
+            datagram_demux: Arc::new(DatagramDemux::new()),
             max_datagram_backlog_bytes: DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES,
         }
     }
@@ -891,6 +969,7 @@ impl Session {
     }
 
     pub async fn close_datagram_flow(&self, flow_id: u64) -> Result<(), SessionError> {
+        self.datagram_demux.unregister_flow(flow_id);
         self.send_control(v2::ControlEnvelope {
             request_id: 0,
             response_to: 0,
@@ -976,6 +1055,24 @@ impl Session {
             .map_err(|_| SessionError::DatagramFlowEnded)
     }
 
+    /// Receive the next ANFR datagram routed to `flow_id`.
+    ///
+    /// Backed by a single `connection.read_datagram()` reader task so multiple
+    /// concurrent datagram flows (e.g. camera + bidirectional audio) never
+    /// steal each other's packets.
+    pub async fn recv_datagram_for_flow(&self, flow_id: u64) -> Result<Bytes, SessionError> {
+        self.datagram_demux.ensure_started(&self.connection);
+        let rx = {
+            let mut map = self.datagram_demux.flows.lock().unwrap();
+            if self.datagram_demux.closed.load(Ordering::Acquire) {
+                return Err(SessionError::DatagramFlowEnded);
+            }
+            Arc::clone(&map.entry(flow_id).or_insert_with(FlowQueue::new).rx)
+        };
+        let mut guard = rx.lock().await;
+        guard.recv().await.ok_or(SessionError::DatagramFlowEnded)
+    }
+
     pub async fn ping(&self, nonce: u64) -> Result<u64, SessionError> {
         let request_id = self.alloc_request_id();
         self.send_control(v2::ControlEnvelope {
@@ -1055,6 +1152,7 @@ impl Session {
                 })
             }
             Some(v2::control_envelope::Body::DatagramFlowClose(close)) => {
+                self.datagram_demux.unregister_flow(close.flow_id);
                 Ok(SessionEvent::DatagramFlowClosed {
                     flow_id: close.flow_id,
                 })
