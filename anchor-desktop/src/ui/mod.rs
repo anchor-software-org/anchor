@@ -243,10 +243,15 @@ impl AnchorApp {
         let mut extensions_watch = core.extensions.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
-        // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
+        // via tokio::select! (drops UI update latency from up to 150ms -> <1ms),
+        // plus a 1-second tick only while media is actively playing so live
+        // playback position & progress bar advance smoothly every second.
         let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<Option<IncomingPairingInfo>>(64);
         rt.spawn(async move {
+            let mut media_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                let media_playing = media_watch.borrow().has_playing();
                 let pairing = tokio::select! {
                     ev = events_rx.recv() => match ev {
                         Ok(PeerEvent::PairingRequested(info)) => Some(info),
@@ -263,11 +268,18 @@ impl AnchorApp {
                     res = audio_watch.changed() => { if res.is_err() { break; } None },
                     res = notif_watch.changed() => { if res.is_err() { break; } None },
                     res = sms_watch.changed() => { if res.is_err() { break; } None },
-                    res = media_watch.changed() => { if res.is_err() { break; } None },
+                    res = media_watch.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        media_tick.reset();
+                        None
+                    },
                     res = commands_watch.changed() => { if res.is_err() { break; } None },
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
                     res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
                     res = extensions_watch.changed() => { if res.is_err() { break; } None },
+                    _ = media_tick.tick(), if media_playing => None,
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
