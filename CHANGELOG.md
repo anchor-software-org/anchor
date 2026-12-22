@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.1 — Unreleased
+
+Linux desktop only. Works with Android 2.0.0.
+
+- Fixed the AppImage failing to start on systems without FFmpeg 4.x (#134).
+  FFmpeg is now built in, and the AppImage includes the X11 keyboard libraries
+  it needs.
+- The AppImage uses the system VA-API library when there is one, so hardware
+  encoding works with current GPU drivers. It includes a copy for systems
+  without one.
+- The built-in FFmpeg supports zero-copy screen capture.
+
 ## 2.0.0 — 2026-12-12
 
 **Upgrade both devices.** Anchor Protocol v2 is incompatible with 1.x. Install

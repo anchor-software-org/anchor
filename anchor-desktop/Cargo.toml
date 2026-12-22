@@ -1,9 +1,21 @@
 [package]
 name = "anchor"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Anchor v2 native GPUI desktop application"
+
+[features]
+default = []
+# Compile FFmpeg statically from source with DRM, VA-API, and libx264 for
+# portable AppImage / release builds (zero host libavcodec/libavutil SONAME coupling).
+ffmpeg-vendor = [
+    "ffmpeg-next/build",
+    "ffmpeg-next/build-license-gpl",
+    "ffmpeg-next/build-lib-x264",
+    "ffmpeg-sys-next/build-drm",
+    "ffmpeg-sys-next/build-vaapi",
+]
 
 [dependencies]
 anchor-core = { path = "../anchor-core" }
