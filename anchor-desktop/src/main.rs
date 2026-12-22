@@ -346,7 +346,7 @@ fn main() {
     // Start display streaming + virtual input using the backends selected by PlatformPlan.
     display_stream::spawn(core.clone(), rt_handle.clone(), capture_factory);
     wl_input::spawn(core.clone(), rt_handle.clone(), input_factory);
-    v4l_camera::spawn(core.clone(), rt_handle.clone());
+    v4l_camera::spawn(core.clone(), rt_handle.clone(), &config_dir);
     pw_audio::spawn(core.clone(), rt_handle.clone());
     mpris_media::spawn(core.clone(), rt_handle.clone());
 

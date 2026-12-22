@@ -17,6 +17,8 @@ import org.junit.Test
 class RemainingProtocolTest {
     @Test
     fun cameraStatusRoundTripsAndAdvertisesDatagrams() {
+        val failure = CameraProtocol.encodeStatus(4, 0, 0, 0, 0, "Camera in use")
+        assertEquals("Camera in use", CameraProtocol.decodeStatus(failure).failureReason)
         val status = CameraProtocol.decodeStatus(
             CameraProtocol.encodeStatus(3, 1280, 720, 30, 4000),
         )
