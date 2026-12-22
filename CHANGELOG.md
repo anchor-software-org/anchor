@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.1 — Unreleased
+## 2.0.1 — 2026-12-22
 
 Linux desktop only. Works with Android 2.0.0.
 
