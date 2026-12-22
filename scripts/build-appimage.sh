@@ -108,18 +108,26 @@ echo "==> Building Anchor (release profile, static FFmpeg)..."
 cd "$DESKTOP_DIR"
 
 # ffmpeg-sys-next keeps its first FFmpeg build even when the configure flags in
-# .cargo/config.toml change, so a cached build can lack libdrm. Rebuild it then.
-ffmpeg_config_has() {
-    grep -qsE "^#define CONFIG_LIBDRM $1\$" \
-        "$BUILD_TARGET_DIR"/release/build/ffmpeg-sys-next-*/out/*/config.h
+# .cargo/config.toml change, so a cached build can lack libdrm. Rebuild it unless
+# libdrm is confirmed. Search by name: Cargo's build layout varies by version.
+ffmpeg_configs() {
+    [ -d "$BUILD_TARGET_DIR/release/build" ] || return 0
+    find "$BUILD_TARGET_DIR/release/build" -path '*ffmpeg-sys-next*/out/*' \
+        -name config.h -exec grep -HE '^#define CONFIG_LIBDRM ' {} +
 }
-if ffmpeg_config_has 0; then
-    echo "==> Cached FFmpeg lacks libdrm; rebuilding it..."
+libdrm_confirmed() {
+    local configs
+    configs="$(ffmpeg_configs)" || true
+    [[ "$configs" == *"CONFIG_LIBDRM 1"* && "$configs" != *"CONFIG_LIBDRM 0"* ]]
+}
+if ! libdrm_confirmed; then
+    echo "==> No cached FFmpeg with libdrm; building it from scratch..."
     cargo clean --release -p ffmpeg-sys-next
 fi
 cargo build --release --locked --features ffmpeg-vendor --bin anchor
-if ! ffmpeg_config_has 1; then
+if ! libdrm_confirmed; then
     echo "FFmpeg was built without libdrm; zero-copy capture would not work." >&2
+    ffmpeg_configs >&2
     exit 1
 fi
 
