@@ -199,7 +199,7 @@ impl AnchorApp {
                     .flex()
                     .gap(px(8.0))
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             screen::CAPABILITY_NAME,
                             screen::CAPABILITY_MAJOR,
                         ),
@@ -226,7 +226,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
+                        peer.may_support(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
                         |el| {
                             el.child(quiet_btn("qa-file", "Send files…").on_click(
                                 cx.listener(move |this, _, _, _| {
@@ -243,7 +243,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             camera::CAPABILITY_NAME,
                             camera::CAPABILITY_MAJOR,
                         ),
@@ -268,6 +268,7 @@ impl AnchorApp {
                         },
                     ),
             )
+            .children(self.camera_error_line(peer_id))
             // Bluetooth Link & HFP Call Audio card
             .child({
                 let bt_state = self.core.bluetooth.state();
@@ -674,6 +675,12 @@ impl AnchorApp {
             .into_any_element()
     }
 
+    /// Why this phone's camera last failed to stream, if it did.
+    fn camera_error_line(&self, peer_id: PeerId) -> Option<gpui::Div> {
+        let (_, reason) = self.core.camera.state().stream_error.filter(|(p, _)| *p == peer_id)?;
+        Some(div().text_size(px(12.0)).text_color(theme::splash()).child(reason))
+    }
+
     fn render_peer_camera_tab(
         &self,
         peer_id: PeerId,
@@ -687,6 +694,7 @@ impl AnchorApp {
             .flex_col()
             .gap(px(12.0))
             .child(self.camera_output_row(&cam, cx).max_w(px(620.0)))
+            .children(self.camera_error_line(peer_id))
             .child(
                 div()
                     .max_w(px(620.0))

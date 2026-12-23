@@ -32,10 +32,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, CameraState};
+use anchor_core::{AnchorCore, CameraHandle, CameraState};
 use anchor_sdk::{
     LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, SessionGen, camera,
-    v2::capabilities::camera::camera_control::Kind as CameraControlKind,
+    v2::capabilities::camera::{
+        CameraState as V2CameraState, CameraStatus, camera_control::Kind as CameraControlKind,
+    },
     video_frame::{self, FRAME_KIND_CAMERA},
 };
 use ffmpeg_next as ffmpeg;
@@ -433,6 +435,7 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
                                         status.fps,
                                         status.bitrate_kbps
                                     ));
+                                    apply_phone_status(&core.camera, peer, status);
                                 }
                             }
                             _ => {}
@@ -602,6 +605,23 @@ fn contains_h264_idr(annex_b: &[u8]) -> bool {
         i = nal_idx + 1;
     }
     false
+}
+
+/// Reflect what the phone says about its camera, so a refused start explains
+/// itself instead of leaving the phone selected with no video.
+fn apply_phone_status(camera: &CameraHandle, peer: PeerId, status: CameraStatus) {
+    match V2CameraState::try_from(status.state) {
+        Ok(V2CameraState::Failed) => {
+            let reason = if status.failure_reason.is_empty() {
+                "The phone could not start its camera.".into()
+            } else {
+                status.failure_reason
+            };
+            camera.end_stream(peer, Some(reason));
+        }
+        Ok(V2CameraState::Starting | V2CameraState::Streaming) => camera.clear_stream_error(peer),
+        _ => {}
+    }
 }
 
 async fn send_camera_control(
@@ -1355,7 +1375,7 @@ mod tests {
 
     #[test]
     fn pipewire_permits_creation_and_retry_without_losing_the_source() {
-        let camera = anchor_core::CameraHandle::new();
+        let camera = CameraHandle::new();
         camera.set_pipewire_ready();
         camera.set_source_peer(Some(PeerId([1; 32])));
         let before = camera.state();
@@ -1394,8 +1414,34 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_start_deselects_the_phone_and_says_why() {
+        let camera = CameraHandle::new();
+        let (phone, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        let status = |state: V2CameraState, reason: &str| CameraStatus {
+            state: state as i32,
+            failure_reason: reason.into(),
+            ..Default::default()
+        };
+        camera.set_source_peer(Some(phone));
+        apply_phone_status(&camera, other, status(V2CameraState::Failed, "busy"));
+        assert_eq!(camera.state().source_peer, Some(phone));
+        assert_eq!(camera.state().stream_error, None);
+
+        apply_phone_status(&camera, phone, status(V2CameraState::Failed, "Open the Camera page"));
+        assert_eq!(camera.state().source_peer, None);
+        assert_eq!(camera.state().stream_error, Some((phone, "Open the Camera page".into())));
+
+        apply_phone_status(&camera, phone, status(V2CameraState::Starting, ""));
+        assert_eq!(camera.state().stream_error, None);
+
+        // Phones older than 2.1 send no reason.
+        apply_phone_status(&camera, phone, status(V2CameraState::Failed, ""));
+        assert!(camera.state().stream_error.is_some_and(|(_, reason)| !reason.is_empty()));
+    }
+
+    #[test]
     fn measured_rate_does_not_change_stream_settings() {
-        let camera = anchor_core::CameraHandle::new();
+        let camera = CameraHandle::new();
         let before = camera.state();
         camera.set_decoded_fps(23);
         assert_eq!(camera.state().decoded_fps, 23);

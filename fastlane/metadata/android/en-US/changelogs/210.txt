@@ -1,0 +1,7 @@
+Update Anchor Desktop to 2.1 as well for the new features. 2.0 devices can still connect.
+
+• Play desktop audio on your phone, or use the phone as a microphone.
+• Copy images between phone and desktop, up to 64 MiB.
+• Desktop music shows up on the phone again, with working controls.
+• See why the camera could not start instead of a blank stream.
+• Support for local extensions.
