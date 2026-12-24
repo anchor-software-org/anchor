@@ -3078,6 +3078,7 @@ fun RemoteInputScreen(viewModel: MainViewModel, onBack: () -> Unit = {}, onMenuC
 @Composable
 fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -> Unit) {
     val isStreaming by viewModel.cameraPlugin.isStreaming.collectAsState()
+    val cameraError by viewModel.cameraPlugin.cameraError.collectAsState()
     val isSwitching by viewModel.cameraPlugin.isSwitching.collectAsState()
     val fps by viewModel.cameraPlugin.fps.collectAsState()
     val streamFps by viewModel.cameraPlugin.streamFps.collectAsState()
@@ -3281,10 +3282,15 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
                 Box(
                     modifier = Modifier
                         .size(7.dp)
-                        .background(when { isStreaming -> AnchorGreen; isConnected -> AnchorSky; else -> AnchorRed }, RectangleShape)
+                        .background(when { cameraError != null -> AnchorRed; isStreaming && fps > 0 -> AnchorGreen; isConnected -> AnchorSky; else -> AnchorRed }, RectangleShape)
                 )
                 Text(
-                    text = when { isStreaming -> "$fps fps · streaming"; isConnected -> "Ready to stream"; else -> "Not connected" },
+                    text = cameraError ?: when {
+                        isStreaming && fps > 0 -> "$fps fps · streaming"
+                        isStreaming -> "Waiting for camera frames…"
+                        isConnected -> "Connected · camera idle"
+                        else -> "Not connected"
+                    },
                     fontSize = 12.5.sp,
                     fontFamily = if (isStreaming) AnchorMono else AnchorSans,
                     color = NordLight2

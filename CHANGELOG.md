@@ -1,5 +1,33 @@
 # Changelog
 
+## 2.1.0 — Unreleased
+
+Works with 2.0 devices. New features need 2.1 on both.
+
+- Play desktop audio on your phone, or use your phone as a microphone.
+- Copy PNG images between phone and desktop, up to 64 MiB.
+- Screen sharing and remote input on GNOME and KDE Plasma through the desktop
+  portal. Virtual displays on Hyprland, GNOME, and KDE Plasma.
+- Local extensions, off until you enable them.
+- Desktop music shows on the phone again, with working controls. A reconnecting
+  phone gets the current track, even when it is paused.
+- The virtual webcam prefers `/dev/video42` and switches without a restart.
+  Without it, Anchor uses PipeWire.
+- The desktop says why when the phone's camera cannot start.
+- Extend display, Send files, and Use as webcam are back on a phone's Overview.
+
+## 2.0.1 — 2026-12-22
+
+Linux desktop only. Works with Android 2.0.0.
+
+- Fixed the AppImage failing to start on systems without FFmpeg 4.x (#134).
+  FFmpeg is now built in, and the AppImage includes the X11 keyboard libraries
+  it needs.
+- The AppImage uses the system VA-API library when there is one, so hardware
+  encoding works with current GPU drivers. It includes a copy for systems
+  without one.
+- The built-in FFmpeg supports zero-copy screen capture.
+
 ## 2.0.0 — 2026-12-12
 
 **Upgrade both devices.** Anchor Protocol v2 is incompatible with 1.x. Install

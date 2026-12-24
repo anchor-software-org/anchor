@@ -10,12 +10,14 @@ import android.util.Log
 import android.util.Range
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
@@ -41,6 +43,15 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "anchor.camera"
+
+internal fun cameraStateError(code: Int?): String? = when (code) {
+    null -> null
+    CameraState.ERROR_CAMERA_IN_USE, CameraState.ERROR_MAX_CAMERAS_IN_USE ->
+        "Phone camera busy. Close the other camera app and retry."
+    CameraState.ERROR_CAMERA_DISABLED -> "Camera disabled. Check phone privacy and device policy."
+    CameraState.ERROR_STREAM_CONFIG -> "Unsupported camera configuration. Try 30 fps."
+    else -> "Phone camera unavailable. Reopen Camera in Anchor and retry."
+}
 
 private const val CAMERA_WIDTH = 1280
 private const val CAMERA_HEIGHT = 720
@@ -73,6 +84,11 @@ class CameraPlugin(
 
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming = _isStreaming.asStateFlow()
+    private val _cameraError = MutableStateFlow<String?>(null)
+    val cameraError = _cameraError.asStateFlow()
+    private var cameraObserver: Observer<CameraState>? = null
+    private var frameWatchdog: Job? = null
+    @Volatile private var lastFrameNs = 0L
 
     private val _isSwitching = MutableStateFlow(false)
     val isSwitching = _isSwitching.asStateFlow()
@@ -119,7 +135,7 @@ class CameraPlugin(
     private var encoderWidth: Int = CAMERA_WIDTH
     private var encoderHeight: Int = CAMERA_HEIGHT
     /** True when startStreaming was called but encoder not yet created (waiting for first frame). */
-    private var streamingRequested: Boolean = false
+    @Volatile private var streamingRequested: Boolean = false
 
     private var controlJob: Job? = null
     private var pluginScope: CoroutineScope? = null
@@ -218,7 +234,9 @@ class CameraPlugin(
             1 -> startStreaming()
             2 -> stopStreaming()
             3 -> switchCamera()
-            4 -> applyDesktopStreamParams(control.fps, control.bitrateKbps)
+            4 -> kotlinx.coroutines.withContext(Dispatchers.Main) {
+                applyDesktopStreamParams(control.fps, control.bitrateKbps)
+            }
             5 -> setZoomRatio(control.zoomRatio)
             6 -> setLinearZoom(control.linearZoom)
             7 -> setTorchEnabled(control.torchEnabled)
@@ -297,10 +315,13 @@ class CameraPlugin(
         val owner = lifecycleOwner
         if (_isStreaming.value && provider != null && owner != null) {
             val preview = lastPreviewView
-            if (preview != null) {
-                bindCameraUseCases(provider, owner, preview)
-            } else {
-                rebindWithoutPreview(provider, owner)
+            try {
+                if (preview != null) bindCameraUseCases(provider, owner, preview)
+                else rebindWithoutPreview(provider, owner)
+            } catch (e: Exception) {
+                Log.w(TAG, "Camera reconfiguration failed", e)
+                cameraFailure("Cannot apply camera settings. Try 30 fps.")
+                return
             }
         }
 
@@ -359,6 +380,7 @@ class CameraPlugin(
                     bindCameraUseCases(provider, owner, previewView)
                 } catch (e: Exception) {
                     Log.e(TAG, "CameraX bind failed: ${e.message}")
+                    cameraFailure("Cannot open the phone camera. Check camera permission and retry.")
                 }
             }
         }
@@ -381,6 +403,7 @@ class CameraPlugin(
                             rebindWithoutPreview(provider, owner)
                         } catch (e: Exception) {
                             Log.w(TAG, "closePreview rebind failed: ${e.message}")
+                            cameraFailure("Cannot keep the phone camera open. Reopen Camera in Anchor.")
                         }
                     }
                     lastPreviewView = null
@@ -432,39 +455,106 @@ class CameraPlugin(
             processFrameAsync(imageProxy)
         }
 
-        this.cameraRef = provider.bindToLifecycle(owner, cameraSelector, imageAnalysis)
+        observeCamera(provider.bindToLifecycle(owner, cameraSelector, imageAnalysis), owner)
         // Save the ImageAnalysis ref so we can update targetRotation when device rotates
         this.imageAnalysisRef = imageAnalysis
         setupOrientationListener()
         Log.i(TAG, "Rebound: ImageAnalysis only (no preview) — still streaming")
     }
 
+    private fun sendState(state: Int, reason: String = "") {
+        val cap = sdkCapability ?: return
+        val status = CameraProtocol.encodeStatus(state, 0, 0, 0, 0, reason)
+        pluginScope?.launch(Dispatchers.IO) {
+            runCatching { cap.sendRecord(CameraProtocol.STATUS_TYPE_URL, status) }
+                .onFailure { Log.w(TAG, "Camera status send failed", it) }
+        }
+    }
+
+    private fun cameraFailure(reason: String) {
+        _cameraError.value = reason
+        streamingRequested = false
+        _isStreaming.value = false
+        frameWatchdog?.cancel()
+        stopEncoder()
+        sendState(4, reason)
+        if (lastPreviewView == null) tearDown()
+    }
+
+    private fun observeCamera(camera: androidx.camera.core.Camera, owner: LifecycleOwner) {
+        cameraObserver?.let { cameraRef?.cameraInfo?.cameraState?.removeObserver(it) }
+        cameraRef = camera
+        _cameraError.value = null
+        val observer = Observer<CameraState> { state ->
+            val failure = cameraStateError(state.error?.code)
+            if (failure != null) {
+                _cameraError.value = failure
+                if (streamingRequested) {
+                    pluginScope?.launch(Dispatchers.Main) {
+                        stateMutex.withLock {
+                            if (cameraRef === camera && streamingRequested &&
+                                camera.cameraInfo.cameraState.value?.error != null
+                            ) cameraFailure(failure)
+                        }
+                    }
+                }
+            } else if (state.type == CameraState.Type.OPEN && !streamingRequested) {
+                _cameraError.value = null
+            }
+        }
+        cameraObserver = observer
+        camera.cameraInfo.cameraState.observe(owner, observer)
+    }
+
+    private fun watchFramesAfterStart() {
+        frameWatchdog?.cancel()
+        lastFrameNs = System.nanoTime()
+        streamingRequested = true
+        frameWatchdog = pluginScope?.launch(Dispatchers.Main) {
+            while (streamingRequested) {
+                delay(1000)
+                stateMutex.withLock {
+                    if (streamingRequested && System.nanoTime() - lastFrameNs >= 6_000_000_000L) {
+                        cameraFailure(cameraStateError(cameraRef?.cameraInfo?.cameraState?.value?.error?.code)
+                            ?: "No camera frames. Keep Anchor visible, close other camera apps and retry.")
+                    }
+                }
+            }
+        }
+    }
+
     /** Start encoding and sending H.264 frames to the desktop. */
     fun startStreaming() {
         val scope = pluginScope ?: run { Log.e(TAG, "startStreaming before start()"); return }
-        scope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.Main) {
             stateMutex.withLock {
                 if (_isStreaming.value) return@withLock
-
-                // Wait briefly for video transport readiness.
-                var waited = 0
-                while (!networkPlugin.isVideoTransportReady && waited < 50) {
-                    delay(100); waited++
+                if (context.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    cameraFailure("Allow camera access in Anchor on the phone, then retry.")
+                    return@withLock
                 }
-                if (!networkPlugin.isVideoTransportReady) {
-                    Log.w(TAG, "Video transport not ready after 5s — aborting")
-                    broker.send(
-                        AnchorEvent(
-                            AnchorTarget.Gui,
-                            AnchorMessage.Generic("Camera: video transport not ready")
-                        )
-                    )
+                val camera = cameraRef
+                if (camera == null || lifecycleOwner?.lifecycle?.currentState?.isAtLeast(
+                        androidx.lifecycle.Lifecycle.State.STARTED) != true) {
+                    cameraFailure("Open the Camera page in Anchor on the phone and retry.")
+                    return@withLock
+                }
+                cameraStateError(camera.cameraInfo.cameraState.value?.error?.code)?.let {
+                    cameraFailure(it)
+                    return@withLock
+                }
+                if (!networkPlugin.isVideoTransportReady || sdkFrameFlow == null) {
+                    cameraFailure("Camera connection unavailable. Reconnect the phone and retry.")
                     return@withLock
                 }
 
                 // Defer encoder creation until first frame arrives — we don't know
                 // the exact resolution CameraX will deliver until then.
-                streamingRequested = true
+                _cameraError.value = null
+                sendState(2)
+                watchFramesAfterStart()
                 _isStreaming.value = true
                 Log.i(TAG, "Streaming requested — encoder will init on first frame")
             }
@@ -474,13 +564,16 @@ class CameraPlugin(
     /** Stop encoding. Preview continues. */
     fun stopStreaming() {
         val scope = pluginScope ?: return
-        scope.launch(Dispatchers.IO) {
+        scope.launch(Dispatchers.Main) {
             stateMutex.withLock {
                 if (!_isStreaming.value && encoder == null) return@withLock
                 Log.i(TAG, "Stopping stream")
                 streamingRequested = false
                 _isStreaming.value = false
+                frameWatchdog?.cancel()
                 stopEncoder()
+                sendState(1)
+                if (lastPreviewView == null) tearDown()
             }
         }
     }
@@ -499,10 +592,8 @@ class CameraPlugin(
                         CameraCharacteristics.LENS_FACING_BACK
 
                     val wasStreaming = _isStreaming.value
-                    if (wasStreaming) {
-                        _isStreaming.value = false
-                        stopEncoder()
-                    }
+                    streamingRequested = false
+                    if (wasStreaming) stopEncoder()
 
                     _selectedFacing.value = newFacing
 
@@ -510,15 +601,18 @@ class CameraPlugin(
                     val provider = cameraProvider
                     val owner = lifecycleOwner
                     val preview = lastPreviewView
-                    if (provider != null && owner != null && preview != null) {
-                        bindCameraUseCases(provider, owner, preview)
+                    if (provider != null && owner != null) {
+                        if (preview != null) bindCameraUseCases(provider, owner, preview)
+                        else if (wasStreaming) rebindWithoutPreview(provider, owner)
                     }
 
-                    // Restart encoder if we were streaming
+                    // Let the first frame from the new lens determine encoder dimensions.
                     if (wasStreaming) {
-                        startEncoder()
-                        _isStreaming.value = true
+                        watchFramesAfterStart()
                     }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Camera switch failed", e)
+                    cameraFailure("Cannot switch phone cameras. Close other camera apps and retry.")
                 } finally {
                     _isSwitching.value = false
                 }
@@ -582,13 +676,14 @@ class CameraPlugin(
             val camera = provider.bindToLifecycle(owner, cameraSelector, preview, imageAnalysis)
 
             // Save refs for later camera control + rotation updates
-            this.cameraRef = camera
+            observeCamera(camera, owner)
             this.imageAnalysisRef = imageAnalysis
 
             Log.i(TAG, "CameraX bound: facing=${_selectedFacing.value}, sensor=${camera.cameraInfo.sensorRotationDegrees}, rotation=${getDisplayRotation()}")
             setupOrientationListener()
         } catch (e: Exception) {
             Log.e(TAG, "CameraX bindToLifecycle failed: ${e.message}")
+            throw e
         }
     }
 
@@ -678,7 +773,7 @@ class CameraPlugin(
                 stopEncoder()
                 startEncoder()
                 // Signal the actual resolution to the desktop so it can (re)configure V4L2.
-                notifyStreamResolution(imgW, imgH)
+                if (encoder != null) notifyStreamResolution(imgW, imgH)
             }
 
             val codec = encoder ?: return
@@ -879,6 +974,11 @@ class CameraPlugin(
 
                 override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
                     Log.e(TAG, "Encoder error: ${e.message}")
+                    pluginScope?.launch(Dispatchers.Main) {
+                        stateMutex.withLock {
+                            if (encoder === codec && streamingRequested) cameraFailure("Phone video encoder failed. Retry at 30 fps.")
+                        }
+                    }
                 }
 
                 override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
@@ -900,6 +1000,11 @@ class CameraPlugin(
             )
             try { encoder?.release() } catch (_: Exception) {}
             encoder = null
+            pluginScope?.launch(Dispatchers.Main) {
+                stateMutex.withLock {
+                    if (streamingRequested && encoder == null) cameraFailure("Phone video encoder failed to start. Retry at 30 fps.")
+                }
+            }
         }
     }
 
@@ -961,6 +1066,7 @@ class CameraPlugin(
                     codecConfig = false,
                 )
 
+                lastFrameNs = System.nanoTime()
                 // FPS counter
                 framesThisSecond++
                 val now = System.nanoTime()
@@ -1029,6 +1135,10 @@ class CameraPlugin(
 
 
     private fun tearDown() {
+        frameWatchdog?.cancel()
+        streamingRequested = false
+        cameraObserver?.let { cameraRef?.cameraInfo?.cameraState?.removeObserver(it) }
+        cameraObserver = null
         stopEncoder()
         _isStreaming.value = false
         try { cameraProvider?.unbindAll() } catch (_: Exception) {}

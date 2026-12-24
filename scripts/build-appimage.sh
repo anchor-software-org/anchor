@@ -106,7 +106,30 @@ else
 # -- Build release application --------------------------------------------
 echo "==> Building Anchor (release profile, static FFmpeg)..."
 cd "$DESKTOP_DIR"
+
+# ffmpeg-sys-next keeps its first FFmpeg build even when the configure flags in
+# .cargo/config.toml change, so a cached build can lack libdrm. Rebuild it unless
+# libdrm is confirmed. Search by name: Cargo's build layout varies by version.
+ffmpeg_configs() {
+    [ -d "$BUILD_TARGET_DIR/release/build" ] || return 0
+    find "$BUILD_TARGET_DIR/release/build" -path '*ffmpeg-sys-next*/out/*' \
+        -name config.h -exec grep -HE '^#define CONFIG_LIBDRM ' {} +
+}
+libdrm_confirmed() {
+    local configs
+    configs="$(ffmpeg_configs)" || true
+    [[ "$configs" == *"CONFIG_LIBDRM 1"* && "$configs" != *"CONFIG_LIBDRM 0"* ]]
+}
+if ! libdrm_confirmed; then
+    echo "==> No cached FFmpeg with libdrm; building it from scratch..."
+    cargo clean --release -p ffmpeg-sys-next
+fi
 cargo build --release --locked --features ffmpeg-vendor --bin anchor
+if ! libdrm_confirmed; then
+    echo "FFmpeg was built without libdrm; zero-copy capture would not work." >&2
+    ffmpeg_configs >&2
+    exit 1
+fi
 
 # -- Prepare AppDir -------------------------------------------------------
 echo "==> Preparing AppDir..."
@@ -135,11 +158,21 @@ fi
 # FFmpeg is static, but libx264, libva/libva-drm, and GPUI's X11/XKB helpers
 # are dynamically linked and absent on minimal Wayland installs (e.g. Ubuntu 26.04).
 # Bundle their exact SONAMEs so the AppImage launches cleanly across distros.
-for lib_pattern in '^libx264\.so' '^libva\.so\.' '^libva-drm\.so\.' '^libxkbcommon-x11\.so\.' '^libxcb-xkb\.so\.'; do
-    LIB_PATH="$(ldd "$APPDIR/usr/bin/anchor" | awk -v pat="$lib_pattern" '$1 ~ pat { print $3; exit }')"
-    if [ -n "$LIB_PATH" ] && [ -f "$LIB_PATH" ]; then
-        cp -L "$LIB_PATH" "$APPDIR/usr/lib/$(basename "$LIB_PATH")"
+# libva goes in a separate directory: it must be at least as new as the host's
+# GPU driver, so AppRun only uses the bundled copy when the host has none.
+bundle_lib() {
+    local lib_path
+    lib_path="$(ldd "$APPDIR/usr/bin/anchor" | awk -v pat="$1" '$1 ~ pat { print $3; exit }')"
+    if [ -n "$lib_path" ] && [ -f "$lib_path" ]; then
+        cp -L "$lib_path" "$2/$(basename "$lib_path")"
     fi
+}
+for lib_pattern in '^libx264\.so' '^libxkbcommon-x11\.so\.' '^libxcb-xkb\.so\.'; do
+    bundle_lib "$lib_pattern" "$APPDIR/usr/lib"
+done
+mkdir -p "$APPDIR/usr/lib/libva-fallback"
+for lib_pattern in '^libva\.so\.' '^libva-drm\.so\.'; do
+    bundle_lib "$lib_pattern" "$APPDIR/usr/lib/libva-fallback"
 done
 
 # Desktop entry
@@ -198,6 +231,13 @@ fi
 
 export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
 export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Prefer the host's libva: an older bundled copy cannot load newer GPU drivers,
+# which silently disables hardware encoding. Fall back if the host lacks it.
+if ! LINKED_LIBS="$(ldd "$APPDIR/usr/bin/anchor" 2>/dev/null)" \
+    || [[ "$LINKED_LIBS" =~ libva(-drm)?\.so\.2\ =\>\ not\ found ]]; then
+    export LD_LIBRARY_PATH="$APPDIR/usr/lib/libva-fallback:$LD_LIBRARY_PATH"
+fi
 exec "$APPDIR/usr/bin/anchor" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
@@ -222,6 +262,8 @@ mkdir -p "$VERIFY_DIR"
 SQFS="$VERIFY_DIR/squashfs-root"
 
 for required in "$SQFS/AppRun" "$SQFS/usr/bin/anchor" \
+    "$SQFS/usr/lib/libva-fallback/libva.so.2" \
+    "$SQFS/usr/lib/libva-fallback/libva-drm.so.2" \
     "$SQFS/usr/share/applications/anchor.desktop" \
     "$SQFS/usr/share/icons/hicolor/256x256/apps/anchor.png"; do
     if [ ! -e "$required" ]; then

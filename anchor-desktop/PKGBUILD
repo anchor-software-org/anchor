@@ -1,6 +1,6 @@
 # Maintainer: Anchor Software <devs@anchor-software.org>
 pkgname='anchor-desktop'
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc="Wayland monitor extension and phone companion"
 arch=('x86_64')

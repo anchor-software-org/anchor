@@ -199,7 +199,7 @@ impl AnchorApp {
                     .flex()
                     .gap(px(8.0))
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             screen::CAPABILITY_NAME,
                             screen::CAPABILITY_MAJOR,
                         ),
@@ -226,7 +226,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
+                        peer.may_support(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
                         |el| {
                             el.child(quiet_btn("qa-file", "Send files…").on_click(
                                 cx.listener(move |this, _, _, _| {
@@ -243,7 +243,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             camera::CAPABILITY_NAME,
                             camera::CAPABILITY_MAJOR,
                         ),
@@ -268,6 +268,7 @@ impl AnchorApp {
                         },
                     ),
             )
+            .children(self.camera_error_line(peer_id))
             // Bluetooth Link & HFP Call Audio card
             .child({
                 let bt_state = self.core.bluetooth.state();
@@ -674,6 +675,12 @@ impl AnchorApp {
             .into_any_element()
     }
 
+    /// Why this phone's camera last failed to stream, if it did.
+    fn camera_error_line(&self, peer_id: PeerId) -> Option<gpui::Div> {
+        let (_, reason) = self.core.camera.state().stream_error.filter(|(p, _)| *p == peer_id)?;
+        Some(div().text_size(px(12.0)).text_color(theme::splash()).child(reason))
+    }
+
     fn render_peer_camera_tab(
         &self,
         peer_id: PeerId,
@@ -682,17 +689,12 @@ impl AnchorApp {
         let cam = self.core.camera.state();
         let has_loopback = cam.loopback_device.is_some();
         let is_source = has_loopback && cam.source_peer == Some(peer_id);
-        let dev_label = cam
-            .loopback_device
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| {
-                "Install and load the v4l2loopback kernel module to enable virtual webcam".into()
-            });
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(self.camera_output_row(&cam, cx).max_w(px(620.0)))
+            .children(self.camera_error_line(peer_id))
             .child(
                 div()
                     .max_w(px(620.0))
@@ -717,64 +719,16 @@ impl AnchorApp {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(theme::splash())
-                                    .child(if has_loopback {
-                                        format!(
-                                            "{} fps · {} kbps · torch {}",
-                                            cam.fps,
-                                            cam.bitrate_kbps,
-                                            if cam.torch { "on" } else { "off" }
-                                        )
-                                    } else {
-                                        "Virtual webcam unavailable".to_string()
-                                    }),
+                                    .child(if is_source { "Selected phone" } else { "Camera stream target" }),
                             )
                             .child(
                                 div()
-                                    .font_family(if has_loopback {
-                                        "IBM Plex Mono"
-                                    } else {
-                                        "IBM Plex Sans"
-                                    })
+                                    .font_family("IBM Plex Mono")
                                     .text_size(px(12.0))
                                     .text_color(theme::rock_highlight())
-                                    .child(dev_label),
+                                    .child(format!("Target: {} fps · {} kbps", cam.fps, cam.bitrate_kbps)),
                             ),
                     )
-                    .when(!has_loopback, |el| {
-                        el.child(
-                            primary_btn("cam-load-v4l2", "Create virtual webcam").on_click(
-                                cx.listener(|this, _, _, _| {
-                                    let cam = this.core.camera.clone();
-                                    let sys = this.core.system.clone();
-                                    this.rt.spawn(async move {
-                                        let res = tokio::task::spawn_blocking(
-                                            crate::platform::camera::load_v4l2loopback,
-                                        )
-                                        .await;
-                                        match res {
-                                            Ok(Ok(dev)) => {
-                                                sys.push_log(format!(
-                                                    "camera: virtual webcam created at {}",
-                                                    dev.display()
-                                                ));
-                                                cam.set_loopback_device(Some(dev));
-                                            }
-                                            Ok(Err(err)) => {
-                                                sys.push_log(format!(
-                                                    "camera: failed to create virtual webcam: {err}"
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                sys.push_log(format!(
-                                                    "camera: virtual webcam task failed: {err}"
-                                                ));
-                                            }
-                                        }
-                                    });
-                                }),
-                            ),
-                        )
-                    })
                     .when(has_loopback, |el| {
                         el.child(
                             div()

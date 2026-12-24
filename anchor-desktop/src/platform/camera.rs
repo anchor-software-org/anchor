@@ -18,20 +18,26 @@ use std::{
     collections::HashMap,
     ffi::CString,
     fs,
-    os::unix::io::RawFd,
+    os::{
+        fd::{AsRawFd, OwnedFd, RawFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     sync::{
-        Once,
+        Arc, Mutex, Once,
+        atomic::{AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, CameraState};
+use anchor_core::{AnchorCore, CameraHandle, CameraState};
 use anchor_sdk::{
     LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, SessionGen, camera,
-    v2::capabilities::camera::camera_control::Kind as CameraControlKind,
+    v2::capabilities::camera::{
+        CameraState as V2CameraState, CameraStatus, camera_control::Kind as CameraControlKind,
+    },
     video_frame::{self, FRAME_KIND_CAMERA},
 };
 use ffmpeg_next as ffmpeg;
@@ -79,8 +85,8 @@ pub fn load_v4l2loopback() -> Result<PathBuf, String> {
 
 /// Fixed output geometry for the V4L2 loopback device so readers (OBS, Chrome,
 /// Zoom, ffplay) never see mid-stream format changes on phone rotation.
-const OUTPUT_WIDTH: i32 = 1280;
-const OUTPUT_HEIGHT: i32 = 720;
+pub(crate) const OUTPUT_WIDTH: i32 = 1280;
+pub(crate) const OUTPUT_HEIGHT: i32 = 720;
 
 // ── V4L2 ioctl structs & constants ──────────────────────────────────────────
 
@@ -146,9 +152,7 @@ const VIDIOC_S_FMT: u64 = iowr(b'V', 5, std::mem::size_of::<V4l2Format>());
 /// Search order:
 /// 1. Pinned `/dev/video42` if present and backed by a `loopback` V4L2 driver.
 /// 2. `/sys/devices/virtual/video4linux/video*` entries matching `"Anchor Camera"`
-///    (case-insensitive), then any other `v4l2loopback` virtual device sorted by
-///    video number.
-/// 3. Fallback scan of `/dev/video*` via `VIDIOC_QUERYCAP` if sysfs is unavailable.
+///    (case-insensitive). Never route phone video into another app's loopback.
 pub fn detect_loopback_device() -> Option<PathBuf> {
     let pinned = PathBuf::from(format!("/dev/video{DEFAULT_VIDEO_NR}"));
     if is_loopback_device(&pinned) {
@@ -184,34 +188,21 @@ pub fn detect_loopback_device() -> Option<PathBuf> {
         {
             return Some(path.clone());
         }
-        if let Some((_, _, path)) = candidates.into_iter().next() {
-            return Some(path);
-        }
-    }
-
-    // Fallback: scan /dev/video* directly when sysfs virtual tree isn't mounted.
-    if let Ok(entries) = fs::read_dir("/dev") {
-        let mut candidates: Vec<(u32, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
-                continue;
-            };
-            let Some(nr) = parse_video_device_number(name_str) else {
-                continue;
-            };
-            let dev_path = entry.path();
-            if is_loopback_device(&dev_path) {
-                candidates.push((nr, dev_path));
-            }
-        }
-        candidates.sort_by_key(|(nr, _)| *nr);
-        if let Some((_, path)) = candidates.into_iter().next() {
-            return Some(path);
-        }
     }
 
     None
+}
+
+fn auto_create_enabled(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|v| v.trim() == "true")
+}
+
+fn save_auto_create(path: &Path, enabled: bool) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    use std::io::Write;
+    writeln!(file, "{enabled}")?;
+    file.persist(path)?;
+    Ok(())
 }
 
 /// Spawn the phone-camera V4L2 loopback bridge and camera control dispatcher.
@@ -223,56 +214,113 @@ pub fn detect_loopback_device() -> Option<PathBuf> {
 ///   decodes H.264 to YUV420P, and writes them to the loopback device when present.
 /// - Watches `core.camera.watch()` and sends `CameraControl` records when fps,
 ///   bitrate, torch, zoom, or exposure change.
-pub fn spawn(core: AnchorCore, rt: TokioHandle) {
-    let device = detect_loopback_device();
-    let frame_tx = match device {
-        Some(ref path) => match spawn_v4l2_decoder(path) {
-            Some(tx) => {
-                core.camera.set_loopback_device(Some(path.clone()));
-                core.system.push_log(format!(
-                    "camera: v4l2loopback ready at {}",
-                    path.display()
-                ));
-                Some(tx)
+pub fn spawn(core: AnchorCore, rt: TokioHandle, config_dir: &Path) {
+    let pref = config_dir.join("camera_auto_load");
+    let enabled = auto_create_enabled(&pref);
+    core.system.update_settings(|s| s.camera_auto_load = enabled);
+    let mut settings = core.system.watch();
+    let camera = core.camera.clone();
+    let system = core.system.clone();
+    rt.spawn(async move {
+        let mut previous = enabled;
+        while settings.changed().await.is_ok() {
+            let next = settings.borrow_and_update().settings.camera_auto_load;
+            if next == previous {
+                continue;
             }
-            None => {
-                core.system.push_log(format!(
-                    "camera: found {} but failed to open for V4L2 output",
-                    path.display()
-                ));
-                None
+            previous = next;
+            if let Err(err) = save_auto_create(&pref, next) {
+                system.push_log(format!("camera: cannot save auto-create: {err}"));
             }
-        },
-        None => match spawn_pipewire_decoder() {
-            Ok(tx) => {
-                core.camera
-                    .set_loopback_device(Some(PathBuf::from("pipewire://anchor_camera")));
-                core.system.push_log(
-                    "camera: PipeWire virtual webcam ready (Anchor Camera — no v4l2loopback required)",
-                );
-                Some(tx)
+            if next {
+                camera.request_loopback();
             }
-            Err(err) => {
-                core.system.push_log(format!(
-                    "camera: no v4l2loopback device and PipeWire webcam unavailable ({err})"
-                ));
-                None
-            }
-        },
-    };
+        }
+    });
 
-    rt.spawn(run_camera_actor(core, frame_tx));
+    // Keep the decoder and datagram receivers alive across output changes.
+    let output = Arc::new(CameraOutput::default());
+    let (tx, rx) = mpsc::sync_channel(4);
+    let decoder = output.clone();
+    let camera = core.camera.clone();
+    if let Err(err) = thread::Builder::new().name("anchor-camera".into()).spawn(move || {
+        if let Err(err) = decoder_loop(decoder, rx) {
+            camera.finish_loopback(Err(format!("Decoder failed: {err}")));
+        }
+    }) {
+        core.camera.finish_loopback(Err(err.to_string()));
+        return;
+    }
+    let existing = detect_loopback_device();
+    if enabled || existing.is_some() {
+        core.camera.request_loopback();
+    }
+    rt.spawn(manage_output(core.clone(), output.clone(), existing));
+    let camera = core.camera.clone();
+    rt.spawn(async move {
+        let mut start = Instant::now();
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let count = output.decoded.swap(0, Ordering::Relaxed);
+            camera.set_decoded_fps((count as f64 / start.elapsed().as_secs_f64()).round() as u32);
+            start = Instant::now();
+        }
+    });
+    rt.spawn(run_camera_actor(core, tx));
+}
+
+async fn manage_output(core: AnchorCore, output: Arc<CameraOutput>, mut existing: Option<PathBuf>) {
+    let mut watch = core.camera.watch();
+    loop {
+        let create = watch.borrow_and_update().creating_loopback;
+        if create {
+            let detected = existing.take();
+            let result = tokio::task::spawn_blocking(move || {
+                let path = match detected {
+                    Some(path) => path,
+                    None => load_v4l2loopback()?,
+                };
+                open_output(&path).map(|sink| (path, sink))
+            })
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()));
+            match result {
+                Ok((path, sink)) => {
+                    output.replace(sink);
+                    core.system.push_log(format!("camera: V4L2 ready at {}", path.display()));
+                    core.camera.finish_loopback(Ok(path));
+                }
+                Err(err) => {
+                    core.system.push_log(format!("camera: {err}"));
+                    core.camera.finish_loopback(Err(err));
+                }
+            }
+        }
+        if core.camera.state().loopback_device.is_none() {
+            match anchor_pipewire::PipeWireCameraSink::new(OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32)
+            {
+                Ok(pw) => {
+                    output.replace(CameraFrameSink::PipeWire(pw));
+                    core.camera.set_pipewire_ready();
+                    core.system.push_log("camera: PipeWire ready");
+                }
+                Err(err) => core.system.push_log(format!("camera: PipeWire unavailable: {err}")),
+            }
+        }
+        if watch.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 // ── Camera Actor Task ───────────────────────────────────────────────────────
 
 struct ActiveFlow {
     flow_id: u64,
-    cap_session_id: u64,
     task: JoinHandle<()>,
 }
 
-async fn run_camera_actor(core: AnchorCore, mut frame_tx: Option<SyncSender<Vec<u8>>>) {
+async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
     let mut peer_events = core.peers.subscribe();
     let mut cam_watch = core.camera.watch();
     let mut last_cam_state = cam_watch.borrow().clone();
@@ -354,7 +402,6 @@ async fn run_camera_actor(core: AnchorCore, mut frame_tx: Option<SyncSender<Vec<
                                     peer,
                                     ActiveFlow {
                                         flow_id,
-                                        cap_session_id: capability_session_id,
                                         task,
                                     },
                                 );
@@ -388,6 +435,7 @@ async fn run_camera_actor(core: AnchorCore, mut frame_tx: Option<SyncSender<Vec<
                                         status.fps,
                                         status.bitrate_kbps
                                     ));
+                                    apply_phone_status(&core.camera, peer, status);
                                 }
                             }
                             _ => {}
@@ -405,44 +453,6 @@ async fn run_camera_actor(core: AnchorCore, mut frame_tx: Option<SyncSender<Vec<
                     break;
                 }
                 let next_state = cam_watch.borrow().clone();
-
-                // If v4l2loopback was just created dynamically (e.g. via "Create virtual webcam"),
-                // open the V4L2 decoder thread now and rebind any active datagram receivers to it.
-                if frame_tx.is_none()
-                    && let Some(ref path) = next_state.loopback_device
-                    && let Some(tx) = spawn_v4l2_decoder(path)
-                {
-                    frame_tx = Some(tx);
-                    let peers_to_rebind: Vec<(PeerId, u64, u64)> = active_flows
-                        .iter()
-                        .map(|(&p, f)| (p, f.cap_session_id, f.flow_id))
-                        .collect();
-                    for (peer, cid, flow_id) in peers_to_rebind {
-                        if let Some(prev) = active_flows.remove(&peer) {
-                            prev.task.abort();
-                        }
-                        if let Ok(Some((_, session))) =
-                            core.peers.session_for(peer, LinkPreference::QuicOnly).await
-                        {
-                            let task = tokio::spawn(run_datagram_receiver(
-                                peer,
-                                session,
-                                cid,
-                                flow_id,
-                                core.camera.watch(),
-                                frame_tx.clone(),
-                            ));
-                            active_flows.insert(
-                                peer,
-                                ActiveFlow {
-                                    flow_id,
-                                    cap_session_id: cid,
-                                    task,
-                                },
-                            );
-                        }
-                    }
-                }
 
                 // Send Start / Stop to remote phone when `source_peer` toggles.
                 if last_cam_state.source_peer != next_state.source_peer {
@@ -502,7 +512,7 @@ async fn run_datagram_receiver(
     capability_session_id: u64,
     flow_id: u64,
     cam_watch: tokio::sync::watch::Receiver<CameraState>,
-    frame_tx: Option<SyncSender<Vec<u8>>>,
+    frame_tx: SyncSender<Vec<u8>>,
 ) {
     let mut reassembler = video_frame::Reassembler::default();
     let mut frames_received: u64 = 0;
@@ -558,17 +568,15 @@ async fn run_datagram_receiver(
         }
 
         frames_received += 1;
-        if let Some(ref tx) = frame_tx {
-            if tx.try_send(frame).is_err() {
-                awaiting_keyframe = true;
-                log::debug!(
-                    "[camera] dropped frame #{frames_received} from {:02x}{:02x}… (decoder busy; awaiting keyframe)",
-                    peer.0[0],
-                    peer.0[1]
-                );
-            } else {
-                last_delivered_seq = Some(seq);
-            }
+        if frame_tx.try_send(frame).is_err() {
+            awaiting_keyframe = true;
+            log::debug!(
+                "[camera] dropped frame #{frames_received} from {:02x}{:02x}… (decoder busy; awaiting keyframe)",
+                peer.0[0],
+                peer.0[1]
+            );
+        } else {
+            last_delivered_seq = Some(seq);
         }
     }
 }
@@ -597,6 +605,23 @@ fn contains_h264_idr(annex_b: &[u8]) -> bool {
         i = nal_idx + 1;
     }
     false
+}
+
+/// Reflect what the phone says about its camera, so a refused start explains
+/// itself instead of leaving the phone selected with no video.
+fn apply_phone_status(camera: &CameraHandle, peer: PeerId, status: CameraStatus) {
+    match V2CameraState::try_from(status.state) {
+        Ok(V2CameraState::Failed) => {
+            let reason = if status.failure_reason.is_empty() {
+                "The phone could not start its camera.".into()
+            } else {
+                status.failure_reason
+            };
+            camera.end_stream(peer, Some(reason));
+        }
+        Ok(V2CameraState::Starting | V2CameraState::Streaming) => camera.clear_stream_error(peer),
+        _ => {}
+    }
 }
 
 async fn send_camera_control(
@@ -781,23 +806,6 @@ fn query_v4l2_driver(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&cap.driver[..nul]).into_owned())
 }
 
-fn open_v4l2_device(path: &Path) -> Option<RawFd> {
-    let path_str = path.to_str()?;
-    let c_path = CString::new(path_str).ok()?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
-    if fd < 0 {
-        log::warn!(
-            "[camera] cannot open {}: {}",
-            path.display(),
-            std::io::Error::last_os_error()
-        );
-        None
-    } else {
-        log::info!("[camera] opened V4L2 device {} fd={fd}", path.display());
-        Some(fd)
-    }
-}
-
 fn set_v4l2_format(fd: RawFd, width: u32, height: u32) -> bool {
     let pix = V4l2PixFormat {
         width,
@@ -836,7 +844,7 @@ fn set_v4l2_format(fd: RawFd, width: u32, height: u32) -> bool {
 
 /// Write a single black YUV420P frame to prime the loopback device so video
 /// readers can open it before the first phone frame arrives.
-fn warmup_device(fd: RawFd, width: u32, height: u32) {
+fn warmup_device(fd: RawFd, width: u32, height: u32) -> Result<(), String> {
     let w = width as usize;
     let h = height as usize;
     let y_size = w * h;
@@ -850,17 +858,21 @@ fn warmup_device(fd: RawFd, width: u32, height: u32) {
 
     let ret = unsafe { libc::write(fd, buf.as_ptr().cast(), total) };
     if ret < 0 {
-        log::warn!(
+        return Err(format!(
             "[camera] warm-up write failed: {}",
             std::io::Error::last_os_error()
-        );
+        ));
     }
+    if ret as usize != total {
+        return Err("Incomplete webcam warm-up write".into());
+    }
+    Ok(())
 }
 
 // ── FFmpeg H.264 decoder + V4L2 writer thread ───────────────────────────────
 
 enum CameraFrameSink {
-    V4l2(RawFd),
+    V4l2(OwnedFd),
     PipeWire(anchor_pipewire::PipeWireCameraSink),
 }
 
@@ -868,55 +880,46 @@ impl CameraFrameSink {
     fn write_i420(&self, canvas: &[u8]) {
         match self {
             Self::V4l2(fd) => {
-                let _ = unsafe { libc::write(*fd, canvas.as_ptr().cast(), canvas.len()) };
+                let _ = unsafe { libc::write(fd.as_raw_fd(), canvas.as_ptr().cast(), canvas.len()) };
             }
             Self::PipeWire(pw) => pw.push_i420_frame(canvas),
         }
     }
 }
 
-fn spawn_pipewire_decoder() -> Result<SyncSender<Vec<u8>>, String> {
-    let pw = anchor_pipewire::PipeWireCameraSink::new(
-        OUTPUT_WIDTH as u32,
-        OUTPUT_HEIGHT as u32,
-    )?;
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
-    thread::Builder::new()
-        .name("anchor-camera-pipewire".into())
-        .spawn(move || {
-            if let Err(err) = decoder_loop(CameraFrameSink::PipeWire(pw), rx) {
-                log::error!("[camera] PipeWire decoder loop error: {err}");
-            }
-            log::info!("[camera] PipeWire virtual webcam thread exited");
-        })
-        .map_err(|e| format!("failed to spawn PipeWire camera thread: {e}"))?;
-    Ok(tx)
+#[derive(Default)]
+struct CameraOutput {
+    sink: Mutex<Option<CameraFrameSink>>,
+    decoded: AtomicU32,
 }
 
-fn spawn_v4l2_decoder(device_path: &Path) -> Option<SyncSender<Vec<u8>>> {
-    let fd = open_v4l2_device(device_path)?;
-    set_v4l2_format(fd, OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32);
-    warmup_device(fd, OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32);
-
-    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
-    let path_display = device_path.display().to_string();
-
-    if thread::Builder::new()
-        .name("anchor-camera-v4l2".into())
-        .spawn(move || {
-            if let Err(err) = decoder_loop(CameraFrameSink::V4l2(fd), rx) {
-                log::error!("[camera] decoder loop error: {err}");
-            }
-            unsafe { libc::close(fd) };
-            log::info!("[camera] decoder thread exited ({path_display})");
-        })
-        .is_err()
-    {
-        unsafe { libc::close(fd) };
-        return None;
+impl CameraOutput {
+    fn replace(&self, sink: CameraFrameSink) {
+        let old = self.sink.lock().unwrap().replace(sink);
+        drop(old);
     }
 
-    Some(tx)
+    fn write_i420(&self, canvas: &[u8]) {
+        self.decoded.fetch_add(1, Ordering::Relaxed);
+        if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+            sink.write_i420(canvas);
+        }
+    }
+}
+
+fn open_output(path: &Path) -> Result<CameraFrameSink, String> {
+    let fd: OwnedFd = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| format!("Cannot open {}: {err}", path.display()))?
+        .into();
+    let raw = fd.as_raw_fd();
+    if !set_v4l2_format(raw, OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32) {
+        return Err(format!("Cannot configure {} for 720p output", path.display()));
+    }
+    warmup_device(raw, OUTPUT_WIDTH as u32, OUTPUT_HEIGHT as u32)?;
+    Ok(CameraFrameSink::V4l2(fd))
 }
 
 fn ffmpeg_packet_size(len: usize) -> Option<i32> {
@@ -1045,7 +1048,7 @@ fn clamp_canvas_columns(
     }
 }
 
-fn decoder_loop(sink: CameraFrameSink, rx: Receiver<Vec<u8>>) -> Result<(), String> {
+fn decoder_loop(sink: Arc<CameraOutput>, rx: Receiver<Vec<u8>>) -> Result<(), String> {
     static FFMPEG_INIT: Once = Once::new();
     FFMPEG_INIT.call_once(|| {
         let _ = ffmpeg::init();
@@ -1360,6 +1363,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_create_is_opt_in_and_survives_restart() {
+        let config = tempfile::tempdir().unwrap();
+        let path = config.path().join("camera_auto_load");
+        assert!(!auto_create_enabled(&path));
+        for enabled in [true, false] {
+            save_auto_create(&path, enabled).unwrap();
+            assert_eq!(auto_create_enabled(&path), enabled);
+        }
+    }
+
+    #[test]
+    fn pipewire_permits_creation_and_retry_without_losing_the_source() {
+        let camera = CameraHandle::new();
+        camera.set_pipewire_ready();
+        camera.set_source_peer(Some(PeerId([1; 32])));
+        let before = camera.state();
+        let mut updates = camera.watch();
+        camera.request_loopback();
+        assert!(updates.borrow_and_update().creating_loopback);
+        camera.request_loopback();
+        assert!(!updates.has_changed().unwrap());
+        camera.finish_loopback(Err("cancelled".into()));
+        assert_eq!(camera.state().loopback_device, before.loopback_device);
+        assert_eq!(camera.state().loopback_error.as_deref(), Some("cancelled"));
+        camera.request_loopback();
+        assert!(camera.state().creating_loopback);
+        camera.finish_loopback(Ok("/dev/video42".into()));
+        camera.request_loopback();
+        let after = camera.state();
+        assert!(after.has_v4l2());
+        assert!(!after.creating_loopback);
+        assert!(after.loopback_error.is_none());
+        assert_eq!(after.source_peer, before.source_peer);
+        assert!(diff_camera_controls(&before, &after).is_empty());
+    }
+
+    #[test]
+    fn switching_outputs_redirects_the_next_frame() {
+        let output = CameraOutput::default();
+        let first = tempfile::NamedTempFile::new().unwrap();
+        let second = tempfile::NamedTempFile::new().unwrap();
+        output.replace(CameraFrameSink::V4l2(first.reopen().unwrap().into()));
+        output.write_i420(&[1; 6]);
+        output.replace(CameraFrameSink::V4l2(second.reopen().unwrap().into()));
+        output.write_i420(&[2; 6]);
+        assert_eq!(fs::read(first.path()).unwrap(), [1; 6]);
+        assert_eq!(fs::read(second.path()).unwrap(), [2; 6]);
+        assert_eq!(output.decoded.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_refused_start_deselects_the_phone_and_says_why() {
+        let camera = CameraHandle::new();
+        let (phone, other) = (PeerId([1; 32]), PeerId([2; 32]));
+        let status = |state: V2CameraState, reason: &str| CameraStatus {
+            state: state as i32,
+            failure_reason: reason.into(),
+            ..Default::default()
+        };
+        camera.set_source_peer(Some(phone));
+        apply_phone_status(&camera, other, status(V2CameraState::Failed, "busy"));
+        assert_eq!(camera.state().source_peer, Some(phone));
+        assert_eq!(camera.state().stream_error, None);
+
+        apply_phone_status(&camera, phone, status(V2CameraState::Failed, "Open the Camera page"));
+        assert_eq!(camera.state().source_peer, None);
+        assert_eq!(camera.state().stream_error, Some((phone, "Open the Camera page".into())));
+
+        apply_phone_status(&camera, phone, status(V2CameraState::Starting, ""));
+        assert_eq!(camera.state().stream_error, None);
+
+        // Phones older than 2.1 send no reason.
+        apply_phone_status(&camera, phone, status(V2CameraState::Failed, ""));
+        assert!(camera.state().stream_error.is_some_and(|(_, reason)| !reason.is_empty()));
+    }
+
+    #[test]
+    fn measured_rate_does_not_change_stream_settings() {
+        let camera = CameraHandle::new();
+        let before = camera.state();
+        camera.set_decoded_fps(23);
+        assert_eq!(camera.state().decoded_fps, 23);
+        assert!(diff_camera_controls(&before, &camera.state()).is_empty());
+        camera.set_decoded_fps(0);
+        assert_eq!(camera.state(), before);
+    }
+
+    #[test]
     fn parse_video_device_number_accepts_valid_names() {
         assert_eq!(parse_video_device_number("video0"), Some(0));
         assert_eq!(parse_video_device_number("video42"), Some(42));
@@ -1391,6 +1482,7 @@ mod tests {
             zoom: 1.0,
             exposure: 0,
             torch: false,
+            ..Default::default()
         };
         assert!(diff_camera_controls(&prev, &prev).is_empty());
 
