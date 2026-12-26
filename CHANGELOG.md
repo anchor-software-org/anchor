@@ -1,6 +1,14 @@
 # Changelog
 
-## 2.1.0 — Unreleased
+## 2.1.1 — 2026-12-26
+
+Linux desktop only. Works with Android 2.1.0 and 2.0.0.
+
+- Fixed the AppImage crashing with `SIGILL` on x86-64 CPUs without AVX-512
+  (#137) by enabling `ffmpeg-sys-next/build-portable` so vendored FFmpeg builds
+  target baseline x86-64 / ARM64 instead of `-march=native`.
+
+## 2.1.0 — 2026-12-25
 
 Works with 2.0 devices. New features need 2.1 on both.
 
