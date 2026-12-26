@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Anchor v2 native GPUI desktop application"
@@ -15,6 +15,7 @@ ffmpeg-vendor = [
     "ffmpeg-next/build-lib-x264",
     "ffmpeg-sys-next/build-drm",
     "ffmpeg-sys-next/build-vaapi",
+    "ffmpeg-sys-next/build-portable",
 ]
 
 [dependencies]
