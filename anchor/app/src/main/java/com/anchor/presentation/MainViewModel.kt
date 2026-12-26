@@ -135,6 +135,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val connectionState = app.connectionState
     val latencyMs = app.latencyMs
     val desktopBattery = app.desktopBattery
+    val isInputAvailable = networkPlugin.isInputAvailable
 
     // Paired devices list
     private val _pairedDevices = MutableStateFlow<List<PairedDeviceDisplay>>(emptyList())
