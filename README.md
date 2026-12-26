@@ -1,6 +1,30 @@
-# Anchor
+<h1>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/anchor-banner.png">
+    <img src="assets/anchor-banner.gif" alt="Anchor">
+  </picture>
+</h1>
 
-Anchor is software for connecting Android, IOS and Linux devices together. I'm making this software as I find current alternatives for software connectivity to be lacking, clunky, or fragmented. I would rather not use 20 apps to get an equivalent ecosystem, when I can just have one. 
+<p align="center">
+  <strong>Continuity for Linux</strong>
+</p>
+
+<p align="center">
+  <a href="https://anchor-software.org/"><img src="https://img.shields.io/badge/Website-183755?style=for-the-badge" alt="Website"></a>
+  <a href="https://anchor-software.org/downloads"><img src="https://img.shields.io/badge/Download-175C96?style=for-the-badge" alt="Download"></a>
+  <a href="https://anchor-software.org/docs"><img src="https://img.shields.io/badge/Docs-183755?style=for-the-badge" alt="Docs"></a>
+  <a href="https://anchor-software.org/discord"><img src="https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&amp;logo=discord&amp;logoColor=white" alt="Join Discord"></a>
+</p>
+
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#gallery">Gallery</a> ·
+  <a href="#install-and-develop">Install</a> ·
+  <a href="#learn-more">Learn more</a> ·
+  <a href="#feedback">Feedback</a>
+</p>
+
+## Features
 
 Anchor currently supports:
 - extending or mirroring your Linux Wayland desktop to a phone or tablet (virtual displays + low-latency H.264 + touch/keyboard input)
@@ -69,7 +93,7 @@ for SDK setup, checks, production builds, and the complete command reference.
 
 ## Feedback
 
-For feedback or questions, email [devs@anchor-software.org](mailto:devs@anchor-software.org).
+[Open an issue](https://github.com/anchor-software-org/anchor/issues/new/choose), chat in the [Discord](https://anchor-software.org/discord), or [email us](mailto:devs@anchor-software.org).
 
 ## License
 
