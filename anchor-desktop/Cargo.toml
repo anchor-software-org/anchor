@@ -30,7 +30,7 @@ drm = "0.14.1"
 ffmpeg-next = { git = "https://github.com/zmwangx/rust-ffmpeg", rev = "f25d62a01e38f69553f5a20c33c60e4e83e2e7a6", default-features = false, features = ["codec", "filter", "format", "software-scaling"] }
 ffmpeg-sys-next = { git = "https://github.com/anchor-software-org/rust-ffmpeg-sys", rev = "b241a24fe33ad2751ed9f444772b7ec7d25c89af", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"] }
 gbm = "0.18.0"
-gpui = "0.2.2"
+gpui = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ksni = { version = "0.3.8", default-features = false, features = ["async-io"] }
 libc = "0.2"
