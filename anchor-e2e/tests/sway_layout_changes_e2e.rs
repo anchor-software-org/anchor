@@ -173,10 +173,7 @@ async fn monitor_disabled_then_enabled_can_stream_again() {
 
         sway.swaymsg(&["output", "HEADLESS-3", "disable"])
             .expect("disable HEADLESS-3");
-        phone
-            .wait_screen_status(ScreenState::Stopped, EVENT)
-            .await
-            .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        recv_sps_idr_with_dims(&mut phone, 1280, 720, FRAME).await;
 
         sway.swaymsg(&["output", "HEADLESS-3", "enable"])
             .expect("enable HEADLESS-3");

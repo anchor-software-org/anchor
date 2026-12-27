@@ -165,6 +165,8 @@ enum Cmd {
         stream_id: u64,
         output_name: String,
         reason: String,
+        /// Outputs capture can still see, when it stopped because its own is gone.
+        remaining: Option<Vec<String>>,
     },
     CreateVirtualOutput {
         width: u32,
@@ -337,6 +339,26 @@ impl DisplayHandle {
             stream_id,
             output_name,
             reason,
+            remaining: None,
+        });
+    }
+
+    /// Capture lost its output. Moves the phone to one of `remaining`, or fails
+    /// the stream if none can be used.
+    pub fn report_output_vanished(
+        &self,
+        peer: PeerId,
+        stream_id: u64,
+        output_name: String,
+        reason: String,
+        remaining: Vec<String>,
+    ) {
+        let _ = self.cmd_tx.try_send(Cmd::StreamFailed {
+            peer,
+            stream_id,
+            output_name,
+            reason,
+            remaining: Some(remaining),
         });
     }
 
@@ -447,38 +469,59 @@ async fn run_display_actor(
                     outputs.iter().any(|o| o.name == name || o.id.0 == name)
                 };
 
-                let mut affected_peers: Vec<(PeerId, Option<SessionGen>)> = Vec::new();
-                for s in sessions.values_mut() {
-                    if s.state == DisplaySessionState::Live && !contains_output(&s.output.0) {
-                        s.state = DisplaySessionState::Error("output unplugged".into());
-                        s.metrics = None;
-                        if !affected_peers.iter().any(|(p, _)| *p == s.peer) {
-                            affected_peers.push((s.peer, Some(s.session_gen)));
-                        }
-                    }
-                }
-                for (peer, out_name) in &state.remote_screen_starts {
-                    if !contains_output(out_name)
-                        && !affected_peers.iter().any(|(p, _)| p == peer)
-                    {
-                        affected_peers.push((*peer, None));
-                    }
-                }
-                for (peer, out_name) in &selected_outputs {
-                    if !contains_output(out_name)
-                        && !affected_peers.iter().any(|(p, _)| p == peer)
-                    {
-                        affected_peers.push((*peer, None));
-                    }
-                }
                 selected_outputs.retain(|_, out| contains_output(out));
 
+                let mut watchers: Vec<PeerId> = sessions
+                    .values()
+                    .filter(|s| s.state == DisplaySessionState::Live)
+                    .map(|s| s.peer)
+                    .chain(state.remote_screen_starts.keys().copied())
+                    .collect();
+                watchers.sort_by_key(|p| p.0);
+                watchers.dedup();
+
                 let mut peers_to_notify = Vec::new();
-                for (peer, maybe_gen) in affected_peers {
+                for peer in watchers {
+                    if active_output(&state, &sessions, peer).is_none_or(contains_output) {
+                        continue;
+                    }
+                    // Keep the phone watching something if any monitor is left.
+                    if let Some(next) =
+                        fallback_output(&outputs, &state, &sessions, selected_outputs.get(&peer), peer)
+                    {
+                        retarget_peer(&mut state, &mut sessions, peer, &next);
+                        if let Some((generation, session)) =
+                            peers.session_for(peer, LinkPreference::QuicOnly).await.ok().flatten()
+                            && let (Some(&cid), Some(&flow_id)) = (
+                                open_outbound.get(&(peer, generation)),
+                                flow_ids.get(&(peer, generation)),
+                            )
+                        {
+                            let stream_id = stream_ids.next();
+                            active_streams.insert(peer, (generation, stream_id));
+                            let _ = stream_tx.send(DisplayStreamEvent::Start {
+                                peer,
+                                stream_id,
+                                output_name: next,
+                                session,
+                                cap_session_id: cid,
+                                flow_id,
+                            });
+                        }
+                        continue;
+                    }
+                    let mut generation = None;
+                    for s in sessions.values_mut() {
+                        if s.peer == peer && s.state == DisplaySessionState::Live {
+                            s.state = DisplaySessionState::Error("output unplugged".into());
+                            s.metrics = None;
+                            generation = Some(s.session_gen);
+                        }
+                    }
                     state.remote_screen_starts.remove(&peer);
                     state.peer_metrics.remove(&peer);
                     active_streams.remove(&peer);
-                    peers_to_notify.push((peer, maybe_gen));
+                    peers_to_notify.push((peer, generation));
                 }
 
                 state.outputs = outputs;
@@ -531,12 +574,51 @@ async fn run_display_actor(
                 stream_id,
                 output_name,
                 reason,
+                remaining,
             } => {
                 let Some(&(active_gen, active_sid)) = active_streams.get(&peer) else {
                     continue;
                 };
                 if active_sid != stream_id {
                     continue;
+                }
+                // Capture can notice an unplug before the output list does. Only
+                // outputs we listed count, so a bad name still fails.
+                if let Some(remaining) = remaining
+                    && state.outputs.iter().any(|o| o.name == output_name)
+                    && active_output(&state, &sessions, peer) == Some(output_name.as_str())
+                {
+                    let usable: Vec<OutputInfo> = state
+                        .outputs
+                        .iter()
+                        .filter(|o| o.name != output_name && remaining.contains(&o.name))
+                        .cloned()
+                        .collect();
+                    if let Some(next) =
+                        fallback_output(&usable, &state, &sessions, selected_outputs.get(&peer), peer)
+                        && let Ok(Some((cur_gen, session))) =
+                            peers.session_for(peer, LinkPreference::QuicOnly).await
+                        && cur_gen == active_gen
+                        && let (Some(&cid), Some(&flow_id)) = (
+                            open_outbound.get(&(peer, cur_gen)),
+                            flow_ids.get(&(peer, cur_gen)),
+                        )
+                    {
+                        retarget_peer(&mut state, &mut sessions, peer, &next);
+                        let new_id = stream_ids.next();
+                        active_streams.insert(peer, (cur_gen, new_id));
+                        let _ = stream_tx.send(DisplayStreamEvent::Start {
+                            peer,
+                            stream_id: new_id,
+                            output_name: next.clone(),
+                            session: session.clone(),
+                            cap_session_id: cid,
+                            flow_id,
+                        });
+                        send_screen_status_to_peer(&session, cid, &state.outputs, true, &next).await;
+                        publish(&mut state, &sessions, &state_tx);
+                        continue;
+                    }
                 }
                 active_streams.remove(&peer);
                 state.remote_screen_starts.remove(&peer);
@@ -1205,6 +1287,54 @@ fn active_output<'a>(
         .find(|s| s.peer == peer && s.state == DisplaySessionState::Live)
         .map(|s| s.output.0.as_str())
         .or_else(|| state.remote_screen_starts.get(&peer).map(String::as_str))
+}
+
+/// Where to move `peer` when the output it watches disappears: its own pick,
+/// then a real monitor, then a virtual one nobody extends onto. `None` when
+/// nothing suits, or when the peer was a second screen rather than a mirror.
+fn fallback_output(
+    available: &[OutputInfo],
+    state: &DisplayState,
+    sessions: &HashMap<DisplaySessionId, DisplaySession>,
+    picked: Option<&String>,
+    peer: PeerId,
+) -> Option<String> {
+    let live = |s: &&DisplaySession| s.state == DisplaySessionState::Live;
+    let extends = |s: &DisplaySession| matches!(s.mode, DisplayMode::Extend { .. });
+    if sessions.values().filter(live).any(|s| s.peer == peer && extends(s)) {
+        return None;
+    }
+    let free = |o: &&OutputInfo| {
+        !sessions.values().filter(live).any(|s| extends(s) && s.output == o.id)
+    };
+    let current = active_output(state, sessions, peer);
+    let candidates = || available.iter().filter(free).filter(|o| Some(o.name.as_str()) != current);
+    candidates()
+        .find(|o| Some(&o.name) == picked)
+        .or_else(|| candidates().find(|o| !o.is_virtual))
+        .or_else(|| candidates().next())
+        .map(|o| o.name.clone())
+}
+
+/// Point everything `peer` is watching at `output`.
+fn retarget_peer(
+    state: &mut DisplayState,
+    sessions: &mut HashMap<DisplaySessionId, DisplaySession>,
+    peer: PeerId,
+    output: &str,
+) {
+    let id = OutputId(output.to_string());
+    for s in sessions.values_mut() {
+        if s.peer == peer && s.state == DisplaySessionState::Live {
+            s.output = id.clone();
+            s.mode = DisplayMode::Mirror { output: id.clone() };
+            s.metrics = None;
+        }
+    }
+    if let Some(start) = state.remote_screen_starts.get_mut(&peer) {
+        *start = output.to_string();
+    }
+    state.peer_metrics.remove(&peer);
 }
 
 /// Send every phone the outputs. Positions may have shifted, so phones that are

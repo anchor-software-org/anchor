@@ -248,7 +248,7 @@ async fn connect_phone_with_screen_and_input(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn set_outputs_unplug_stops_only_affected_peer_and_broadcasts_output_list() {
+async fn set_outputs_unplug_moves_only_affected_peer_and_stops_when_none_left() {
     let (d_ident, d_fp, d_node) = make_identity(0xB0);
     let d_id = PeerId(d_node);
     let dir = tempfile::tempdir().unwrap();
@@ -317,62 +317,42 @@ async fn set_outputs_unplug_stops_only_affected_peer_and_broadcasts_output_list(
     // Unplug HDMI-A-1 (keep DP-1)
     desktop.display.set_outputs(vec![out1.clone()]).await;
 
-    // Peer B must get Stop stream event; Peer A must remain Live
+    // Peer B must move to DP-1; Peer A must not be restarted
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let Ok(DisplayStreamEvent::Stop { peer }) = stream_events.recv().await
-                && peer == peer_b
-            {
-                return;
+            match stream_events.recv().await {
+                Ok(DisplayStreamEvent::Start { peer, output_name, .. }) => {
+                    assert_eq!((peer, output_name.as_str()), (peer_b, "DP-1"));
+                    return;
+                }
+                Ok(DisplayStreamEvent::Stop { peer }) => panic!("stopped {peer:?}"),
+                _ => {}
             }
         }
     })
     .await
-    .expect("peer_b stream must be stopped on unplug");
+    .expect("peer_b stream must move on unplug");
 
     let state = desktop.display.state();
     let sa = state.sessions.iter().find(|s| s.id == sid_a).unwrap();
     let sb = state.sessions.iter().find(|s| s.id == sid_b).unwrap();
     assert_eq!(sa.state, DisplaySessionState::Live);
-    assert_eq!(
-        sb.state,
-        DisplaySessionState::Error("output unplugged".into())
-    );
+    assert_eq!(sb.state, DisplaySessionState::Live);
+    assert_eq!(sb.output, out1.id);
 
-    // Phone B must receive ScreenStop + ScreenStatus(Stopped) + updated OutputList([DP-1])
-    let mut got_stop = false;
-    let mut got_idle = false;
-    let mut got_list_b = false;
+    // Phone B gets the new list, then hears it is watching DP-1.
+    next_record(&mut ev_b, screen::OUTPUT_LIST_TYPE_URL).await;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !(got_stop && got_idle && got_list_b) {
-            if let Ok(PeerEvent::SessionEvent {
-                event:
-                    SessionEvent::CapabilityRecord {
-                        type_url, payload, ..
-                    },
-                ..
-            }) = ev_b.recv().await
-            {
-                if type_url == screen::STOP_TYPE_URL {
-                    got_stop = true;
-                } else if type_url == screen::STATUS_TYPE_URL
-                    && let Ok(st) = screen::ScreenStatus::decode(payload.as_slice())
-                    && st.state == v2::capabilities::screen::ScreenState::Stopped as i32
-                {
-                    got_idle = true;
-                } else if type_url == screen::OUTPUT_LIST_TYPE_URL
-                    && let Ok(list) =
-                        v2::capabilities::screen::ScreenOutputList::decode(payload.as_slice())
-                    && list.outputs.len() == 1
-                    && list.outputs[0].display_name == "DP-1"
-                {
-                    got_list_b = true;
-                }
+        loop {
+            let st = next_record(&mut ev_b, screen::STATUS_TYPE_URL).await;
+            let st = screen::ScreenStatus::decode(st.as_slice()).unwrap();
+            if (st.output_id.as_str(), st.width) == ("0", out1.width) {
+                return;
             }
         }
     })
     .await
-    .expect("Phone B must receive Stop + Idle + updated OutputList");
+    .expect("Phone B must learn it now watches DP-1");
 
     // Phone A must also receive the broadcast OutputList([DP-1])
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -396,6 +376,15 @@ async fn set_outputs_unplug_stops_only_affected_peer_and_broadcasts_output_list(
     })
     .await
     .expect("Phone A must receive broadcast OutputList");
+
+    // With no monitor left, both streams stop.
+    desktop.display.set_outputs(Vec::new()).await;
+    for ev in [&mut ev_a, &mut ev_b] {
+        next_record(ev, screen::STOP_TYPE_URL).await;
+    }
+    assert!(desktop.display.state().sessions.iter().all(|s| {
+        s.state == DisplaySessionState::Error("output unplugged".into())
+    }));
 
     phone_a.shutdown().await;
     phone_b.shutdown().await;
@@ -786,6 +775,46 @@ async fn phone_picks_follow_the_monitor_not_its_position() {
     assert!(desktop.display.state().sessions.iter().any(|s| {
         matches!(s.mode, DisplayMode::Extend { .. }) && s.state == DisplaySessionState::Live
     }));
+
+    // A second screen that disappears stops; it does not start mirroring.
+    let mut events_after = phone.subscribe();
+    desktop.display.set_outputs(vec![dp1.clone(), dp2.clone()]).await;
+    next_record(&mut events_after, screen::STOP_TYPE_URL).await;
+    assert!(watching().is_none());
+
+    // Capture noticing first moves the phone, but only to what capture can see.
+    let mut streams = desktop.display.subscribe_stream_events();
+    session.send_record(screen_cid, screen::START_TYPE_URL, start("DP-1")).await.unwrap();
+    let mut wanted = "DP-1";
+    for remaining in [vec!["DP-2".to_string()], Vec::new()] {
+        let id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(DisplayStreamEvent::Start { stream_id, output_name, .. }) =
+                    streams.recv().await
+                {
+                    assert_eq!(output_name, wanted);
+                    return stream_id;
+                }
+            }
+        })
+        .await
+        .expect("stream start");
+        desktop.display.report_output_vanished(
+            peer,
+            id,
+            wanted.into(),
+            "unplugged".into(),
+            remaining,
+        );
+        wanted = "DP-2";
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while watching().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing left to watch");
 
     phone.shutdown().await;
     desktop.shutdown().await;

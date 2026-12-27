@@ -141,7 +141,8 @@ async fn unplugging_mid_drag_releases_the_button() {
         .expect("button down");
 
     sway.unplug_output("HEADLESS-3").expect("unplug HEADLESS-3");
-    phone.wait_screen_status(ScreenState::Stopped, EVENT).await.expect("stopped");
+    // The phone moves to the first monitor by itself.
+    recv_sps_idr_with_dims(&mut phone, 1280, 720, FRAME).await;
     // A client only receives button events with pointer focus, so ask the seat:
     // a second press on another monitor is only delivered if the first ended.
     phone.send_screen_start("HEADLESS-2").await;
@@ -225,5 +226,23 @@ async fn all_monitors_vanish_then_one_returns() {
         .expect("phone must learn about the returning monitor");
     phone.send_screen_start("HEADLESS-2").await;
     recv_sps_idr_with_dims(&mut phone, 1920, 1080, FRAME).await;
+    phone.disconnect().await;
+}
+
+/// Undocking removes several monitors at once. The phone must end up on the one
+/// that is left, and stay there when the others return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undocking_moves_the_phone_to_the_remaining_monitor() {
+    let (sway, _probe, _anchor, [mut phone]) = setup([0x7a]).await;
+    phone.send_screen_start("HEADLESS-1").await;
+    recv_sps_idr_with_dims(&mut phone, 1280, 720, FRAME).await;
+    sway.swaymsg(&["output HEADLESS-1 disable; output HEADLESS-2 disable"]).expect("undock");
+    recv_sps_idr_with_dims(&mut phone, 2560, 1440, FRAME).await;
+
+    output(&sway, "HEADLESS-1", &["enable"]);
+    output(&sway, "HEADLESS-2", &["enable"]);
+    phone.wait_output_list(EVENT, |o| o.len() == 3).await.expect("docked again");
+    phone.send_request_keyframe().await;
+    recv_sps_idr_with_dims(&mut phone, 2560, 1440, FRAME).await;
     phone.disconnect().await;
 }

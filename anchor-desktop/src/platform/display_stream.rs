@@ -148,6 +148,25 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
     });
 }
 
+/// The output being captured is gone. Offer the ones still visible, except for
+/// portal streams: those end when the user stops sharing, so do not move on.
+fn report_missing_output(
+    display: &anchor_core::DisplayHandle,
+    peer: PeerId,
+    stream_id: u64,
+    output_name: String,
+    reason: String,
+    visible: &[crate::anchorwayland::capture_backend::OutputInfo],
+) {
+    let is_portal = |n: &str| n.starts_with("PORTAL-") || n.starts_with("VIRTUAL-");
+    if is_portal(&output_name) || visible.iter().any(|o| is_portal(&o.name)) {
+        display.report_stream_failed(peer, stream_id, output_name, reason);
+        return;
+    }
+    let remaining = visible.iter().map(|o| o.name.clone()).collect();
+    display.report_output_vanished(peer, stream_id, output_name, reason, remaining);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_and_stream(
     peer: PeerId,
@@ -208,7 +227,7 @@ fn run_capture_and_stream(
             format!("requested output '{output_name}' not found")
         };
         system.push_log(format!("screen capture: {reason}"));
-        display.report_stream_failed(peer, stream_id, output_name, reason);
+        report_missing_output(&display, peer, stream_id, output_name, reason, &outputs);
         backend.shutdown();
         return;
     };
@@ -284,11 +303,13 @@ fn run_capture_and_stream(
                 } else {
                     let reason = format!("output '{}' vanished: {err}", target_out.name);
                     system.push_log(format!("screen capture stopped: {reason}"));
-                    display.report_stream_failed(
+                    report_missing_output(
+                        &display,
                         peer,
                         stream_id,
                         target_out.name.clone(),
                         reason,
+                        &refreshed,
                     );
                     break;
                 }

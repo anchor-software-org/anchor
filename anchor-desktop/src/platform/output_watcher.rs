@@ -3,7 +3,7 @@
 //!
 //! Pushes live hotplug additions, removals, and mode changes directly into
 //! `core.display.set_outputs(...)` so `DisplayHandle` stays authoritative and
-//! immediately stops streams targeting unplugged outputs.
+//! immediately moves streams off unplugged outputs.
 
 use std::{collections::HashMap, sync::Arc, thread};
 
@@ -99,10 +99,8 @@ fn spawn_wayland_watcher(core: AnchorCore, rt: TokioHandle) {
                     let snap = state.snapshot();
                     if snap != last_published {
                         last_published = snap.clone();
-                        let d = core.display.clone();
-                        rt.spawn(async move {
-                            d.set_outputs(snap).await;
-                        });
+                        // In order: an older layout must never overwrite a newer one.
+                        rt.block_on(core.display.set_outputs(snap));
                     }
                 }
             }

@@ -19,7 +19,7 @@ use anchor_e2e::{
     sway_harness::HeadlessSway,
     wayland_probe::{ProbeEvent, WaylandInputProbe},
 };
-use anchor_sdk::v2::capabilities::{input::PointerButton, screen::ScreenState};
+use anchor_sdk::v2::capabilities::input::PointerButton;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_multimonitor_h264_streaming() {
@@ -65,7 +65,7 @@ async fn concurrent_multimonitor_h264_streaming() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hotplug_unplug_stops_affected_peer_and_isolates_unaffected_peer() {
+async fn hotplug_unplug_moves_affected_peer_and_isolates_unaffected_peer() {
     let sway = HeadlessSway::start();
     let _probe = WaylandInputProbe::connect(&sway.wayland_socket_path(), 3);
 
@@ -86,11 +86,8 @@ async fn hotplug_unplug_stops_affected_peer_and_isolates_unaffected_peer() {
     // Unplug HEADLESS-3 live in Sway!
     sway.unplug_output("HEADLESS-3").expect("unplug HEADLESS-3");
 
-    // Phone B must receive ScreenStatus(Stopped) and updated ScreenOutputList without HEADLESS-3.
-    phone_b
-        .wait_screen_status(ScreenState::Stopped, Duration::from_secs(5))
-        .await
-        .expect("Phone B must receive ScreenStatus(Stopped) on unplug");
+    // Phone B moves to a remaining monitor and gets the list without HEADLESS-3.
+    recv_sps_idr_with_dims(&mut phone_b, 1280, 720, Duration::from_secs(5)).await;
     let list_b = phone_b
         .wait_output_list(Duration::from_secs(5), |outs| {
             !outs.iter().any(|o| o.display_name == "HEADLESS-3")
@@ -159,12 +156,9 @@ async fn virtual_display_lifecycle_hotplug_stream_and_unplug() {
     let sps = recv_sps_idr_with_dims(&mut phone, 1600, 900, Duration::from_secs(10)).await;
     assert_eq!((sps.width, sps.height), (1600, 900));
 
-    // Unplug HEADLESS-4 -> Phone receives Stopped + updated output list (3 outputs).
+    // Unplug HEADLESS-4 -> Phone moves to HEADLESS-1 + updated output list (3 outputs).
     sway.unplug_output("HEADLESS-4").expect("unplug HEADLESS-4");
-    phone
-        .wait_screen_status(ScreenState::Stopped, Duration::from_secs(5))
-        .await
-        .expect("Phone must receive Stopped after HEADLESS-4 unplug");
+    recv_sps_idr_with_dims(&mut phone, 1280, 720, Duration::from_secs(5)).await;
     let after = phone
         .wait_output_list(Duration::from_secs(5), |outs| {
             !outs.iter().any(|o| o.display_name == "HEADLESS-4")
