@@ -8,7 +8,7 @@ use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
     PeerEvent, PeerId, PeersHandle, SHA256_BYTES, Session, SessionEvent, SessionIdentity,
     TrustedPeer, input, screen, v2,
-    video_frame::{FRAME_KIND_SCREEN, Reassembler},
+    video_frame::{FRAME_KIND_SCREEN, FrameHeader, Reassembler},
 };
 use prost::Message as _;
 use rcgen::generate_simple_self_signed;
@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 
 use crate::sway_harness::ReadyInfo;
 
+#[derive(Clone)]
 pub struct PhoneIdentity {
     pub peer_id: PeerId,
     pub display_name: String,
@@ -58,6 +59,8 @@ pub struct TestPhonePeer {
     pub input_cid: u64,
     events: broadcast::Receiver<PeerEvent>,
     reassembler: Reassembler,
+    /// Desktop stream clock of the last complete frame, in microseconds.
+    pub last_frame_pts_us: u64,
 }
 
 impl TestPhonePeer {
@@ -172,6 +175,7 @@ impl TestPhonePeer {
             input_cid,
             events,
             reassembler: Reassembler::default(),
+            last_frame_pts_us: 0,
         }
     }
 
@@ -186,6 +190,14 @@ impl TestPhonePeer {
             .send_record(self.screen_cid, screen::START_TYPE_URL, bytes)
             .await
             .unwrap();
+    }
+
+    /// What a real phone sends when its decoder loses a frame.
+    pub async fn send_request_keyframe(&self) {
+        let _ = self
+            .session
+            .send_record(self.screen_cid, screen::REQUEST_KEYFRAME_TYPE_URL, Vec::new())
+            .await;
     }
 
     pub async fn send_screen_stop(&self) {
@@ -263,6 +275,9 @@ impl TestPhonePeer {
                 self.screen_cid,
                 self.flow_id,
             ) {
+                if let Ok((header, _)) = FrameHeader::decode(&dgram) {
+                    self.last_frame_pts_us = header.presentation_time_us;
+                }
                 return Ok(au);
             }
         }

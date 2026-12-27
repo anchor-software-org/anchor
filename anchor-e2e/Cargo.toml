@@ -15,7 +15,7 @@ rcgen = "0.14.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 wayland-client = "0.31.11"
 wayland-protocols = { version = "0.32.9", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }

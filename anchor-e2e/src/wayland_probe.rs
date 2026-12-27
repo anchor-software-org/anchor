@@ -52,6 +52,10 @@ pub enum ProbeEvent {
         key: u32,
         pressed: bool,
     },
+    /// Depressed modifier mask (Shift is bit 0).
+    Modifiers {
+        depressed: u32,
+    },
 }
 
 pub struct WaylandInputProbe {
@@ -495,7 +499,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ProbeState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key {
+        if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = event {
+            let _ = state.tx.send(ProbeEvent::Modifiers {
+                depressed: mods_depressed,
+            });
+        } else if let wl_keyboard::Event::Key {
             key,
             state: key_state,
             ..
