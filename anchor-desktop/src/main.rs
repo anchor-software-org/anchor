@@ -159,12 +159,7 @@ fn main() {
         )
         .expect("start AnchorCore")
     };
-    if !core.system.load_settings(config_dir.join("settings.json")) {
-        // Before settings.json, only this one setting was saved, in its own file.
-        let auto_load = std::fs::read_to_string(config_dir.join("camera_auto_load"))
-            .is_ok_and(|v| v.trim() == "true");
-        core.system.update_settings(|s| s.camera_auto_load = auto_load);
-    }
+    core.system.load_settings(config_dir.join("settings.json"));
 
     // Load persisted Bluetooth peer bindings and auto-save on change, plus
     // periodically refresh BlueZ + PipeWire HFP/A2DP call audio state.

@@ -262,14 +262,14 @@ impl SystemHandle {
         }
     }
 
-    /// Load settings from `path` and save every later change there. Returns
-    /// whether the file existed. A file that isn't valid JSON is kept as
-    /// `settings.json.broken`, and defaults are used.
-    pub fn load_settings(&self, path: PathBuf) -> bool {
+    /// Load settings from `path` and save every later change there.
+    /// A file that isn't valid JSON is kept as `settings.json.broken`, and
+    /// defaults are used.
+    pub fn load_settings(&self, path: PathBuf) {
         let mut slot = self.settings_path.lock().unwrap();
         // Follow links, so saving doesn't replace a linked dotfile.
         let path = path.canonicalize().unwrap_or(path);
-        let existed = match fs::read(&path) {
+        match fs::read(&path) {
             Ok(bytes) => {
                 match DesktopSettings::from_json(&String::from_utf8_lossy(&bytes)) {
                     Ok((settings, ignored)) => {
@@ -287,23 +287,21 @@ impl SystemHandle {
                         if let Err(err) = fs::rename(&path, &broken) {
                             // Never overwrite a file we could neither read nor keep.
                             self.push_log(format!("settings: changes won't be saved: {err}"));
-                            return true;
+                            return;
                         }
                     }
                 }
-                true
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
                 self.push_log(format!(
                     "settings: cannot read {}, changes won't be saved: {err}",
                     path.display()
                 ));
-                return true;
+                return;
             }
-        };
+        }
         *slot = Some(path);
-        existed
     }
 
     pub fn update_environment(&self, f: impl FnOnce(&mut EnvironmentCapabilities)) {
@@ -385,7 +383,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("settings.json"), text).unwrap();
         let handle = SystemHandle::new(EnvironmentCapabilities::default());
-        assert!(handle.load_settings(dir.path().join("settings.json")));
+        handle.load_settings(dir.path().join("settings.json"));
         (dir, handle)
     }
 
@@ -438,7 +436,7 @@ mod tests {
     fn missing_or_unreadable_settings_use_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let handle = SystemHandle::new(EnvironmentCapabilities::default());
-        assert!(!handle.load_settings(dir.path().join("settings.json")));
+        handle.load_settings(dir.path().join("settings.json"));
         assert_eq!(handle.state().settings, DesktopSettings::default());
 
         let folder = dir.path().join("folder.json");
