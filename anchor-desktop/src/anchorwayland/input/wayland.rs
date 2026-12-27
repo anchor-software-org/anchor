@@ -870,6 +870,12 @@ impl InputBackend for WaylandInput {
         true
     }
 
+    fn set_modifiers(&mut self, mask: u32) {
+        if let Some(vk) = &self.virtual_keyboard {
+            vk.modifiers(mask, 0, 0, 0);
+        }
+    }
+
     fn flush(&mut self) {
         if let Err(e) = self.conn.flush() {
             log::warn!("Input: Wayland flush failed: {}", e);

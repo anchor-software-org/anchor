@@ -75,6 +75,10 @@ pub trait InputBackend {
     /// Inject a USB HID key transition after translating to the host keycode.
     fn key_hid(&mut self, time: u32, hid_usage: u32, pressed: bool) -> bool;
 
+    /// Set the active xkb modifier mask. Only needed by backends whose
+    /// compositor does not derive modifiers from the key events.
+    fn set_modifiers(&mut self, _mask: u32) {}
+
     /// Flush pending events to the host.
     fn flush(&mut self);
 }

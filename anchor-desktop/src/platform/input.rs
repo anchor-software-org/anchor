@@ -13,7 +13,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anchor_core::{
@@ -73,9 +73,37 @@ struct SharedCursor {
     last_moved_by: Option<PeerId>,
     last_touch: HashMap<PeerId, (f64, f64)>,
     held_buttons: HashMap<PeerId, Vec<u32>>,
+    last_active: HashMap<PeerId, Instant>,
 }
 
+/// A phone holding a button this long without any pointer input, for example
+/// because its Wi-Fi died, no longer keeps other phones off the cursor.
+const DRAG_TAKEOVER: Duration = Duration::from_secs(2);
+
 impl SharedCursor {
+    /// The first drag wins: `None` while another peer is dragging, otherwise
+    /// the buttons of abandoned drags that must be released first.
+    fn claim(&mut self, peer: PeerId, now: Instant) -> Option<Vec<u32>> {
+        let mut abandoned = Vec::new();
+        for (other, held) in &self.held_buttons {
+            if *other == peer || held.is_empty() {
+                continue;
+            }
+            let active = self.last_active.get(other);
+            if active.is_some_and(|at| now.duration_since(*at) < DRAG_TAKEOVER) {
+                return None;
+            }
+            abandoned.push(*other);
+        }
+        self.last_active.insert(peer, now);
+        Some(
+            abandoned
+                .iter()
+                .flat_map(|other| self.held_buttons.remove(other).unwrap_or_default())
+                .collect(),
+        )
+    }
+
     fn moved_to(&mut self, peer: PeerId, x: f64, y: f64) {
         self.last_moved_by = Some(peer);
         self.last_touch.insert(peer, (x, y));
@@ -111,8 +139,54 @@ impl SharedCursor {
     /// Forget `peer`'s touch and return the buttons it still held.
     fn end_stream(&mut self, peer: PeerId) -> Vec<u32> {
         self.last_touch.remove(&peer);
+        self.last_active.remove(&peer);
         self.held_buttons.remove(&peer).unwrap_or_default()
     }
+}
+
+/// Every phone types on the compositor's single virtual keyboard. Track held
+/// keys per phone so they do not release each other's keys or share modifiers.
+#[derive(Default)]
+struct SharedKeyboard {
+    held: HashMap<PeerId, Vec<u32>>,
+}
+
+impl SharedKeyboard {
+    /// Record a key and return whether the shared key actually changes state.
+    fn key(&mut self, peer: PeerId, usage: u32, pressed: bool) -> bool {
+        let held_by_others =
+            self.held.iter().any(|(other, keys)| *other != peer && keys.contains(&usage));
+        let keys = self.held.entry(peer).or_default();
+        let was_held = keys.contains(&usage);
+        keys.retain(|key| *key != usage);
+        if pressed {
+            keys.push(usage);
+        }
+        was_held != pressed && !held_by_others
+    }
+
+    /// The xkb modifier mask for the modifier keys `peer` itself holds.
+    fn modifiers(&self, peer: PeerId) -> u32 {
+        self.held.get(&peer).into_iter().flatten().fold(0, |mask, usage| {
+            mask | match usage {
+                0xE0 | 0xE4 => 1 << 2, // Control
+                0xE1 | 0xE5 => 1 << 0, // Shift
+                0xE2 | 0xE6 => 1 << 3, // Alt (Mod1)
+                0xE3 | 0xE7 => 1 << 6, // Super (Mod4)
+                _ => 0,
+            }
+        })
+    }
+}
+
+fn is_pointer_event(event: &RemoteInputEvent) -> bool {
+    matches!(
+        event,
+        RemoteInputEvent::PointerAbsolute { .. }
+            | RemoteInputEvent::PointerRelative { .. }
+            | RemoteInputEvent::PointerButton { .. }
+            | RemoteInputEvent::Scroll { .. }
+    )
 }
 
 fn restore_cursor(
@@ -232,6 +306,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
             }
             let mut peer_outputs = initial_peer_outputs;
             let mut cursor = SharedCursor::default();
+            let mut keyboard = SharedKeyboard::default();
             let start = Instant::now();
             while let Ok(msg) = rx.recv() {
                 let ts = start.elapsed().as_millis() as u32;
@@ -252,6 +327,12 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                     InputThreadMsg::PeerEvent(PeerInputEvent { peer, event }) => {
                         if is_droppable_motion(&event) {
                             pending_motion_rx.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        if is_pointer_event(&event) {
+                            let Some(abandoned) = cursor.claim(peer, Instant::now()) else {
+                                continue; // Another phone is dragging.
+                            };
+                            release_held_buttons(backend.as_mut(), ts, abandoned);
                         }
                         match event {
                             RemoteInputEvent::PointerAbsolute {
@@ -323,11 +404,16 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                                 backend.flush();
                             }
                             RemoteInputEvent::Text(text) => {
+                                backend.set_modifiers(0);
                                 backend.type_text(ts, &text);
                                 backend.flush();
                             }
                             RemoteInputEvent::KeyHid { hid_usage, pressed } => {
-                                let _ = backend.key_hid(ts, hid_usage, pressed);
+                                let changed = keyboard.key(peer, hid_usage, pressed);
+                                backend.set_modifiers(keyboard.modifiers(peer));
+                                if changed {
+                                    let _ = backend.key_hid(ts, hid_usage, pressed);
+                                }
                                 backend.flush();
                             }
                         }
@@ -443,6 +529,43 @@ mod tests {
         cursor.moved_by(a);
         cursor.moved_by(b);
         assert_eq!(cursor.position_to_restore(a), None);
+    }
+
+    #[test]
+    fn first_drag_wins_until_released_or_abandoned() {
+        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let now = Instant::now();
+        let mut cursor = SharedCursor::default();
+        assert_eq!(cursor.claim(a, now), Some(vec![]));
+        cursor.button(a, 0x110, true);
+        assert_eq!(cursor.claim(b, now), None);
+        assert_eq!(cursor.claim(a, now), Some(vec![]));
+        assert_eq!(cursor.claim(b, now + DRAG_TAKEOVER), Some(vec![0x110]));
+        assert!(!cursor.button(a, 0x110, false));
+
+        cursor.button(b, 0x110, true);
+        cursor.button(b, 0x110, false);
+        assert_eq!(cursor.claim(a, now + DRAG_TAKEOVER), Some(vec![]));
+    }
+
+    #[test]
+    fn shared_keyboard_keeps_phones_apart() {
+        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let mut keyboard = SharedKeyboard::default();
+        assert!(keyboard.key(a, 0xE1, true));
+        assert!(keyboard.key(a, 0x04, true));
+        assert_eq!((keyboard.modifiers(a), keyboard.modifiers(b)), (1, 0));
+        assert!(!keyboard.key(b, 0x04, true));
+        assert!(!keyboard.key(b, 0x04, false));
+        assert!(keyboard.key(a, 0x04, false));
+        assert!(!keyboard.key(a, 0x04, false));
+        assert!(keyboard.key(a, 0xE1, false));
+        assert_eq!(keyboard.modifiers(a), 0);
+        for (usage, mask) in [(0xE0, 4), (0xE1, 1), (0xE2, 8), (0xE3, 64)] {
+            keyboard.key(a, usage, true);
+            assert_eq!((keyboard.modifiers(a), keyboard.modifiers(b)), (mask, 0));
+            keyboard.key(a, usage, false);
+        }
     }
 
     #[test]
