@@ -218,7 +218,6 @@ pub struct AnchorApp {
     match_phone_dpi: bool,
     log_search: TextFieldState,
     ext_search: TextFieldState,
-    /// Whether the Extensions page shows the community list.
     ext_browse: bool,
     active_input: ActiveInput,
     cmd_editing_id: Option<String>,

@@ -63,7 +63,6 @@ impl AnchorApp {
             joined_seg(id, label, browse == to_browse, to_browse).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.ext_browse = to_browse;
-                    // Typing goes straight into the search box.
                     window.focus(&this.focus_handle);
                     cx.notify();
                 },
@@ -176,7 +175,6 @@ impl AnchorApp {
         .into_any_element()
     }
 
-    /// The public extension list, or the switch that allows fetching it.
     fn render_community(
         &self,
         community: &CommunityState,
@@ -213,7 +211,6 @@ impl AnchorApp {
             quiet_btn("community-retry", "Try again")
                 .on_click(cx.listener(|this, _, _, _| this.core.community.refresh()))
         };
-        // Nothing to search yet.
         if community.list.is_empty() {
             return match community.errors.get("") {
                 Some(problem) => section
@@ -632,7 +629,6 @@ impl AnchorApp {
             card = card.child(err_box);
         }
 
-        // Installing, updating or removing it failed.
         if let Some(problem) = community.errors.get(&ext.id) {
             card = card.child(
                 div()

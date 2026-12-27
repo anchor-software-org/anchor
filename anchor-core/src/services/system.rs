@@ -144,7 +144,6 @@ pub enum WindowControlsMode {
     Never,
 }
 
-/// User settings, saved as `settings.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
@@ -158,7 +157,6 @@ pub struct DesktopSettings {
     pub camera_auto_load: bool,
     pub bt_auto_route_audio: bool,
     pub window_controls: WindowControlsMode,
-    /// Allow Anchor to fetch the public extension list and install from it.
     pub community_extensions: bool,
 }
 
@@ -182,8 +180,6 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
-    /// Parse `settings.json`. A missing, unknown or wrong value only affects
-    /// that one setting, which keeps its default. Returns the ignored names.
     fn from_json(text: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
         let saved: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
         let mut merged = serde_json::to_value(Self::default())?;
@@ -209,7 +205,6 @@ impl DesktopSettings {
             && matches!(self.rate_control.as_str(), "VBR" | "CBR")
     }
 
-    /// Replace the file in one step, so a crash can't leave half of it.
     fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -231,7 +226,6 @@ pub struct SystemState {
 pub struct SystemHandle {
     state_tx: watch::Sender<SystemState>,
     state_rx: watch::Receiver<SystemState>,
-    /// Where settings are saved. `None` keeps them in memory only.
     settings_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -262,9 +256,6 @@ impl SystemHandle {
         }
     }
 
-    /// Load settings from `path` and save every later change there.
-    /// A file that isn't valid JSON is kept as `settings.json.broken`, and
-    /// defaults are used.
     pub fn load_settings(&self, path: PathBuf) {
         let mut slot = self.settings_path.lock().unwrap();
         // Follow links, so saving doesn't replace a linked dotfile.

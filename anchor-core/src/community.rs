@@ -1,9 +1,4 @@
 //! Opt-in community extensions, installed from a reviewed public list.
-//!
-//! Nothing here touches the network until the user turns on
-//! [`DesktopSettings::community_extensions`](crate::DesktopSettings). The list
-//! pins one version and checksum per extension, so an author can't change what
-//! people install without another review.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,29 +17,23 @@ use crate::{ExtensionManifest, ExtensionRecord, ExtensionsHandle, SystemHandle, 
 /// Written into folders installed from the list. Folders without it belong to
 /// the user and are never replaced or removed.
 pub(crate) const MARKER: &str = ".anchor-community";
-/// The same, for folders installed with [`CommunityHandle::install_folder`].
 const LOCAL_MARKER: &str = ".anchor-local";
-/// Where problems with installing a folder are kept in [`CommunityState::errors`].
 pub const FOLDER: &str = "/folder";
 const MAX_LIST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FILES: usize = 1000;
-/// Opening the Extensions page fetches the list again if it's older than this.
 const MAX_LIST_AGE: Duration = Duration::from_secs(60 * 60);
 const DAMAGED: &str = "The package is damaged.";
 
-/// Where the list and the releases come from.
 #[derive(Clone, Debug)]
 pub struct CommunitySource {
     pub list_url: String,
-    /// Packages are at `<releases>/<repo>/releases/download/<version>/<file>`.
     pub releases_url: String,
 }
 
 impl Default for CommunitySource {
     fn default() -> Self {
-        // Debug builds can try a local copy of the list and releases.
         #[cfg(debug_assertions)]
         if let Ok(url) = std::env::var("ANCHOR_COMMUNITY_SOURCE") {
             return Self {
@@ -65,20 +54,16 @@ pub struct CommunityPackage {
     pub size: u64,
 }
 
-/// One entry in the public list.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct CommunityExtension {
     pub id: String,
     pub name: String,
     pub author: String,
     pub description: String,
-    /// GitHub `owner/name`.
     pub repo: String,
     pub version: String,
-    /// Programs the user has to install separately.
     #[serde(default)]
     pub needs: Vec<String>,
-    /// Keyed by CPU (`x86_64`, `aarch64`), or `any` for scripts.
     pub packages: BTreeMap<String, CommunityPackage>,
 }
 
@@ -105,7 +90,6 @@ impl CommunityExtension {
         id_ok && repo_ok && parse_version(&self.version).is_some()
     }
 
-    /// Whether this listing is newer than an installed version.
     pub fn updates(&self, installed: &str) -> bool {
         parse_version(&self.version) > parse_version(installed)
     }
@@ -124,7 +108,6 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
 pub struct CommunityState {
     pub enabled: bool,
     pub loading: bool,
-    /// Whether the list was fetched since community extensions were turned on.
     pub loaded: bool,
     pub list: Vec<CommunityExtension>,
     pub busy: BTreeSet<String>,
@@ -133,7 +116,6 @@ pub struct CommunityState {
 }
 
 impl CommunityState {
-    /// Extensions matching every word of `query`, with the best name matches first.
     pub fn search(&self, query: &str) -> Vec<&CommunityExtension> {
         let query = query.trim().to_lowercase();
         let mut found: Vec<_> = self
@@ -154,13 +136,11 @@ impl CommunityState {
         found.into_iter().map(|(_, _, e)| e).collect()
     }
 
-    /// The newer listed version of an extension that was installed from the list.
     pub fn update_for(&self, ext: &ExtensionRecord) -> Option<&CommunityExtension> {
         let version = ext.installed_version.as_deref()?;
         self.list.iter().find(|item| item.id == ext.id && item.updates(version))
     }
 
-    /// Start clean when turned on or off. Returns whether anything changed.
     fn switch(&mut self, enabled: bool) -> bool {
         let changed = self.enabled != enabled;
         if changed {
@@ -174,7 +154,6 @@ impl CommunityState {
     }
 }
 
-/// What went wrong: a plain message for the page, and details for the logs.
 #[derive(Debug)]
 struct Failure {
     message: String,
@@ -213,7 +192,6 @@ impl From<ureq::Error> for Failure {
 
 enum Cmd {
     Refresh,
-    /// Refresh if there isn't a recent list.
     Check,
     Install(String),
     InstallFolder(PathBuf),
@@ -248,8 +226,6 @@ impl CommunityHandle {
             cmd_tx,
             system: system.clone(),
         };
-        // The setting is the single source of truth for whether this is on.
-        // It's loaded just after this starts, which makes the first check.
         let state_tx = handle.state_tx.clone();
         let cmd_tx = handle.cmd_tx.clone();
         let mut settings = system.watch();
@@ -288,7 +264,6 @@ impl CommunityHandle {
         self.system.update_settings(|s| s.community_extensions = enabled);
     }
 
-    /// Fetch the list if there isn't a recent one.
     pub fn ensure_loaded(&self) {
         let _ = self.cmd_tx.send(Cmd::Check);
     }
@@ -301,7 +276,6 @@ impl CommunityHandle {
         self.start(id, Cmd::Install(id.into()));
     }
 
-    /// Install a copy of a folder on this computer. Works without the public list.
     pub fn install_folder(&self, folder: PathBuf) {
         self.start(FOLDER, Cmd::InstallFolder(folder));
     }
@@ -328,17 +302,14 @@ struct Worker {
     source: CommunitySource,
     state_tx: watch::Sender<CommunityState>,
     system: SystemHandle,
-    /// When the current list was fetched.
     fetched: Option<SystemTime>,
 }
 
-/// Uses the wall clock, so time spent asleep counts.
 fn is_old(fetched: Option<SystemTime>, now: SystemTime) -> bool {
     fetched.is_none_or(|at| now.duration_since(at).map_or(true, |age| age >= MAX_LIST_AGE))
 }
 
 impl Worker {
-    /// One job at a time, so installs and removals never overlap.
     async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
@@ -402,7 +373,6 @@ impl Worker {
         let enabled = self.enabled();
         self.state_tx.send_modify(|s| {
             s.loading = false;
-            // It may have been turned off while the list was downloading.
             if !enabled {
                 return;
             }
@@ -432,7 +402,6 @@ impl Worker {
         }
         let target = self.dir.join(id);
         if !target.exists() {
-            // It may have been on before it was removed by hand. New installs start off.
             self.extensions.set_enabled(id, false);
         }
         let releases = self.source.releases_url.clone();
@@ -456,7 +425,6 @@ impl Worker {
         let known = self.extensions.watch().borrow().extensions.iter().find(|e| e.id == id).cloned();
         let existing = known.map(|e| e.dir).or(target.exists().then(|| target.clone()));
         match existing {
-            // Installing the same folder again replaces the earlier copy.
             Some(dir) if dir == target && is_installed_from_folder(&dir) => {}
             Some(dir) if is_removable(&dir) => {
                 return Err(format!("{} is already installed. Remove it first.", manifest.name).into());
@@ -505,12 +473,10 @@ fn is_installed_from_folder(dir: &Path) -> bool {
     !dir.is_symlink() && dir.join(LOCAL_MARKER).is_file()
 }
 
-/// Whether Anchor made this copy, so it may delete it.
 pub(crate) fn is_removable(dir: &Path) -> bool {
     is_installed_from_list(dir) || is_installed_from_folder(dir)
 }
 
-/// The version of a folder installed from the list, or `None` for the user's own.
 pub(crate) fn installed_version(dir: &Path) -> Option<String> {
     is_installed_from_list(dir)
         .then(|| fs::read_to_string(dir.join(MARKER)).ok())
@@ -519,7 +485,6 @@ pub(crate) fn installed_version(dir: &Path) -> Option<String> {
 }
 
 fn download(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
-    // Plain HTTP is only for tests against this machine.
     let local = url.starts_with("http://127.0.0.1:");
     let agent = ureq::Agent::config_builder()
         .https_only(!local)
@@ -550,7 +515,6 @@ fn parse_list(bytes: &[u8]) -> Result<Vec<CommunityExtension>, Failure> {
     if list.schema != 1 {
         return Err("Update Anchor to see the latest extensions.".into());
     }
-    // One bad entry shouldn't hide the rest.
     let mut seen = BTreeSet::new();
     Ok(list
         .extensions
@@ -601,7 +565,6 @@ fn read_manifest(dir: &Path) -> Result<ExtensionManifest, Failure> {
     Ok(manifest)
 }
 
-/// Fill a new folder, then swap it in for `target`. On failure `target` is unchanged.
 fn place(
     target: &Path,
     fill: impl FnOnce(&Path) -> Result<(), Failure>,
@@ -632,7 +595,6 @@ fn place(
     result
 }
 
-/// Copy an extension's folder, leaving out hidden files and build output.
 fn copy_folder(from: &Path, to: &Path) -> Result<(), Failure> {
     let cannot_read = |e: io::Error| Failure::new("Anchor can't read that folder.", e);
     let (mut files, mut bytes) = (0, 0);
@@ -666,7 +628,6 @@ fn copy_folder(from: &Path, to: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Unpack a `.tar.gz`, accepting only plain files and folders inside `dest`.
 fn unpack(bytes: &[u8], dest: &Path) -> Result<(), Failure> {
     let text = |e: io::Error| Failure::new(DAMAGED, e);
     let reader = flate2::read::GzDecoder::new(bytes).take(MAX_UNPACKED_BYTES);
@@ -724,7 +685,6 @@ mod tests {
         community: CommunityHandle,
     }
 
-    /// A tiny local web server standing in for GitHub.
     fn serve() -> (String, Files, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -754,7 +714,6 @@ mod tests {
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), Default::default()));
         for (name, text) in files {
             let mut header = tar::Header::new_gnu();
-            // Written directly, so tests can use names that `tar` would refuse.
             header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
             header.set_size(text.len() as u64);
             header.set_mode(0o755);
@@ -874,7 +833,6 @@ mod tests {
         assert!(is_old(None, now));
         assert!(!is_old(ago(60), now));
         assert!(is_old(ago(2 * 60 * 60), now));
-        // The clock was set back.
         assert!(is_old(Some(now + MAX_LIST_AGE), now));
     }
 
@@ -884,7 +842,6 @@ mod tests {
         f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
         f.system.update_settings(|s| s.community_extensions = true);
         f.until(|s| s.loaded).await;
-        // Opening the page soon after doesn't fetch it again.
         f.community.ensure_loaded();
         assert_eq!(f.install().await, None);
         let lists = f.requests.lock().unwrap().iter().filter(|r| *r == "/list.json").count();
@@ -998,7 +955,6 @@ mod tests {
         f.until(|s| s.busy.is_empty()).await;
         assert!(!f.target().exists() && source.join("run.sh").exists());
 
-        // A folder the user put there is left alone.
         fs::create_dir_all(f.target()).unwrap();
         assert!(install().await.unwrap().contains("already in"));
     }

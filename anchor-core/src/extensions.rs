@@ -85,9 +85,7 @@ pub struct ExtensionRecord {
     pub ui_tree: Option<UiTree>,
     pub last_toast: Option<UiToast>,
     pub dir: PathBuf,
-    /// Set when it was installed from the community list.
     pub installed_version: Option<String>,
-    /// Whether Anchor installed it, so it can be removed from the app.
     pub removable: bool,
 }
 
@@ -502,7 +500,6 @@ async fn run_extensions_actor(
                         if let Some(ext) = managed.get_mut(&id)
                             && ext.run_id == run_id
                         {
-                            // Without a page to show, this is the only sign of what's wrong.
                             if ext.record.ui_tree.is_none() {
                                 ext.record.error = format!(
                                     "It's running, but Anchor can't read what it sends ({message})"
