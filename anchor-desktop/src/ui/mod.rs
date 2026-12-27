@@ -205,6 +205,7 @@ pub struct AnchorApp {
     focus_handle: FocusHandle,
     palette_open: bool,
     palette_index: usize,
+    palette_scroll: gpui::ScrollHandle,
     palette_query: String,
     clipboard_targets: HashSet<PeerId>,
     virtual_size_mode: VirtualSizeMode,
@@ -302,6 +303,7 @@ impl AnchorApp {
             focus_handle: cx.focus_handle(),
             palette_open: false,
             palette_index: 0,
+            palette_scroll: gpui::ScrollHandle::new(),
             palette_query: String::new(),
             clipboard_targets: HashSet::new(),
             virtual_size_mode: VirtualSizeMode::Device,
@@ -407,6 +409,7 @@ impl AnchorApp {
         if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
             self.palette_open = !self.palette_open;
             self.palette_index = 0;
+            self.palette_scroll.scroll_to_item(0);
             self.palette_query.clear();
             cx.notify();
             return;
@@ -488,12 +491,14 @@ impl AnchorApp {
             "down" => {
                 if !items.is_empty() {
                     self.palette_index = (self.palette_index + 1) % items.len();
+                    self.palette_scroll.scroll_to_item(self.palette_index);
                     cx.notify();
                 }
             }
             "up" => {
                 if !items.is_empty() {
                     self.palette_index = (self.palette_index + items.len() - 1) % items.len();
+                    self.palette_scroll.scroll_to_item(self.palette_index);
                     cx.notify();
                 }
             }
@@ -505,6 +510,7 @@ impl AnchorApp {
             "backspace" => {
                 self.palette_query.pop();
                 self.palette_index = 0;
+                self.palette_scroll.scroll_to_item(0);
                 cx.notify();
             }
             _ => {
@@ -516,6 +522,7 @@ impl AnchorApp {
                 {
                     self.palette_query.push_str(ch);
                     self.palette_index = 0;
+                    self.palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
             }
