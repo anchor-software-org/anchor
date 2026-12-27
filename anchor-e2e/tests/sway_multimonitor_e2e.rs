@@ -14,38 +14,12 @@
 use std::time::Duration;
 
 use anchor_e2e::{
-    h264::{SpsInfo, parse_access_unit},
-    phone_peer::{PhoneIdentity, TestPhonePeer},
+    h264::parse_access_unit,
+    phone_peer::{PhoneIdentity, TestPhonePeer, recv_sps_idr_with_dims},
     sway_harness::HeadlessSway,
     wayland_probe::{ProbeEvent, WaylandInputProbe},
 };
 use anchor_sdk::v2::capabilities::{input::PointerButton, screen::ScreenState};
-
-async fn recv_sps_idr_with_dims(
-    peer: &mut TestPhonePeer,
-    expected_w: u32,
-    expected_h: u32,
-    timeout: Duration,
-) -> SpsInfo {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut last_sps = None;
-    while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
-        if let Ok(au) = peer.recv_h264_frame(rem).await {
-            let parsed = parse_access_unit(&au);
-            if parsed.has_sps && parsed.has_pps && parsed.has_idr
-                && let Some(sps) = parsed.sps
-            {
-                if sps.width == expected_w && sps.height == expected_h {
-                    return sps;
-                }
-                last_sps = Some(sps);
-            }
-        }
-    }
-    panic!(
-        "timed out waiting for H.264 SPS+PPS+IDR {expected_w}x{expected_h} (last seen: {last_sps:?})"
-    );
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_multimonitor_h264_streaming() {

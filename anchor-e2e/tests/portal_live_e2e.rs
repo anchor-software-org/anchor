@@ -1,11 +1,10 @@
 //! Live XDG Desktop Portal multi-monitor smoke test (`#[ignore]` by default).
 //!
 //! Run manually inside a live GNOME or KDE Plasma Wayland session with:
-//! `CARGO_TARGET_DIR=/home/hiatus/Projects/.anchor-shared-target cargo test --test portal_live_e2e -- --ignored --nocapture`
+//! `cargo test --test portal_live_e2e -- --ignored --nocapture`
 
 use std::{
     fs,
-    path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -13,7 +12,7 @@ use std::{
 use anchor_e2e::{
     h264::parse_access_unit,
     phone_peer::{PhoneIdentity, TestPhonePeer},
-    sway_harness::ReadyInfo,
+    sway_harness::{ReadyInfo, find_anchor_binary},
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -31,11 +30,7 @@ async fn live_portal_multimonitor_smoke() {
     .unwrap();
 
     let ready_file = config_dir.path().join("ready.json");
-    let bin = std::env::var("ANCHOR_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from("/home/hiatus/Projects/.anchor-shared-target/debug/anchor")
-        });
+    let bin = find_anchor_binary();
 
     let mut child = Command::new(&bin)
         .env("ANCHOR_HEADLESS", "1")

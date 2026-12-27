@@ -85,6 +85,7 @@ impl HeadlessSway {
             .env_remove("DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
             .env_remove("I3SOCK")
+            .env("DBUS_SESSION_BUS_ADDRESS", no_session_bus(runtime_dir.path()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -222,6 +223,10 @@ impl HeadlessSway {
             .env("XDG_SESSION_TYPE", "wayland")
             .env_remove("DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                no_session_bus(self.runtime_dir.path()),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -263,7 +268,12 @@ impl Drop for HeadlessSway {
     }
 }
 
-fn find_anchor_binary() -> PathBuf {
+/// Address with no listener, so tests never reach the developer's session bus.
+fn no_session_bus(runtime_dir: &Path) -> String {
+    format!("unix:path={}/no-session-bus", runtime_dir.display())
+}
+
+pub fn find_anchor_binary() -> PathBuf {
     if let Ok(p) = std::env::var("ANCHOR_BIN") {
         let path = PathBuf::from(p);
         if path.is_file() {
@@ -276,9 +286,10 @@ fn find_anchor_binary() -> PathBuf {
             return candidate;
         }
     }
-    let shared = PathBuf::from("/home/hiatus/Projects/.anchor-shared-target/debug/anchor");
-    if shared.is_file() {
-        return shared;
+    let sibling =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../anchor-desktop/target/debug/anchor");
+    if sibling.is_file() {
+        return sibling;
     }
     panic!(
         "could not locate `anchor` binary; build anchor-desktop first or set ANCHOR_BIN / CARGO_TARGET_DIR"

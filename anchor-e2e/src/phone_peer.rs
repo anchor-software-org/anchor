@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use crate::h264::{SpsInfo, parse_access_unit};
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
     PeerEvent, PeerId, PeersHandle, SHA256_BYTES, Session, SessionEvent, SessionIdentity,
@@ -370,4 +371,31 @@ async fn wait_cap_opened(
     })
     .await
     .expect("capability opened");
+}
+
+/// Wait for a decodable keyframe (SPS + PPS + IDR) of exactly `expected_w` x `expected_h`.
+pub async fn recv_sps_idr_with_dims(
+    peer: &mut TestPhonePeer,
+    expected_w: u32,
+    expected_h: u32,
+    timeout: Duration,
+) -> SpsInfo {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_sps = None;
+    while let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) {
+        if let Ok(au) = peer.recv_h264_frame(rem).await {
+            let parsed = parse_access_unit(&au);
+            if parsed.has_sps && parsed.has_pps && parsed.has_idr
+                && let Some(sps) = parsed.sps
+            {
+                if sps.width == expected_w && sps.height == expected_h {
+                    return sps;
+                }
+                last_sps = Some(sps);
+            }
+        }
+    }
+    panic!(
+        "timed out waiting for H.264 SPS+PPS+IDR {expected_w}x{expected_h} (last seen: {last_sps:?})"
+    );
 }
