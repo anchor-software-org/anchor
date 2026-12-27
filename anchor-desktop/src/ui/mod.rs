@@ -242,6 +242,7 @@ impl AnchorApp {
         let mut themes_watch = core.themes.watch();
         let mut bluetooth_watch = core.bluetooth.watch();
         let mut extensions_watch = core.extensions.watch();
+        let mut community_watch = core.community.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms).
@@ -269,6 +270,7 @@ impl AnchorApp {
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
                     res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
                     res = extensions_watch.changed() => { if res.is_err() { break; } None },
+                    res = community_watch.changed() => { if res.is_err() { break; } None },
                 };
                 if wake_tx.send(pairing).await.is_err() {
                     break;
@@ -322,6 +324,13 @@ impl AnchorApp {
             messages_panel,
             themes_panel,
         }
+    }
+
+    fn open_global(&mut self, view: GlobalView) {
+        if view == GlobalView::Extensions {
+            self.core.community.ensure_loaded();
+        }
+        self.route = Route::Global(view);
     }
 
     fn select_peer(&mut self, peer: &PeerSnapshot, cx: &mut Context<Self>) {

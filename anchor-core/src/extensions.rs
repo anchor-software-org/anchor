@@ -39,7 +39,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-use crate::SystemHandle;
+use crate::{SystemHandle, community::installed_version};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_LINE_BYTES: usize = 512 * 1024;
@@ -53,6 +53,8 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5, 15];
 pub struct ExtensionManifest {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub version: String,
     #[serde(default)]
     pub description: String,
     /// Either a semantic icon name (e.g. `"lightbulb"`, `"bolt"`, `"sliders"`,
@@ -83,6 +85,8 @@ pub struct ExtensionRecord {
     pub ui_tree: Option<UiTree>,
     pub last_toast: Option<UiToast>,
     pub dir: PathBuf,
+    /// Set when it was installed from the community list.
+    pub installed_version: Option<String>,
 }
 
 impl ExtensionRecord {
@@ -697,6 +701,7 @@ fn rescan_extensions(
             existing.record.icon_name = icon_name;
             existing.record.icon_png = icon_png;
             existing.record.pinned = pinned;
+            existing.record.installed_version = installed_version(&ext_dir);
             existing.record.dir = ext_dir;
             continue;
         }
@@ -714,6 +719,7 @@ fn rescan_extensions(
                 stderr_tail: Vec::new(),
                 ui_tree: None,
                 last_toast: None,
+                installed_version: installed_version(&ext_dir),
                 dir: ext_dir.clone(),
             },
             manifest,
@@ -1294,6 +1300,7 @@ mod tests {
         let bad_id = ExtensionManifest {
             id: "org.anchor.fake".into(),
             name: "Fake".into(),
+            version: String::new(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],
@@ -1304,6 +1311,7 @@ mod tests {
         let bad_cap = ExtensionManifest {
             id: "com.example.ok".into(),
             name: "OK".into(),
+            version: String::new(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],

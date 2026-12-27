@@ -7,6 +7,7 @@ pub mod bluetooth;
 pub mod capabilities;
 pub mod clipboard;
 pub mod display;
+pub mod community;
 pub mod extensions;
 pub mod files;
 pub mod input;
@@ -35,6 +36,9 @@ pub use display::{
     CaptureMetrics, DisplayError, DisplayHandle, DisplayMode, DisplaySession, DisplaySessionState,
     DisplayState, DisplayStreamEvent, OutputBackend, OutputInfo, PeerDisplayInfo,
     VirtualOutputBackend,
+};
+pub use community::{
+    CommunityExtension, CommunityHandle, CommunityPackage, CommunitySource, CommunityState,
 };
 pub use extensions::{
     ExtensionManifest, ExtensionRecord, ExtensionsHandle, ExtensionsState, validate_manifest,
@@ -70,6 +74,7 @@ pub struct AnchorCore {
     pub themes: ThemesHandle,
     pub bluetooth: BluetoothHandle,
     pub extensions: ExtensionsHandle,
+    pub community: CommunityHandle,
     pub system: SystemHandle,
 }
 
@@ -263,11 +268,26 @@ impl AnchorCore {
         let themes = ThemesHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
         let system = SystemHandle::new(environment);
-        let extensions = match extensions_paths {
+        let (extensions, community) = match extensions_paths {
             Some((dir, enabled_path)) => {
-                ExtensionsHandle::spawn(peers.clone(), system.clone(), dir, enabled_path)
+                let extensions = ExtensionsHandle::spawn(
+                    peers.clone(),
+                    system.clone(),
+                    dir.clone(),
+                    enabled_path,
+                );
+                let community = CommunityHandle::spawn(
+                    system.clone(),
+                    extensions.clone(),
+                    dir,
+                    CommunitySource::default(),
+                );
+                (extensions, community)
             }
-            None => ExtensionsHandle::disabled(),
+            None => (
+                ExtensionsHandle::disabled(),
+                CommunityHandle::disabled(system.clone()),
+            ),
         };
         providers.spawn(peers.clone(), system.clone());
 
@@ -414,6 +434,7 @@ impl AnchorCore {
             themes,
             bluetooth,
             extensions,
+            community,
             system,
         }
     }

@@ -1,7 +1,7 @@
 //! Local Extensions management view and native GPUI renderer for
 //! `org.anchor.ui@1` declarative UI trees.
 
-use anchor_core::ExtensionRecord;
+use anchor_core::{CommunityExtension, CommunityState, ExtensionRecord};
 use anchor_sdk::ui::{
     ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiTone,
 };
@@ -13,7 +13,7 @@ use gpui::{
 use super::{
     AnchorApp, icons,
     theme::{self, spx as px},
-    widgets::{empty_state, primary_btn, quiet_btn},
+    widgets::{empty_state, primary_btn, quiet_btn, section_subhead},
 };
 
 fn tone_color(tone: i32) -> Rgba {
@@ -42,7 +42,7 @@ fn status_label_and_color(status: ExtensionStatus, enabled: bool) -> (&'static s
 impl AnchorApp {
     pub(super) fn render_extensions_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.core.extensions.watch().borrow().clone();
-        let dir_str = state.extensions_dir.display().to_string();
+        let community = self.core.community.state();
 
         let header = div()
             .pb(px(10.0))
@@ -60,9 +60,8 @@ impl AnchorApp {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(empty_state(format!(
-                    "No extensions found in {dir_str}. Add a folder containing manifest.json and click Rescan."
-                )))
+                .child(empty_state("No extensions installed."))
+                .child(self.render_community(&community, &state.extensions, cx))
                 .into_any_element();
         }
 
@@ -78,6 +77,157 @@ impl AnchorApp {
                     .enumerate()
                     .map(|(idx, ext)| self.render_extension_card(idx, ext, cx)),
             )
+            .child(self.render_community(&community, &state.extensions, cx))
+            .into_any_element()
+    }
+
+    /// The public extension list, or the switch that allows fetching it.
+    fn render_community(
+        &self,
+        community: &CommunityState,
+        installed: &[ExtensionRecord],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let note = |text: String| {
+            div()
+                .text_size(px(12.0))
+                .text_color(theme::rock_highlight())
+                .child(text)
+        };
+        let section = div()
+            .pt(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+        if !community.enabled {
+            return section
+                .child(section_subhead("Community extensions"))
+                .child(note(
+                    "Extensions made by other people. They run as programs with full access to your account, so only install ones you trust. Anchor only contacts GitHub for them while this is on.".into(),
+                ))
+                .child(
+                    div().flex().child(
+                        primary_btn("community-on", "Turn on community extensions").on_click(
+                            cx.listener(|this, _, _, _| this.core.community.set_enabled(true)),
+                        ),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        section
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_subhead("Community extensions"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(quiet_btn("community-refresh", "Refresh").on_click(
+                                cx.listener(|this, _, _, _| this.core.community.refresh()),
+                            ))
+                            .child(quiet_btn("community-off", "Turn off").on_click(
+                                cx.listener(|this, _, _, _| this.core.community.set_enabled(false)),
+                            )),
+                    ),
+            )
+            .children(community.errors.get("").map(|err| {
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::danger())
+                    .child(format!("Can't load the list: {err}"))
+            }))
+            .when(community.loading && community.list.is_empty(), |el| {
+                el.child(note("Loading…".into()))
+            })
+            .when(
+                community.loaded && community.list.is_empty() && community.errors.is_empty(),
+                |el| el.child(note("No extensions are listed yet.".into())),
+            )
+            .children(community.list.iter().map(|item| {
+                let current = installed.iter().find(|e| e.id == item.id);
+                self.render_community_row(item, current, community, cx)
+            }))
+            .into_any_element()
+    }
+
+    fn render_community_row(
+        &self,
+        item: &CommunityExtension,
+        current: Option<&ExtensionRecord>,
+        community: &CommunityState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let status = |text: &str| {
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(theme::rock_highlight())
+                .child(text.to_string())
+                .into_any_element()
+        };
+        let action = match current.map(|e| e.installed_version.as_deref()) {
+            _ if community.busy.contains(&item.id) => status("Working…"),
+            Some(None) => status("Using your own copy"),
+            Some(Some(version)) if !item.updates(version) => status("Installed"),
+            other => {
+                let id = item.id.clone();
+                primary_btn(
+                    SharedString::from(format!("community-install-{id}")),
+                    if other.is_some() { "Update" } else { "Install" },
+                )
+                .on_click(cx.listener(move |this, _, _, _| this.core.community.install(&id)))
+                .into_any_element()
+            }
+        };
+        let mut details = format!("{} · by {} · github.com/{}", item.version, item.author, item.repo);
+        if !item.needs.is_empty() {
+            details.push_str(&format!(" · needs {}", item.needs.join(", ")));
+        }
+        div()
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(theme::border())
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(theme::splash())
+                            .child(item.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::rock_highlight())
+                            .child(item.description.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme::rock())
+                            .child(details),
+                    )
+                    .children(community.errors.get(&item.id).map(|err| {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme::danger())
+                            .child(err.clone())
+                    })),
+            )
+            .child(action)
             .into_any_element()
     }
 
@@ -131,6 +281,7 @@ impl AnchorApp {
         let id_toggle = ext.id.clone();
         let id_pin = ext.id.clone();
         let id_restart = ext.id.clone();
+        let id_remove = ext.id.clone();
         let enabled = ext.enabled;
         let pinned = ext.pinned;
 
@@ -228,6 +379,19 @@ impl AnchorApp {
                                     .on_click(cx.listener(
                                         move |this, _, _, _| {
                                             this.core.extensions.restart(id_restart.clone());
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(ext.installed_version.is_some(), |el| {
+                                el.child(
+                                    quiet_btn(
+                                        SharedString::from(format!("ext-remove-{idx}")),
+                                        "Remove",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.community.remove(&id_remove);
                                         },
                                     )),
                                 )

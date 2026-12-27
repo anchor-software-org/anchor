@@ -159,6 +159,12 @@ fn main() {
         )
         .expect("start AnchorCore")
     };
+    if !core.system.load_settings(config_dir.join("settings.json")) {
+        // Before settings.json, only this one setting was saved, in its own file.
+        let auto_load = std::fs::read_to_string(config_dir.join("camera_auto_load"))
+            .is_ok_and(|v| v.trim() == "true");
+        core.system.update_settings(|s| s.camera_auto_load = auto_load);
+    }
 
     // Load persisted Bluetooth peer bindings and auto-save on change, plus
     // periodically refresh BlueZ + PipeWire HFP/A2DP call audio state.
@@ -346,7 +352,7 @@ fn main() {
     // Start display streaming + virtual input using the backends selected by PlatformPlan.
     display_stream::spawn(core.clone(), rt_handle.clone(), capture_factory);
     wl_input::spawn(core.clone(), rt_handle.clone(), input_factory);
-    v4l_camera::spawn(core.clone(), rt_handle.clone(), &config_dir);
+    v4l_camera::spawn(core.clone(), rt_handle.clone());
     pw_audio::spawn(core.clone(), rt_handle.clone());
     mpris_media::spawn(core.clone(), rt_handle.clone());
 

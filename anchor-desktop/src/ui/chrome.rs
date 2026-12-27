@@ -90,7 +90,7 @@ impl AnchorApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PaletteAction::OpenGlobal(view) => self.route = Route::Global(view),
+            PaletteAction::OpenGlobal(view) => self.open_global(view),
             PaletteAction::SelectPeer(id) => {
                 if let Some(peer) = peers.iter().find(|p| p.id == id) {
                     self.select_peer(peer, cx);
@@ -386,7 +386,7 @@ impl AnchorApp {
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::splash()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.route = Route::Global(view);
+                                        this.open_global(view);
                                         cx.notify();
                                     }))
                                     .child(icons::icon_el(view.icon_path(), 13.5, fg))
