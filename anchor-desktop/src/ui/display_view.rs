@@ -815,17 +815,16 @@ impl AnchorApp {
                 .unwrap_or_else(|| format!("{:02x}{:02x}", pid.0[0], pid.0[1]))
         };
 
-        let sessions: Vec<_> = dstate
-            .sessions
-            .iter()
-            .filter(|s| fixed_peer.is_none_or(|pid| s.peer == pid))
-            .cloned()
+        let viewers: Vec<_> = dstate
+            .viewers()
+            .into_iter()
+            .filter(|v| fixed_peer.is_none_or(|pid| v.peer == pid))
             .collect();
 
-        // Any session whose output isn't listed yet (e.g., still starting up)
-        let extra_sessions: Vec<_> = sessions
+        // Anyone on an output that isn't listed yet (e.g., still starting up)
+        let extra_viewers: Vec<_> = viewers
             .iter()
-            .filter(|s| !dstate.outputs.iter().any(|o| o.id == s.output))
+            .filter(|v| !dstate.outputs.iter().any(|o| o.id == v.output))
             .cloned()
             .collect();
 
@@ -837,23 +836,23 @@ impl AnchorApp {
                     .gap(px(8.0))
                     .children(dstate.outputs.iter().map(|o| {
                         let oid = o.id.clone();
-                        let active_sess = sessions.iter().find(|s| s.output == o.id).cloned();
-                        let is_live = active_sess
+                        let watching: Vec<_> =
+                            viewers.iter().filter(|v| v.output == o.id).cloned().collect();
+                        let is_live =
+                            watching.iter().any(|v| v.state == DisplaySessionState::Live);
+                        let target_watching = target_peer
                             .as_ref()
-                            .is_some_and(|s| s.state == DisplaySessionState::Live);
-                        let meta = match &active_sess {
-                            Some(s) => format!(
-                                "{}×{} · {} → {}",
-                                o.width,
-                                o.height,
-                                if is_live {
-                                    "Live".to_string()
-                                } else {
-                                    display_state_label(&s.state)
-                                },
-                                peer_name(s.peer)
-                            ),
-                            None => format!(
+                            .is_some_and(|(pid, _)| watching.iter().any(|v| v.peer == *pid));
+                        let who = watching
+                            .iter()
+                            .map(|v| {
+                                format!("{} → {}", display_state_label(&v.state), peer_name(v.peer))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let meta = match watching.len() {
+                            1.. => format!("{}×{} · {who}", o.width, o.height),
+                            0 => format!(
                                 "{}×{} @ {} Hz{}",
                                 o.width,
                                 o.height,
@@ -909,22 +908,25 @@ impl AnchorApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .when_some(active_sess.as_ref(), |el, s| {
-                                        let sid = s.id;
-                                        el.child(
-                                            quiet_btn(
-                                                SharedString::from(format!("disp-stop-{}", sid.0)),
-                                                "Stop",
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, _| {
-                                                let d = this.core.display.clone();
-                                                this.rt.spawn(async move {
-                                                    let _ = d.stop_session(sid).await;
-                                                });
-                                            })),
+                                    .children(watching.iter().enumerate().map(|(n, v)| {
+                                        let pid = v.peer;
+                                        let label = if watching.len() > 1 {
+                                            format!("Stop {}", peer_name(pid))
+                                        } else {
+                                            "Stop".to_string()
+                                        };
+                                        quiet_btn(
+                                            SharedString::from(format!("disp-stop-{}-{n}", o.name)),
+                                            &label,
                                         )
-                                    })
-                                    .when(active_sess.is_none(), |el| {
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let d = this.core.display.clone();
+                                            this.rt.spawn(async move {
+                                                let _ = d.stop_viewer(pid).await;
+                                            });
+                                        }))
+                                    }))
+                                    .when(!target_watching, |el| {
                                         el.when_some(target_peer.clone(), |el, (pid, pname)| {
                                             let out_for_mir = oid.clone();
                                             let btn_label = if o.is_virtual {
@@ -983,8 +985,8 @@ impl AnchorApp {
                                     }),
                             )
                     }))
-                    .children(extra_sessions.into_iter().map(|s| {
-                        let sid = s.id;
+                    .children(extra_viewers.into_iter().map(|s| {
+                        let pid = s.peer;
                         div()
                             .px(px(12.0))
                             .py(px(10.0))
@@ -1021,13 +1023,16 @@ impl AnchorApp {
                             )
                             .child(
                                 quiet_btn(
-                                    SharedString::from(format!("disp-stop-extra-{}", sid.0)),
+                                    SharedString::from(format!(
+                                        "disp-stop-extra-{:02x?}",
+                                        &pid.0[..4]
+                                    )),
                                     "Stop",
                                 )
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     let d = this.core.display.clone();
                                     this.rt.spawn(async move {
-                                        let _ = d.stop_session(sid).await;
+                                        let _ = d.stop_viewer(pid).await;
                                     });
                                 })),
                             )
@@ -1046,7 +1051,7 @@ impl AnchorApp {
         let virtual_supported = sys_env.virtual_displays.is_usable();
         let cfg = self.resolve_virtual_config(fixed_peer, &dstate);
         let active_outputs: Vec<(String, bool)> = dstate
-            .sessions
+            .viewers()
             .iter()
             .filter(|s| fixed_peer.is_none_or(|pid| s.peer == pid))
             .map(|s| (s.output.0.clone(), s.state == DisplaySessionState::Live))

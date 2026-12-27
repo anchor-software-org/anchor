@@ -77,8 +77,6 @@ pub struct WaylandInput {
     /// True only when `virtual_pointer` is constrained to the streamed output.
     pointer_is_output_bound: bool,
     virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
-    /// XKB mask of the modifier keys currently held through `key_hid`.
-    held_modifiers: u32,
     char_to_keycode: HashMap<char, (u32, bool)>,
     outputs: HashMap<u32, OutputInfo>,
     /// Last topology published by the capture worker. It supplies output
@@ -163,20 +161,10 @@ fn refreshed_stream_output<'a>(
     outputs: &'a HashMap<u32, OutputInfo>,
     current_name: &str,
 ) -> Option<&'a OutputInfo> {
-    outputs
-        .values()
-        .find(|output| output.name == current_name)
-        .or_else(|| outputs.iter().min_by_key(|(index, _)| *index).map(|(_, output)| output))
-}
-
-/// Mapped Sideboat input is valid only for the display currently being
-/// streamed. A stale SwiftUI update must never move a pointer on another
-/// display after the user changes the stream selection.
-fn mapped_absolute_target_is_current(
-    active_output_name: &str,
-    requested_output_name: &str,
-) -> bool {
-    !active_output_name.is_empty() && active_output_name == requested_output_name
+    if current_name.is_empty() {
+        return None;
+    }
+    outputs.values().find(|output| output.name == current_name)
 }
 
 /// Merge a capture-worker topology into the input connection's output view.
@@ -545,7 +533,6 @@ impl WaylandInput {
             output_virtual_pointers,
             pointer_is_output_bound: false,
             virtual_keyboard,
-            held_modifiers: 0,
             char_to_keycode,
             outputs: initial_outputs,
             reported_outputs: None,
@@ -644,6 +631,23 @@ impl InputBackend for WaylandInput {
         );
     }
 
+    fn select_pointer_for_output(&mut self, output_name: &str) -> bool {
+        self.refresh_live_output_layout();
+        let Some(pointer) = self.output_virtual_pointers.get(output_name).cloned() else {
+            return false;
+        };
+        if let Some(output) = self.outputs.values().find(|o| o.name == output_name).cloned() {
+            self.stream_output_name = output.name;
+            self.stream_output_x = output.x;
+            self.stream_output_y = output.y;
+            self.stream_output_w = output.width;
+            self.stream_output_h = output.height;
+        }
+        self.virtual_pointer = pointer;
+        self.pointer_is_output_bound = true;
+        true
+    }
+
     fn pointer_motion(&mut self, time: u32, dx: f64, dy: f64) {
         self.virtual_pointer.motion(time, dx, dy);
         self.virtual_pointer.frame();
@@ -718,18 +722,11 @@ impl InputBackend for WaylandInput {
     ) {
         self.refresh_live_output_layout();
         let Some(output_name) = output_name else {
-            self.pointer_motion_absolute(time, x_norm, y_norm);
+            log::warn!("Input: rejecting untargeted absolute motion");
             return;
         };
-        if !mapped_absolute_target_is_current(&self.stream_output_name, output_name) {
-            log::warn!(
-                "Input: rejecting stale mapped motion for '{}' while streaming '{}'",
-                output_name,
-                self.stream_output_name
-            );
-            return;
-        }
-        let Some(output) = self.outputs.values().find(|output| output.name == output_name) else {
+        let Some(output) = self.outputs.values().find(|output| output.name == output_name).cloned()
+        else {
             log::warn!("Input: rejecting absolute motion for missing output '{output_name}'");
             return;
         };
@@ -752,9 +749,12 @@ impl InputBackend for WaylandInput {
         );
         // A stroke is sent as a targeted absolute motion followed by button
         // transitions. Keep the selected output's virtual pointer active so
-        // those transitions use the same Wayland device as the motion. Using
-        // `pointer` only here would move one output-bound pointer and press
-        // whichever pointer was selected by an earlier stream update.
+        // those transitions use the same Wayland device as the motion.
+        self.stream_output_name = output.name;
+        self.stream_output_x = output.x;
+        self.stream_output_y = output.y;
+        self.stream_output_w = output.width;
+        self.stream_output_h = output.height;
         self.virtual_pointer = pointer;
         self.pointer_is_output_bound = true;
         self.virtual_pointer.motion_absolute(time, x, y, output.width, output.height);
@@ -867,14 +867,14 @@ impl InputBackend for WaylandInput {
             return false;
         };
         vk.key(time, keycode, u32::from(pressed));
-        // Compositors do not derive modifiers from virtual keyboard keys, so
-        // without this Ctrl+C from a phone reaches apps as a plain "c".
-        let modifiers = update_modifiers(self.held_modifiers, keycode, pressed);
-        if modifiers != self.held_modifiers {
-            self.held_modifiers = modifiers;
-            vk.modifiers(modifiers, 0, 0, 0);
-        }
         true
+    }
+
+    fn set_modifiers(&mut self, mask: u32) {
+        // Compositors do not derive modifiers from virtual keyboard keys.
+        if let Some(vk) = &self.virtual_keyboard {
+            vk.modifiers(mask, 0, 0, 0);
+        }
     }
 
     fn flush(&mut self) {
@@ -886,7 +886,10 @@ impl InputBackend for WaylandInput {
 
 impl Drop for WaylandInput {
     fn drop(&mut self) {
-        self.virtual_pointer.destroy();
+        self.generic_virtual_pointer.destroy();
+        for pointer in self.output_virtual_pointers.values() {
+            pointer.destroy();
+        }
         if let Some(vk) = &self.virtual_keyboard {
             vk.destroy();
         }
@@ -1024,19 +1027,6 @@ fn modifier_to_xkb_mask(name: &str) -> u32 {
         "super" => 64, // XKB_MOD_NAME_LOGO (Mod4)
         _ => 0,
     }
-}
-
-/// Apply an evdev key press or release to a held XKB modifier mask.
-fn update_modifiers(held: u32, keycode: u32, pressed: bool) -> u32 {
-    let name = match keycode {
-        29 => "ctrl",
-        42 => "shift",
-        56 => "alt",
-        125 => "super",
-        _ => return held,
-    };
-    let mask = modifier_to_xkb_mask(name);
-    if pressed { held | mask } else { held & !mask }
 }
 
 // -- Wayland dispatch --
@@ -1263,35 +1253,16 @@ mod coordinate_tests {
     }
 
     #[test]
-    fn hid_modifier_keys_update_the_xkb_mask() {
-        for (usage, mask) in [(0xe0, 4), (0xe1, 1), (0xe2, 8), (0xe3, 64)] {
-            let keycode = hid_usage_to_evdev(usage).unwrap();
-            assert_eq!(update_modifiers(0, keycode, true), mask);
-            assert_eq!(update_modifiers(mask, keycode, false), 0);
-        }
-        // Ctrl+Shift+C: the letter changes nothing, and each release is separate.
-        let held = update_modifiers(update_modifiers(0, 29, true), 42, true);
-        assert_eq!(update_modifiers(held, 46, true), 5);
-        assert_eq!(update_modifiers(held, 42, false), 4);
-    }
-
-    #[test]
-    fn topology_refresh_preserves_name_or_uses_published_first_output() {
+    fn topology_refresh_preserves_name_and_never_falls_back_to_first_output() {
         let outputs = HashMap::from([
             (1, OutputInfo { name: "alpha".into(), ..output(100, 0, 800, 600) }),
             (0, OutputInfo { name: "zeta".into(), ..output(0, 0, 100, 100) }),
         ]);
 
         assert_eq!(refreshed_stream_output(&outputs, "alpha").unwrap().name, "alpha");
-        assert_eq!(refreshed_stream_output(&outputs, "deleted").unwrap().name, "zeta");
+        assert!(refreshed_stream_output(&outputs, "deleted").is_none());
+        assert!(refreshed_stream_output(&outputs, "").is_none());
         assert!(refreshed_stream_output(&HashMap::new(), "deleted").is_none());
-    }
-
-    #[test]
-    fn mapped_absolute_input_cannot_override_the_active_stream_output() {
-        assert!(mapped_absolute_target_is_current("HEADLESS-5", "HEADLESS-5"));
-        assert!(!mapped_absolute_target_is_current("HEADLESS-5", "DP-1"));
-        assert!(!mapped_absolute_target_is_current("", "HEADLESS-5"));
     }
 
     #[test]
@@ -2045,9 +2016,9 @@ mod coordinate_tests {
         // --- output selection / origin / stale-target ------------------
 
         /// Name lookup resolves to an output with that exact name; a miss
-        /// falls back to the lowest-keyed entry, never to a size match.
+        /// returns `None` rather than falling back to another monitor.
         #[test]
-        fn prop_refresh_keeps_name_or_deterministic_fallback(
+        fn prop_refresh_keeps_name_and_never_falls_back(
             outputs in arb_output_map(),
             index in any::<usize>(),
             query in arb_name(),
@@ -2064,13 +2035,7 @@ mod coordinate_tests {
                     query.as_str()
                 );
             } else {
-                let expected =
-                    outputs.iter().min_by_key(|(k, _)| *k).map(|(_, o)| o.name.clone());
-                match (&expected, refreshed_stream_output(&outputs, &query)) {
-                    (Some(expected), Some(found)) => prop_assert_eq!(&found.name, expected),
-                    (None, None) => {}
-                    _ => prop_assert!(false, "fallback mismatch"),
-                }
+                prop_assert!(refreshed_stream_output(&outputs, &query).is_none());
             }
         }
 
@@ -2092,18 +2057,6 @@ mod coordinate_tests {
             } else {
                 prop_assert_eq!((x, y), (0, 0));
             }
-        }
-
-        /// Mapped input is accepted only for the exact, non-empty active name.
-        #[test]
-        fn prop_stale_target_rejected_unless_exact_nonempty_match(
-            active in ".*",
-            requested in ".*",
-        ) {
-            prop_assert_eq!(
-                mapped_absolute_target_is_current(&active, &requested),
-                !active.is_empty() && active == requested
-            );
         }
 
         // --- end-to-end targeting --------------------------------------

@@ -84,6 +84,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
             match ev {
                 DisplayStreamEvent::Start {
                     peer,
+                    stream_id,
                     output_name,
                     session,
                     cap_session_id,
@@ -103,6 +104,8 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                             .to_string();
                         core.system
                             .push_log(format!("screen capture unavailable: {reason}"));
+                        core.display
+                            .report_stream_failed(peer, stream_id, output_name, reason);
                         continue;
                     };
                     let (ctrl_tx, ctrl_rx) = mpsc::channel();
@@ -116,6 +119,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                         .spawn(move || {
                             run_capture_and_stream(
                                 peer,
+                                stream_id,
                                 display,
                                 system,
                                 rt_clone,
@@ -144,9 +148,38 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
     });
 }
 
+/// Frame number to start a stream at. A phone keeps one flow across streams and
+/// drops frames numbered below the last it showed, so restarting at zero leaves
+/// it blank until the new stream outlasts the old one. Milliseconds since the
+/// first stream always run ahead of the frame count (at most 120 per second).
+fn first_sequence() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// The output being captured is gone. Offer the ones still visible, except for
+/// portal streams: those end when the user stops sharing, so do not move on.
+fn report_missing_output(
+    display: &anchor_core::DisplayHandle,
+    peer: PeerId,
+    stream_id: u64,
+    output_name: String,
+    reason: String,
+    visible: &[crate::anchorwayland::capture_backend::OutputInfo],
+) {
+    let is_portal = |n: &str| n.starts_with("PORTAL-") || n.starts_with("VIRTUAL-");
+    if is_portal(&output_name) || visible.iter().any(|o| is_portal(&o.name)) {
+        display.report_stream_failed(peer, stream_id, output_name, reason);
+        return;
+    }
+    let remaining = visible.iter().map(|o| o.name.clone()).collect();
+    display.report_output_vanished(peer, stream_id, output_name, reason, remaining);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_capture_and_stream(
     peer: PeerId,
+    stream_id: u64,
     display: anchor_core::DisplayHandle,
     system: anchor_core::SystemHandle,
     rt: TokioHandle,
@@ -165,19 +198,49 @@ fn run_capture_and_stream(
                 env.screen_capture = CapabilityStatus::unavailable(err.clone());
             });
         }
+        display.report_stream_failed(peer, stream_id, output_name, err);
         return;
     }
 
-    let outputs = backend.get_outputs();
-    let out_idx = outputs
-        .iter()
-        .position(|o| o.name == output_name)
-        .unwrap_or(0);
-    let Some(target_out) = outputs.get(out_idx).cloned() else {
-        system.push_log("screen capture: no Wayland outputs available");
+    // Resolve target output by exact name, with bounded refresh retries for
+    // newly-created virtual outputs whose wl_output global arrives slightly after IPC.
+    let mut outputs = backend.get_outputs();
+    let mut resolved = outputs.iter().position(|o| o.name == output_name);
+    if resolved.is_none() {
+        for _ in 0..5 {
+            thread::sleep(Duration::from_millis(30));
+            backend.refresh_outputs();
+            outputs = backend.get_outputs();
+            resolved = outputs.iter().position(|o| o.name == output_name);
+            if resolved.is_some() {
+                break;
+            }
+        }
+    }
+    // Single-stream initial XDG Portal grant: before the first portal prompt,
+    // DisplayHandle may hold a wl_output name (e.g. DP-1) while the portal
+    // grants a single `PORTAL-<node_id>` / `VIRTUAL-<node_id>` stream.
+    if resolved.is_none()
+        && outputs.len() == 1
+        && (outputs[0].name.starts_with("PORTAL-") || outputs[0].name.starts_with("VIRTUAL-"))
+        && !output_name.starts_with("PORTAL-")
+        && !output_name.starts_with("VIRTUAL-")
+    {
+        resolved = Some(0);
+    }
+
+    let Some(mut out_idx) = resolved else {
+        let reason = if outputs.is_empty() {
+            "no capture outputs available".to_string()
+        } else {
+            format!("requested output '{output_name}' not found")
+        };
+        system.push_log(format!("screen capture: {reason}"));
+        report_missing_output(&display, peer, stream_id, output_name, reason, &outputs);
         backend.shutdown();
         return;
     };
+    let target_out = outputs[out_idx].clone();
 
     system.push_log(format!(
         "streaming {} ({}x{}) over QUIC datagrams (flow={flow_id})",
@@ -191,7 +254,7 @@ fn run_capture_and_stream(
     let mut encoder: Option<VaapiEncoder> = None;
     let mut enc_dims = (0u32, 0u32);
     let mut cpu_fallback = false;
-    let mut seq = 0u64;
+    let mut seq = first_sequence();
     let started = Instant::now();
     let sys_settings = system.state().settings;
     let target_fps = sys_settings.encode_fps.clamp(15, 120);
@@ -220,6 +283,7 @@ fn run_capture_and_stream(
     let mut prev_send_instant: Option<Instant> = None;
     let mut stats_ifi_max_us = 0u64;
     let mut prev_quic = session.quic_stats();
+    let mut consecutive_capture_errs = 0u32;
 
     while running {
         while let Ok(msg) = ctrl_rx.try_recv() {
@@ -233,10 +297,45 @@ fn run_capture_and_stream(
         }
         let loop_start = Instant::now();
         let frame = match backend.capture_frame(out_idx) {
-            Ok(f) => f,
+            Ok(f) => {
+                consecutive_capture_errs = 0;
+                f
+            }
             Err(err) => {
                 stats_capture_errs += 1;
-                system.push_log(format!("screencopy error: {err}"));
+                consecutive_capture_errs += 1;
+                system.push_log(format!("screencopy error on {}: {err}", target_out.name));
+                backend.refresh_outputs();
+                let refreshed = backend.get_outputs();
+                if let Some(new_idx) = refreshed.iter().position(|o| o.name == target_out.name) {
+                    out_idx = new_idx;
+                } else {
+                    let reason = format!("output '{}' vanished: {err}", target_out.name);
+                    system.push_log(format!("screen capture stopped: {reason}"));
+                    report_missing_output(
+                        &display,
+                        peer,
+                        stream_id,
+                        target_out.name.clone(),
+                        reason,
+                        &refreshed,
+                    );
+                    break;
+                }
+                if consecutive_capture_errs >= 10 {
+                    let reason = format!(
+                        "capture failed {} consecutive times on '{}': {err}",
+                        consecutive_capture_errs, target_out.name
+                    );
+                    system.push_log(format!("screen capture stopped: {reason}"));
+                    display.report_stream_failed(
+                        peer,
+                        stream_id,
+                        target_out.name.clone(),
+                        reason,
+                    );
+                    break;
+                }
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
@@ -384,8 +483,9 @@ fn run_capture_and_stream(
                             let avg_frame_ms =
                                 ((stats_total_us / stats_frames as u64) / 1000) as u32;
                             let frame_size_bytes = (stats_bytes / stats_frames as u64) as u32;
-                            display.update_metrics(
+                            display.update_metrics_for_stream(
                                 peer,
+                                stream_id,
                                 Some(anchor_core::CaptureMetrics {
                                     fps,
                                     avg_frame_ms,
@@ -462,7 +562,7 @@ fn run_capture_and_stream(
         }
     }
 
-    display.update_metrics(peer, None);
+    display.update_metrics_for_stream(peer, stream_id, None);
     backend.shutdown();
     system.push_log(format!("stopped streaming {}", target_out.name));
 }

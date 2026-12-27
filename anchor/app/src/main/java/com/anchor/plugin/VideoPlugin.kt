@@ -64,19 +64,18 @@ class VideoPlugin(
     private var consecutiveInitFailures = 0
     private var initGivenUp = false
 
-    private val _isReceiving = MutableStateFlow(false)
-    val isReceiving = _isReceiving.asStateFlow()
+    private val streamState = StreamState()
+    val isReceiving = streamState.isReceiving
 
     private val _fps = MutableStateFlow(0)
     val fps = _fps.asStateFlow()
 
     /** Current stream state reported by desktop: idle, starting, streaming, switching, stopping, error */
-    private val _streamStatus = MutableStateFlow("idle")
-    val streamStatus = _streamStatus.asStateFlow()
+    val streamStatus = streamState.status
 
     // The datagram and incoming stream readers can wait across start/stop.
     // Check the state after empty polls instead of restarting either reader.
-    internal val pollingBackoffActive: () -> Boolean = { _streamStatus.value == "streaming" }
+    internal val pollingBackoffActive: () -> Boolean = { streamStatus.value == "streaming" }
 
     private val _streamError = MutableStateFlow<String?>(null)
     val streamError = _streamError.asStateFlow()
@@ -84,6 +83,7 @@ class VideoPlugin(
     data class Display(val id: Int, val name: String, val width: Int, val height: Int)
     private val _availableDisplays = MutableStateFlow<List<Display>>(emptyList())
     val availableDisplays = _availableDisplays.asStateFlow()
+    private val displayPicker = DisplayPicker()
     private val _selectedDisplayIndex = MutableStateFlow(0)
     val selectedDisplayIndex = _selectedDisplayIndex.asStateFlow()
 
@@ -237,17 +237,17 @@ class VideoPlugin(
     fun startStreaming() {
         Log.i(TAG, "start → desktop")
         _streamError.value = null
-        _streamStatus.value = "starting"
+        streamState.set("starting")
         startConfirmationJob?.cancel()
         startConfirmationJob = sdkScope?.launch {
             delay(START_CONFIRMATION_TIMEOUT_MS)
-            if (_streamStatus.value == "starting") {
+            if (streamStatus.value == "starting") {
                 Log.w(TAG, "Desktop did not confirm stream start within ${START_CONFIRMATION_TIMEOUT_MS}ms")
                 _streamError.value = "Desktop did not confirm the stream"
-                _streamStatus.value = "error"
+                streamState.set("error")
             }
         }
-        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart())) {
+        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart(outputId = displayPicker.selectedName))) {
             return
         }
         broker.send(
@@ -266,7 +266,7 @@ class VideoPlugin(
         startConfirmationJob?.cancel()
         if (sendSdk(ScreenProtocol.STOP_TYPE_URL, ScreenProtocol.encodeStop())) {
             _streamError.value = null
-            _streamStatus.value = "stopping"
+            streamState.set("stopping")
             return
         }
         broker.send(
@@ -287,9 +287,9 @@ class VideoPlugin(
         // Reflect the tap immediately so the UI highlights the chosen screen
         // even when not streaming. The desktop remains authoritative and will
         // confirm/correct via stream_status (selected_index) once it responds.
-        val max = (_availableDisplays.value.size - 1).coerceAtLeast(0)
-        _selectedDisplayIndex.value = index.coerceIn(0, max)
-        if (sendSdk(ScreenProtocol.SELECT_OUTPUT_TYPE_URL, ScreenProtocol.encodeSelectOutput(index.toString()))) return
+        val name = displayPicker.pick(index) ?: return
+        _selectedDisplayIndex.value = displayPicker.selectedIndex
+        if (sendSdk(ScreenProtocol.SELECT_OUTPUT_TYPE_URL, ScreenProtocol.encodeSelectOutput(name))) return
         broker.send(
             AnchorEvent(
                 target = AnchorTarget.Device,
@@ -691,7 +691,7 @@ class VideoPlugin(
                 .onFailure { error ->
                     Log.w(TAG, "SDK screen control send failed: ${error.message}")
                     _streamError.value = error.message ?: "control send failed"
-                    _streamStatus.value = "error"
+                    streamState.set("error")
                 }
         }
         return true
@@ -706,16 +706,13 @@ class VideoPlugin(
                 val state = json["state"]?.jsonPrimitive?.content ?: return
                 val error = json["error"]?.jsonPrimitive?.content
                 if (state != "starting") startConfirmationJob?.cancel()
-                _streamStatus.value = state
+                streamState.set(state)
                 _streamError.value = error
                 Log.i(TAG, "stream_status: $state${if (error != null) " error=$error" else ""}")
-                // Desktop is authoritative for the selected index.
-                json["selected_index"]?.jsonPrimitive?.int?.let { idx ->
-                    val max = (_availableDisplays.value.size - 1).coerceAtLeast(0)
-                    _selectedDisplayIndex.value = idx.coerceIn(0, max)
-                }
-                if (state == "idle" || state == "stopping" || state == "error") {
-                    _isReceiving.value = false
+                // Desktop is authoritative for what is streaming.
+                displayPicker.onStatus(state, json["selected_index"]?.jsonPrimitive?.int)
+                _selectedDisplayIndex.value = displayPicker.selectedIndex
+                if (!isReceiving.value) {
                     _fps.value = 0
                 }
                 return
@@ -733,11 +730,8 @@ class VideoPlugin(
                     )
                 }
                 _availableDisplays.value = displays
-                // Clamp selection to valid range after list change.
-                val max = (displays.size - 1).coerceAtLeast(0)
-                if (_selectedDisplayIndex.value > max) {
-                    _selectedDisplayIndex.value = max
-                }
+                displayPicker.onList(displays.map { it.name })
+                _selectedDisplayIndex.value = displayPicker.selectedIndex
                 Log.i(TAG, "output_list: ${displays.size} displays — $displays")
                 return
             }
@@ -782,11 +776,9 @@ class VideoPlugin(
     private fun acceptFrame(frame: QueuedFrame) {
         val c = codec ?: return
         if (!initialized) return
-        _isReceiving.value = true
-        if (_streamStatus.value == "starting" || _streamStatus.value == "switching") {
+        if (streamState.onFrame()) {
             Log.i(TAG, "Frame received; confirming stream is active")
             startConfirmationJob?.cancel()
-            _streamStatus.value = "streaming"
         }
         val now = System.nanoTime()
         val gapMs = if (lastFeedNs == 0L) 0.0 else (now - lastFeedNs) / 1_000_000.0
@@ -874,8 +866,7 @@ class VideoPlugin(
         )
         sdkStreamJob?.cancel()
         sdkStreamJob = null
-        _isReceiving.value = false
-        _streamStatus.value = "idle"
+        streamState.set("idle")
         _streamError.value = null
         _fps.value = 0
         clearPendingFrames()
@@ -1133,7 +1124,7 @@ class VideoPlugin(
         brokerJob = null
         sdkStreamJob?.cancel()
         sdkStreamJob = null
-        _isReceiving.value = false
+        streamState.set("idle")
         clearPendingFrames()
         releaseCodec()
         surface = null

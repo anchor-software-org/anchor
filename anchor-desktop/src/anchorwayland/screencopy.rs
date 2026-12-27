@@ -114,8 +114,14 @@ pub struct WaylandScreencopyBackend {
     last_width: Option<u32>,
     last_height: Option<u32>,
 
-    /// Currently initialized output index
-    current_output_index: usize,
+    /// Output the capture buffer was sized for, as (index, registry global);
+    /// `None` forces a new buffer. Indexes shift when another output is
+    /// unplugged, so only the global identifies the monitor.
+    current_output: Option<(usize, u32)>,
+
+    /// The compositor closed this connection, e.g. with a protocol error after
+    /// a monitor changed resolution under an in-flight capture.
+    connection_lost: bool,
 
     /// Whether capture requests wait for output damage rather than accepting
     /// the next compositor frame.
@@ -153,7 +159,8 @@ impl WaylandScreencopyBackend {
             last_format: None,
             last_width: None,
             last_height: None,
-            current_output_index: 0,
+            current_output: None,
+            connection_lost: false,
             mode: ScreencopyMode::EveryFrame,
         })
     }
@@ -171,7 +178,8 @@ impl WaylandScreencopyBackend {
             last_format: None,
             last_width: None,
             last_height: None,
-            current_output_index: 0,
+            current_output: None,
+            connection_lost: false,
             mode: ScreencopyMode::EveryFrame,
         }
     }
@@ -270,6 +278,34 @@ impl WaylandScreencopyBackend {
         Ok(())
     }
 
+    fn output_global(&self, output_index: usize) -> Result<u32, String> {
+        self.wao
+            .state
+            .wl_outputs
+            .get(output_index)
+            .map(|output| output.global_name)
+            .ok_or_else(|| format!("Output index {output_index} is unavailable"))
+    }
+
+    /// Replace a connection the compositor closed, keeping the capture settings.
+    fn reconnect(&mut self) -> Result<(), String> {
+        let mut fresh = Self::try_new()?;
+        fresh.mode = self.mode;
+        fresh.init()?;
+        for _ in 0..2 {
+            fresh
+                .wao
+                .queue
+                .roundtrip(&mut fresh.wao.state)
+                .map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
+        }
+        if self.cpu_capture {
+            fresh.prefer_cpu_capture()?;
+        }
+        *self = fresh;
+        Ok(())
+    }
+
     /// Reinitialize buffer for a different output
     fn reinit_buffer(&mut self, output_index: usize) -> Result<(), String> {
         let cpu_capture = self.cpu_capture;
@@ -336,6 +372,7 @@ impl CaptureBackend for WaylandScreencopyBackend {
         // Initialize capture params for output 0
         let t = Instant::now();
         self.wao.state.buf_state = BufferState::SETUP;
+        let first_global = self.wao.state.wl_outputs[0].global_name;
         self.wao
             .initialize_capture_params(0)
             .map_err(|e| format!("Failed to initialize capture params: {}", e))?;
@@ -362,7 +399,7 @@ impl CaptureBackend for WaylandScreencopyBackend {
         }
 
         self.initialized = true;
-        self.current_output_index = 0; // Initialized for output 0
+        self.current_output = Some((0, first_global)); // Initialized for output 0
         log::info!("Wayland screencopy backend initialized successfully");
         Ok(())
     }
@@ -372,15 +409,28 @@ impl CaptureBackend for WaylandScreencopyBackend {
             return Err("Backend not initialized".to_string());
         }
 
-        // If output changed, reinitialize buffer for new output
-        if output_index != self.current_output_index {
-            log::info!(
-                "Output changed from {} to {}, reinitializing buffer",
-                self.current_output_index,
-                output_index
-            );
-            self.reinit_buffer(output_index)?;
-            self.current_output_index = output_index;
+        let global = self.output_global(output_index)?;
+        match self.current_output {
+            // Same index, different monitor: an earlier output was unplugged.
+            // Fail so the caller looks its monitor up by name again instead of
+            // silently streaming the neighbour that moved into this slot.
+            Some((index, current)) if index == output_index && current != global => {
+                self.current_output = None;
+                return Err("Output list shifted during capture".to_string());
+            }
+            Some((index, _)) if index == output_index => {}
+            previous => {
+                log::info!(
+                    "Output changed from {previous:?} to {output_index}, reinitializing buffer"
+                );
+                self.current_output = None;
+                self.reinit_buffer(output_index)?;
+                // Negotiation dispatches events, so the list may have shifted.
+                if self.output_global(output_index)? != global {
+                    return Err("Output list shifted during capture".to_string());
+                }
+                self.current_output = Some((output_index, global));
+            }
         }
 
         let wl_buffer = self.wl_buffer.as_ref().ok_or("No wl_buffer available")?;
@@ -396,16 +446,18 @@ impl CaptureBackend for WaylandScreencopyBackend {
 
         // Phase 2: Wait for compositor to signal READY
         loop {
-            self.wao
-                .queue
-                .blocking_dispatch(&mut self.wao.state)
-                .map_err(|e| format!("Dispatch error during capture: {}", e))?;
+            if let Err(e) = self.wao.queue.blocking_dispatch(&mut self.wao.state) {
+                self.connection_lost = true;
+                return Err(format!("Dispatch error during capture: {e}"));
+            }
 
             if self.wao.state.buf_state == BufferState::READY {
                 break;
             }
             if self.wao.state.buf_state == BufferState::FAILED {
                 self.wao.state.buf_state = BufferState::PARAMS;
+                // The output may have changed size, so do not reuse its buffer.
+                self.current_output = None;
                 return Err("Screencopy frame failed".to_string());
             }
         }
@@ -501,7 +553,14 @@ impl CaptureBackend for WaylandScreencopyBackend {
         for _ in 0..2 {
             if let Err(e) = self.wao.queue.roundtrip(&mut self.wao.state) {
                 log::warn!("Wayland roundtrip failed during output refresh: {}", e);
+                self.connection_lost = true;
                 break;
+            }
+        }
+        if self.connection_lost {
+            match self.reconnect() {
+                Ok(()) => log::info!("Reconnected Wayland screen capture"),
+                Err(e) => log::warn!("Wayland screen capture reconnect failed: {e}"),
             }
         }
     }
@@ -532,7 +591,7 @@ impl CaptureBackend for WaylandScreencopyBackend {
         self.cpu_capture = false;
         self.cpu_capture_unavailable = false;
         self.initialized = false;
-        self.current_output_index = 0;
+        self.current_output = None;
     }
 }
 

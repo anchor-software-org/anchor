@@ -1005,9 +1005,9 @@ class NetworkPlugin(
                     JSONObject().apply {
                         put("plugin_id", "video").put("type", "output_list")
                         put("outputs", org.json.JSONArray().apply {
-                            outputs.forEach { output ->
+                            outputs.forEachIndexed { index, output ->
                                 put(JSONObject().apply {
-                                    put("id", output.outputId.toIntOrNull() ?: 0)
+                                    put("id", output.outputId.toIntOrNull() ?: index)
                                     put("name", output.displayName)
                                     put("width", output.width)
                                     put("height", output.height)
@@ -1029,7 +1029,8 @@ class NetworkPlugin(
                     JSONObject().apply {
                         put("plugin_id", "video").put("type", "stream_status")
                             .put("state", state)
-                            .put("selected_index", status.outputId.toIntOrNull() ?: 0)
+                        // Empty when nothing is streaming. That is not monitor 0.
+                        status.outputId.toIntOrNull()?.let { put("selected_index", it) }
                     }
                 }
                 MediaProtocol.STATE_TYPE_URL -> {
