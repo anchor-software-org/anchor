@@ -871,6 +871,7 @@ impl InputBackend for WaylandInput {
     }
 
     fn set_modifiers(&mut self, mask: u32) {
+        // Compositors do not derive modifiers from virtual keyboard keys.
         if let Some(vk) = &self.virtual_keyboard {
             vk.modifiers(mask, 0, 0, 0);
         }
