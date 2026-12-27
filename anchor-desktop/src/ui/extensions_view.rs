@@ -330,7 +330,7 @@ impl AnchorApp {
                 .into_any_element(),
         };
         let url = format!("https://github.com/{}", item.repo);
-        let mut details = format!("{} · by {}", item.version, item.author);
+        let mut details = format!("Version {} · by {}", item.version, item.author);
         if !item.needs.is_empty() {
             details.push_str(&format!(" · needs {}", item.needs.join(", ")));
         }

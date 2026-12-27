@@ -53,8 +53,9 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5, 15];
 pub struct ExtensionManifest {
     pub id: String,
     pub name: String,
+    /// A whole number for listed extensions. Your own can use anything.
     #[serde(default)]
-    pub version: String,
+    pub version: serde_json::Value,
     #[serde(default)]
     pub description: String,
     /// Either a semantic icon name (e.g. `"lightbulb"`, `"bolt"`, `"sliders"`,
@@ -85,7 +86,7 @@ pub struct ExtensionRecord {
     pub ui_tree: Option<UiTree>,
     pub last_toast: Option<UiToast>,
     pub dir: PathBuf,
-    pub installed_version: Option<String>,
+    pub installed_version: Option<u32>,
     pub removable: bool,
 }
 
@@ -1315,7 +1316,7 @@ mod tests {
         let bad_id = ExtensionManifest {
             id: "org.anchor.fake".into(),
             name: "Fake".into(),
-            version: String::new(),
+            version: Default::default(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],
@@ -1326,7 +1327,7 @@ mod tests {
         let bad_cap = ExtensionManifest {
             id: "com.example.ok".into(),
             name: "OK".into(),
-            version: String::new(),
+            version: Default::default(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],
