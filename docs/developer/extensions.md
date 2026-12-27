@@ -9,6 +9,18 @@ Anchor separates protocol/transport (`anchor-sdk`), stateful runtime (`anchor-co
 
 ## 1. Local Out-of-Process Extensions (`org.anchor.ui@1`)
 
+### Installing community extensions
+
+In Anchor Desktop, open **Extensions**, then **Browse**, and click **Turn on community extensions**. This is off by default, and Anchor doesn't contact GitHub for extensions until you turn it on. It then lists the extensions in [anchor-software-org/extensions](https://github.com/anchor-software-org/extensions), each with an **Install** button. Type to search by name, author or description.
+
+The list pins one version and SHA-256 checksum per extension. Anchor downloads `<id>-<cpu>.tar.gz` (or `<id>-any.tar.gz`) from the extension's GitHub release and refuses it if the checksum differs. New installs start disabled. While community extensions are on, Anchor checks the list for updates when it starts and when you open the Extensions page. It never installs an update by itself. Folders you added yourself are never replaced or removed.
+
+To try a local list, run a debug build with `ANCHOR_COMMUNITY_SOURCE=http://127.0.0.1:<port>`. Anchor reads `/extensions.json` and `/<owner>/<repo>/releases/download/<version>/` from it.
+
+### Installing from a folder
+
+Open **Extensions**, click **Install from folder**, and choose the folder that has `manifest.json` in it. Anchor copies it, leaving out hidden files, `target/` and `dist/`. Choose the same folder again to replace the copy after a change.
+
 ### Directory layout
 
 ```text
