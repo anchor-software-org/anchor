@@ -153,6 +153,23 @@ impl AnchorApp {
                 .into_any_element();
         }
 
+        let retry = || {
+            quiet_btn("community-retry", "Try again")
+                .on_click(cx.listener(|this, _, _, _| this.core.community.refresh()))
+        };
+        // Nothing to search yet.
+        if community.list.is_empty() {
+            return match community.errors.get("") {
+                Some(problem) => section
+                    .child(section_subhead("Extensions can't be loaded"))
+                    .child(note(problem.clone()))
+                    .child(div().flex().child(retry())),
+                None if community.loaded => section.child(note("No extensions are listed yet.".into())),
+                None => section.child(note("Loading…".into())),
+            }
+            .into_any_element();
+        }
+
         let found = community.search(self.ext_search.text());
         let searching = !self.ext_search.text().trim().is_empty();
         section
@@ -196,24 +213,22 @@ impl AnchorApp {
                         )))
                     }),
             )
-            .children(community.errors.get("").map(|err| {
+            .children(community.errors.get("").map(|problem| {
                 div()
-                    .text_size(px(12.0))
-                    .text_color(theme::danger())
-                    .child(format!("Can't load the list: {err}"))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(note(format!("Couldn't refresh, so this list may be out of date. {problem}")))
+                    .child(retry())
             }))
-            .when(community.loading && community.list.is_empty(), |el| {
-                el.child(note("Loading…".into()))
-            })
-            .when(community.loaded && community.errors.get("").is_none(), |el| {
+            .child({
                 let total = community.list.len();
-                el.child(note(match (total, found.len()) {
-                    (0, _) => "No extensions are listed yet.".into(),
+                note(match (total, found.len()) {
                     (_, 0) => format!("Nothing matches \"{}\".", self.ext_search.text().trim()),
                     (1, _) => "1 extension".into(),
                     (_, n) if searching => format!("{n} of {total} extensions"),
                     _ => format!("{total} extensions"),
-                }))
+                })
             })
             .children(found.into_iter().map(|item| {
                 let current = installed.iter().find(|e| e.id == item.id);

@@ -26,6 +26,7 @@ const MAX_LIST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FILES: usize = 1000;
+const DAMAGED: &str = "The package is damaged.";
 
 /// Where the list and the releases come from.
 #[derive(Clone, Debug)]
@@ -158,6 +159,43 @@ impl CommunityState {
             };
         }
         changed
+    }
+}
+
+/// What went wrong: a plain message for the page, and details for the logs.
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    detail: String,
+}
+
+impl Failure {
+    fn new(message: &str, detail: impl ToString) -> Self {
+        Self { message: message.into(), detail: detail.to_string() }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { detail: message.clone(), message }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<ureq::Error> for Failure {
+    fn from(err: ureq::Error) -> Self {
+        let message = match err {
+            ureq::Error::StatusCode(404) => "It isn't available on GitHub right now.",
+            ureq::Error::StatusCode(_) => "GitHub is having problems. Try again in a few minutes.",
+            ureq::Error::BodyExceedsLimit(_) => "The download is too large.",
+            _ => "Can't reach GitHub. Check your internet connection.",
+        };
+        Self::new(message, err)
     }
 }
 
@@ -297,15 +335,15 @@ impl Worker {
         self.system.state().settings.community_extensions
     }
 
-    fn finish(&self, id: &str, action: &str, result: Result<(), String>) {
+    fn finish(&self, id: &str, action: &str, result: Result<(), Failure>) {
         self.extensions.rescan();
         if let Err(err) = &result {
-            self.system.push_log(format!("extension '{id}': cannot {action}: {err}"));
+            self.system.push_log(format!("extension '{id}': cannot {action}: {}", err.detail));
         }
         self.state_tx.send_modify(|s| {
             s.busy.remove(id);
             if let Err(err) = result {
-                s.errors.insert(id.into(), err);
+                s.errors.insert(id.into(), format!("Couldn't {action} it. {}", err.message));
             }
         });
     }
@@ -314,9 +352,15 @@ impl Worker {
         if !self.enabled() {
             return;
         }
-        self.state_tx.send_modify(|s| s.loading = true);
+        self.state_tx.send_modify(|s| {
+            s.loading = true;
+            s.errors.remove("");
+        });
         let url = self.source.list_url.clone();
         let result = blocking(move || parse_list(&download(&url, MAX_LIST_BYTES)?)).await;
+        if let Err(err) = &result {
+            self.system.push_log(format!("extensions: cannot load the list: {}", err.detail));
+        }
         let enabled = self.enabled();
         self.state_tx.send_modify(|s| {
             s.loading = false;
@@ -324,30 +368,29 @@ impl Worker {
             if !enabled {
                 return;
             }
-            s.loaded = true;
             match result {
                 Ok(list) => {
                     s.list = list;
-                    s.errors.remove("");
+                    s.loaded = true;
                 }
                 Err(err) => {
-                    s.errors.insert(String::new(), err);
+                    s.errors.insert(String::new(), err.message);
                 }
             }
         });
     }
 
-    async fn install(&self, id: &str) -> Result<(), String> {
+    async fn install(&self, id: &str) -> Result<(), Failure> {
         if !self.enabled() {
-            return Err("community extensions are off".into());
+            return Err("Community extensions are off.".into());
         }
         let item = self.state_tx.borrow().list.iter().find(|e| e.id == id).cloned();
-        let item = item.ok_or("it is no longer listed")?;
+        let item = item.ok_or("It's no longer listed.")?;
         let taken = self.extensions.watch().borrow().extensions.iter().any(|e| {
             e.id == id && e.installed_version.is_none()
         });
         if taken {
-            return Err("you already have your own copy of this extension".into());
+            return Err("You already have your own copy.".into());
         }
         let target = self.dir.join(id);
         if !target.exists() {
@@ -361,23 +404,23 @@ impl Worker {
         Ok(())
     }
 
-    async fn remove(&self, id: &str) -> Result<(), String> {
+    async fn remove(&self, id: &str) -> Result<(), Failure> {
         let target = self.dir.join(id);
         if !is_installed_from_list(&target) {
-            return Err("it wasn't installed from the community list".into());
+            return Err("It wasn't installed from the community list.".into());
         }
         self.extensions.set_enabled(id, false);
         self.extensions.set_pinned(id, false);
-        blocking(move || fs::remove_dir_all(&target).map_err(|e| e.to_string())).await
+        blocking(move || fs::remove_dir_all(&target).map_err(|e| Failure::new("Its files can't be deleted.", e))).await
     }
 }
 
 async fn blocking<T: Send + 'static>(
-    job: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
+    job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
     tokio::task::spawn_blocking(job)
         .await
-        .unwrap_or_else(|err| Err(err.to_string()))
+        .unwrap_or_else(|err| Err(Failure::new("Something went wrong in Anchor.", err)))
 }
 
 fn is_installed_from_list(dir: &Path) -> bool {
@@ -392,7 +435,7 @@ pub(crate) fn installed_version(dir: &Path) -> Option<String> {
         .map(|v| v.trim().to_string())
 }
 
-fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn download(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
     // Plain HTTP is only for tests against this machine.
     let local = url.starts_with("http://127.0.0.1:");
     let agent = ureq::Agent::config_builder()
@@ -408,25 +451,21 @@ fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .user_agent("Anchor")
         .build()
         .new_agent();
-    let mut response = agent.get(url).call().map_err(|e| format!("download failed: {e}"))?;
-    response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|e| format!("download failed: {e}"))
+    let mut response = agent.get(url).call()?;
+    Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
 }
 
-fn parse_list(bytes: &[u8]) -> Result<Vec<CommunityExtension>, String> {
+fn parse_list(bytes: &[u8]) -> Result<Vec<CommunityExtension>, Failure> {
     #[derive(Deserialize)]
     struct List {
         schema: u32,
         extensions: Vec<serde_json::Value>,
     }
     let list: List =
-        serde_json::from_slice(bytes).map_err(|e| format!("the extension list is invalid: {e}"))?;
+        serde_json::from_slice(bytes)
+        .map_err(|e| Failure::new("The list can't be read right now.", e))?;
     if list.schema != 1 {
-        return Err("the extension list needs a newer version of Anchor".into());
+        return Err("Update Anchor to see the latest extensions.".into());
     }
     // One bad entry shouldn't hide the rest.
     let mut seen = BTreeSet::new();
@@ -442,22 +481,22 @@ fn install_package(
     releases: &str,
     item: &CommunityExtension,
     target: &Path,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     if (target.exists() || target.is_symlink()) && !is_installed_from_list(target) {
-        return Err(format!("{} already exists and isn't from the list", target.display()));
+        return Err(format!("{} already exists and isn't from the list.", target.display()).into());
     }
-    let (arch, package) = item.package().ok_or("there is no version for this computer's CPU")?;
+    let (arch, package) = item.package().ok_or("There's no version for this computer's CPU.")?;
     let CommunityExtension { id, repo, version, .. } = item;
     let url = format!("{releases}/{repo}/releases/download/{version}/{id}-{arch}.tar.gz");
     let bytes = download(&url, MAX_PACKAGE_BYTES)?;
     let digest: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if bytes.len() as u64 != package.size || !digest.eq_ignore_ascii_case(&package.sha256) {
-        return Err("the download doesn't match the reviewed version".into());
+        return Err("The download doesn't match the reviewed version.".into());
     }
 
     // Unpack outside the extensions folder so a half-finished copy is never loaded.
-    let text = |e: io::Error| e.to_string();
-    let extensions_dir = target.parent().ok_or("bad extensions folder")?;
+    let text = |e: io::Error| Failure::new("Anchor can't save its files.", e);
+    let extensions_dir = target.parent().ok_or("Anchor can't find the extensions folder.")?;
     fs::create_dir_all(extensions_dir).map_err(text)?;
     let staging = extensions_dir.with_file_name(".extension-install");
     if staging.exists() {
@@ -468,12 +507,12 @@ fn install_package(
         fs::create_dir_all(&fresh).map_err(text)?;
         unpack(&bytes, &fresh)?;
         let manifest = fs::read_to_string(fresh.join("manifest.json"))
-            .map_err(|e| format!("manifest.json: {e}"))?;
+            .map_err(|e| Failure::new(DAMAGED, format!("manifest.json: {e}")))?;
         let manifest: ExtensionManifest =
-            serde_json::from_str(&manifest).map_err(|e| format!("manifest.json: {e}"))?;
-        validate_manifest(&manifest)?;
+            serde_json::from_str(&manifest).map_err(|e| Failure::new(DAMAGED, format!("manifest.json: {e}")))?;
+        validate_manifest(&manifest).map_err(|e| Failure::new(DAMAGED, e))?;
         if manifest.id != *id || manifest.version != *version {
-            return Err("the package doesn't match its listing".into());
+            return Err("The package doesn't match its listing.".into());
         }
         fs::write(fresh.join(MARKER), format!("{version}\n")).map_err(text)?;
         let old = staging.join("old");
@@ -492,18 +531,18 @@ fn install_package(
 }
 
 /// Unpack a `.tar.gz`, accepting only plain files and folders inside `dest`.
-fn unpack(bytes: &[u8], dest: &Path) -> Result<(), String> {
-    let text = |e: io::Error| format!("the package is damaged: {e}");
+fn unpack(bytes: &[u8], dest: &Path) -> Result<(), Failure> {
+    let text = |e: io::Error| Failure::new(DAMAGED, e);
     let reader = flate2::read::GzDecoder::new(bytes).take(MAX_UNPACKED_BYTES);
     let mut archive = tar::Archive::new(reader);
     for (count, entry) in archive.entries().map_err(text)?.enumerate() {
         let mut entry = entry.map_err(text)?;
         if count >= MAX_FILES {
-            return Err("the package has too many files".into());
+            return Err("The package has too many files.".into());
         }
         let path = entry.path().map_err(text)?.into_owned();
         if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-            return Err("the package has an unsafe path".into());
+            return Err("The package has an unsafe path.".into());
         }
         let out = dest.join(&path);
         let kind = entry.header().entry_type();
@@ -521,7 +560,7 @@ fn unpack(bytes: &[u8], dest: &Path) -> Result<(), String> {
                 file.set_permissions(fs::Permissions::from_mode(mode)).map_err(text)?;
             }
         } else {
-            return Err("the package has a link or special file".into());
+            return Err("The package has a link or special file.".into());
         }
     }
     Ok(())
@@ -746,5 +785,27 @@ mod tests {
         f.community.remove("demo");
         assert!(f.until(|s| s.busy.is_empty()).await.errors.contains_key("demo"));
         assert_eq!(fs::read_to_string(f.target().join("mine")).unwrap(), "keep");
+    }
+
+    #[tokio::test]
+    async fn list_problems_are_explained_and_keep_the_last_list() {
+        let f = Fixture::new();
+        f.community.set_enabled(true);
+        let state = f.until(|s| s.errors.contains_key("")).await;
+        assert_eq!(state.errors[""], "It isn't available on GitHub right now.");
+        assert!(!state.loaded, "opening the page tries again");
+
+        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.community.ensure_loaded();
+        assert!(f.until(|s| s.loaded).await.errors.is_empty());
+
+        f.files.lock().unwrap().insert("/list.json".into(), b"<html>".to_vec());
+        f.community.refresh();
+        let state = f.until(|s| s.errors.contains_key("")).await;
+        assert_eq!(state.errors[""], "The list can't be read right now.");
+        assert_eq!(state.list.len(), 1);
+
+        let offline = download("http://127.0.0.1:1/", 1).unwrap_err();
+        assert_eq!(offline.message, "Can't reach GitHub. Check your internet connection.");
     }
 }
