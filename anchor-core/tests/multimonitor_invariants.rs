@@ -333,7 +333,18 @@ async fn set_outputs_unplug_moves_only_affected_peer_and_stops_when_none_left() 
     .await
     .expect("peer_b stream must move on unplug");
 
-    let state = desktop.display.state();
+    // The state follows just after the stream event, so wait for it.
+    let state = tokio::time::timeout(
+        Duration::from_secs(2),
+        desktop
+            .display
+            .watch()
+            .wait_for(|st| st.sessions.iter().any(|s| s.id == sid_b && s.output == out1.id)),
+    )
+    .await
+    .expect("peer_b session must follow its stream")
+    .unwrap()
+    .clone();
     let sa = state.sessions.iter().find(|s| s.id == sid_a).unwrap();
     let sb = state.sessions.iter().find(|s| s.id == sid_b).unwrap();
     assert_eq!(sa.state, DisplaySessionState::Live);
@@ -641,7 +652,15 @@ async fn disconnect_unplugs_extend_virtual_output_and_auto_releases_inbound_held
     .await
     .expect("synthetic key-up and button-up must be emitted on disconnect");
 
-    let final_in = desktop.input.state();
+    // The state follows just after the events, so wait for it.
+    let final_in = tokio::time::timeout(
+        Duration::from_secs(2),
+        desktop.input.watch().wait_for(|st| st.total_auto_releases == 2),
+    )
+    .await
+    .expect("auto-releases must be recorded")
+    .unwrap()
+    .clone();
     assert!(final_in.inbound_held_keys_by_peer.is_empty());
     assert!(final_in.inbound_held_buttons_by_peer.is_empty());
     assert_eq!(final_in.total_auto_releases, 2);
