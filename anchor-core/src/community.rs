@@ -10,14 +10,14 @@ use std::{
     fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
-use crate::{ExtensionManifest, ExtensionsHandle, SystemHandle, validate_manifest};
+use crate::{ExtensionManifest, ExtensionRecord, ExtensionsHandle, SystemHandle, validate_manifest};
 
 /// Written into folders installed from the list. Folders without it belong to
 /// the user and are never replaced or removed.
@@ -30,6 +30,8 @@ const MAX_LIST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_FILES: usize = 1000;
+/// Opening the Extensions page fetches the list again if it's older than this.
+const MAX_LIST_AGE: Duration = Duration::from_secs(60 * 60);
 const DAMAGED: &str = "The package is damaged.";
 
 /// Where the list and the releases come from.
@@ -152,6 +154,12 @@ impl CommunityState {
         found.into_iter().map(|(_, _, e)| e).collect()
     }
 
+    /// The newer listed version of an extension that was installed from the list.
+    pub fn update_for(&self, ext: &ExtensionRecord) -> Option<&CommunityExtension> {
+        let version = ext.installed_version.as_deref()?;
+        self.list.iter().find(|item| item.id == ext.id && item.updates(version))
+    }
+
     /// Start clean when turned on or off. Returns whether anything changed.
     fn switch(&mut self, enabled: bool) -> bool {
         let changed = self.enabled != enabled;
@@ -205,6 +213,8 @@ impl From<ureq::Error> for Failure {
 
 enum Cmd {
     Refresh,
+    /// Refresh if there isn't a recent list.
+    Check,
     Install(String),
     InstallFolder(PathBuf),
     Remove(String),
@@ -239,12 +249,16 @@ impl CommunityHandle {
             system: system.clone(),
         };
         // The setting is the single source of truth for whether this is on.
+        // It's loaded just after this starts, which makes the first check.
         let state_tx = handle.state_tx.clone();
+        let cmd_tx = handle.cmd_tx.clone();
         let mut settings = system.watch();
         tokio::spawn(async move {
             loop {
                 let enabled = settings.borrow_and_update().settings.community_extensions;
-                state_tx.send_if_modified(|s| s.switch(enabled));
+                if state_tx.send_if_modified(|s| s.switch(enabled)) && enabled {
+                    let _ = cmd_tx.send(Cmd::Refresh);
+                }
                 if settings.changed().await.is_err() {
                     break;
                 }
@@ -256,6 +270,7 @@ impl CommunityHandle {
             source,
             state_tx: handle.state_tx.clone(),
             system,
+            fetched: None,
         };
         tokio::spawn(worker.run(cmd_rx));
         handle
@@ -271,19 +286,11 @@ impl CommunityHandle {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.system.update_settings(|s| s.community_extensions = enabled);
-        self.state_tx.send_if_modified(|s| s.switch(enabled));
-        if enabled {
-            self.refresh();
-        }
     }
 
-    /// Fetch the list if it's needed and hasn't been fetched yet.
+    /// Fetch the list if there isn't a recent one.
     pub fn ensure_loaded(&self) {
-        let state = self.state_tx.borrow();
-        if state.enabled && !state.loaded && !state.loading {
-            drop(state);
-            self.refresh();
-        }
+        let _ = self.cmd_tx.send(Cmd::Check);
     }
 
     pub fn refresh(&self) {
@@ -321,17 +328,31 @@ struct Worker {
     source: CommunitySource,
     state_tx: watch::Sender<CommunityState>,
     system: SystemHandle,
+    /// When the current list was fetched.
+    fetched: Option<SystemTime>,
+}
+
+/// Uses the wall clock, so time spent asleep counts.
+fn is_old(fetched: Option<SystemTime>, now: SystemTime) -> bool {
+    fetched.is_none_or(|at| now.duration_since(at).map_or(true, |age| age >= MAX_LIST_AGE))
 }
 
 impl Worker {
     /// One job at a time, so installs and removals never overlap.
-    async fn run(self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
+    async fn run(mut self, mut cmd_rx: mpsc::UnboundedReceiver<Cmd>) {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 Cmd::Refresh => self.refresh().await,
+                Cmd::Check => {
+                    let loaded = self.state_tx.borrow().loaded;
+                    if !loaded || is_old(self.fetched, SystemTime::now()) {
+                        self.refresh().await;
+                    }
+                }
                 Cmd::Install(id) => {
+                    let updating = self.dir.join(&id).exists();
                     let result = self.install(&id).await;
-                    self.finish(&id, "install", result);
+                    self.finish(&id, if updating { "update" } else { "install" }, result);
                 }
                 Cmd::InstallFolder(folder) => {
                     let result = self.install_folder(folder).await;
@@ -362,7 +383,7 @@ impl Worker {
         });
     }
 
-    async fn refresh(&self) {
+    async fn refresh(&mut self) {
         if !self.enabled() {
             return;
         }
@@ -374,6 +395,9 @@ impl Worker {
         let result = blocking(move || parse_list(&download(&url, MAX_LIST_BYTES)?)).await;
         if let Err(err) = &result {
             self.system.push_log(format!("extensions: cannot load the list: {}", err.detail));
+        }
+        if result.is_ok() {
+            self.fetched = Some(SystemTime::now());
         }
         let enabled = self.enabled();
         self.state_tx.send_modify(|s| {
@@ -843,6 +867,30 @@ mod tests {
         assert!(!f.system.state().settings.community_extensions);
     }
 
+    #[test]
+    fn a_list_gets_old() {
+        let now = SystemTime::now();
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+        assert!(is_old(None, now));
+        assert!(!is_old(ago(60), now));
+        assert!(is_old(ago(2 * 60 * 60), now));
+        // The clock was set back.
+        assert!(is_old(Some(now + MAX_LIST_AGE), now));
+    }
+
+    #[tokio::test]
+    async fn checks_at_startup_when_the_setting_is_on() {
+        let f = Fixture::new();
+        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.system.update_settings(|s| s.community_extensions = true);
+        f.until(|s| s.loaded).await;
+        // Opening the page soon after doesn't fetch it again.
+        f.community.ensure_loaded();
+        assert_eq!(f.install().await, None);
+        let lists = f.requests.lock().unwrap().iter().filter(|r| *r == "/list.json").count();
+        assert_eq!(lists, 1);
+    }
+
     #[tokio::test]
     async fn installs_updates_and_removes() {
         let f = Fixture::new();
@@ -881,6 +929,7 @@ mod tests {
             f.load().await;
             let error = f.install().await.unwrap();
             assert!(error.contains(reason), "{error}");
+            assert!(error.starts_with("Couldn't update it."), "{error}");
             assert_eq!(installed_version(&f.target()).as_deref(), Some("1.0.0"));
         }
         assert!(!f.dir.path().join("escape").exists());

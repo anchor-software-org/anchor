@@ -323,6 +323,16 @@ impl AnchorApp {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let community = self.core.community.state();
+        let updates = self
+            .core
+            .extensions
+            .watch()
+            .borrow()
+            .extensions
+            .iter()
+            .filter(|ext| community.update_for(ext).is_some())
+            .count();
         let connected = peers
             .iter()
             .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
@@ -392,6 +402,16 @@ impl AnchorApp {
                                     }))
                                     .child(icons::icon_el(view.icon_path(), 13.5, fg))
                                     .child(view.label())
+                                    .when(view == GlobalView::Extensions && updates > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .bg(theme::sky())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::ink())
+                                                .child(updates.to_string()),
+                                        )
+                                    })
                             }))
                             .children(
                                 self.core

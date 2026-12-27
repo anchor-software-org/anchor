@@ -43,15 +43,6 @@ fn status_label_and_color(status: ExtensionStatus, enabled: bool) -> (&'static s
     }
 }
 
-/// The newer listed version of an extension that was installed from the list.
-fn community_update<'a>(
-    community: &'a CommunityState,
-    ext: &ExtensionRecord,
-) -> Option<&'a CommunityExtension> {
-    let version = ext.installed_version.as_deref()?;
-    community.list.iter().find(|item| item.id == ext.id && item.updates(version))
-}
-
 impl AnchorApp {
     pub(super) fn render_extensions_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.core.extensions.watch().borrow().clone();
@@ -60,11 +51,12 @@ impl AnchorApp {
         let updates = state
             .extensions
             .iter()
-            .filter(|ext| community_update(&community, ext).is_some())
-            .count();
+            .filter(|ext| community.update_for(ext).is_some())
+            .map(|ext| ext.id.clone())
+            .collect::<Vec<_>>();
         let mut installed_label = format!("Installed ({})", state.extensions.len());
-        if updates > 0 {
-            installed_label.push_str(&format!(" · {updates} to update"));
+        if !updates.is_empty() {
+            installed_label.push_str(&format!(" · {} to update", updates.len()));
         }
         let browse = self.ext_browse;
         let tab = |id: &'static str, label: &str, to_browse: bool, cx: &mut Context<Self>| {
@@ -117,6 +109,47 @@ impl AnchorApp {
                     )),
             });
 
+        let from_list = state.extensions.iter().any(|ext| ext.installed_version.is_some());
+        let update_text = if community.loading {
+            "Checking for updates…".to_string()
+        } else if let Some(problem) = community.errors.get("") {
+            format!("Couldn't check for updates. {problem}")
+        } else {
+            match updates.len() {
+                0 => "Everything from the community list is up to date.".into(),
+                1 => "1 update is ready.".into(),
+                n => format!("{n} updates are ready."),
+            }
+        };
+        let update_all = updates.len() > 1;
+        let update_bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::rock_highlight())
+                    .child(update_text),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(quiet_btn("ext-check-updates", "Check for updates").on_click(
+                        cx.listener(|this, _, _, _| this.core.community.refresh()),
+                    ))
+                    .when(update_all, |el| {
+                        el.child(primary_btn("ext-update-all", "Update all").on_click(
+                            cx.listener(move |this, _, _, _| {
+                                for id in &updates {
+                                    this.core.community.install(id);
+                                }
+                            }),
+                        ))
+                    }),
+            );
+
         let page = div().flex().flex_col().gap(px(14.0)).child(header);
         if browse {
             return page
@@ -129,6 +162,7 @@ impl AnchorApp {
                 .text_color(theme::danger())
                 .child(err.clone())
         }))
+        .when(community.enabled && from_list, |el| el.child(update_bar))
         .when(state.extensions.is_empty(), |el| {
             el.child(empty_state("No extensions installed. Install one from a folder, or look under Browse."))
         })
@@ -278,7 +312,7 @@ impl AnchorApp {
         let button_id = SharedString::from(format!("community-action-{id}"));
         let action = match current {
             _ if community.busy.contains(&id) => status("Working…"),
-            Some(ext) if community_update(community, ext).is_some() => {
+            Some(ext) if community.update_for(ext).is_some() => {
                 primary_btn(button_id, "Update")
                     .on_click(cx.listener(move |this, _, _, _| this.core.community.install(&id)))
                     .into_any_element()
@@ -511,7 +545,7 @@ impl AnchorApp {
                                     )),
                                 )
                             })
-                            .when(community_update(community, ext).is_some(), |el| {
+                            .when(community.update_for(ext).is_some(), |el| {
                                 let busy = community.busy.contains(&ext.id);
                                 el.child(
                                     primary_btn(
@@ -596,6 +630,16 @@ impl AnchorApp {
                 );
             }
             card = card.child(err_box);
+        }
+
+        // Installing, updating or removing it failed.
+        if let Some(problem) = community.errors.get(&ext.id) {
+            card = card.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::danger())
+                    .child(problem.clone()),
+            );
         }
 
         // Latest toast if present.
