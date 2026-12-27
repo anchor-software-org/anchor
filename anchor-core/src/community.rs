@@ -126,6 +126,27 @@ pub struct CommunityState {
 }
 
 impl CommunityState {
+    /// Extensions matching every word of `query`, with the best name matches first.
+    pub fn search(&self, query: &str) -> Vec<&CommunityExtension> {
+        let query = query.trim().to_lowercase();
+        let mut found: Vec<_> = self
+            .list
+            .iter()
+            .filter_map(|e| {
+                let name = e.name.to_lowercase();
+                let all = format!("{name} {} {} {}", e.id, e.author, e.description).to_lowercase();
+                let rank = match name.find(&query) {
+                    Some(0) => 0,
+                    Some(_) => 1,
+                    None => 2,
+                };
+                query.split_whitespace().all(|word| all.contains(word)).then_some((rank, name, e))
+            })
+            .collect();
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        found.into_iter().map(|(_, _, e)| e).collect()
+    }
+
     /// Start clean when turned on or off. Returns whether anything changed.
     fn switch(&mut self, enabled: bool) -> bool {
         let changed = self.enabled != enabled;
@@ -622,6 +643,33 @@ mod tests {
         fn target(&self) -> PathBuf {
             self.dir.path().join("extensions/demo")
         }
+    }
+
+    #[test]
+    fn search_matches_every_word_and_puts_names_first() {
+        let item = |id: &str, name: &str, author: &str, description: &str| CommunityExtension {
+            id: id.into(),
+            name: name.into(),
+            author: author.into(),
+            description: description.into(),
+            repo: "a/b".into(),
+            version: "1.0.0".into(),
+            needs: vec![],
+            packages: BTreeMap::new(),
+        };
+        let state = CommunityState {
+            list: vec![
+                item("battery", "Battery", "Ana", "Monitor your laptop battery."),
+                item("system-monitor", "System Monitor", "Anchor", "See CPU and memory."),
+                item("monitor-light", "Monitor Light", "Ben", "Change screen brightness."),
+            ],
+            ..Default::default()
+        };
+        let ids = |q: &str| state.search(q).iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids(" "), ["battery", "monitor-light", "system-monitor"]);
+        assert_eq!(ids("MONITOR"), ["monitor-light", "system-monitor", "battery"]);
+        assert_eq!(ids("memory anchor"), ["system-monitor"]);
+        assert!(ids("memory ben").is_empty());
     }
 
     #[tokio::test]

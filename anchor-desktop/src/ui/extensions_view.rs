@@ -6,14 +6,18 @@ use anchor_sdk::ui::{
     ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiTone,
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, Rgba,
     SharedString, StatefulInteractiveElement, Styled, div, prelude::FluentBuilder,
 };
 
 use super::{
-    AnchorApp, icons,
+    AnchorApp, Route, icons,
+    text_input::text_input_box,
     theme::{self, spx as px},
-    widgets::{empty_state, primary_btn, quiet_btn, section_subhead},
+    widgets::{
+        empty_state, joined_seg, primary_btn, quiet_btn, section_subhead, seg_group,
+    },
 };
 
 fn tone_color(tone: i32) -> Rgba {
@@ -39,46 +43,81 @@ fn status_label_and_color(status: ExtensionStatus, enabled: bool) -> (&'static s
     }
 }
 
+/// The newer listed version of an extension that was installed from the list.
+fn community_update<'a>(
+    community: &'a CommunityState,
+    ext: &ExtensionRecord,
+) -> Option<&'a CommunityExtension> {
+    let version = ext.installed_version.as_deref()?;
+    community.list.iter().find(|item| item.id == ext.id && item.updates(version))
+}
+
 impl AnchorApp {
     pub(super) fn render_extensions_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.core.extensions.watch().borrow().clone();
         let community = self.core.community.state();
 
+        let updates = state
+            .extensions
+            .iter()
+            .filter(|ext| community_update(&community, ext).is_some())
+            .count();
+        let mut installed_label = format!("Installed ({})", state.extensions.len());
+        if updates > 0 {
+            installed_label.push_str(&format!(" · {updates} to update"));
+        }
+        let browse = self.ext_browse;
+        let tab = |id: &'static str, label: &str, to_browse: bool, cx: &mut Context<Self>| {
+            joined_seg(id, label, browse == to_browse, to_browse).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.ext_browse = to_browse;
+                    // Typing goes straight into the search box.
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                },
+            ))
+        };
+        let buttons = div().flex().gap(px(6.0));
         let header = div()
-            .pb(px(10.0))
             .flex()
             .items_center()
-            .justify_end()
+            .justify_between()
             .child(
-                quiet_btn("ext-rescan", "Rescan").on_click(cx.listener(|this, _, _, _| {
-                    this.core.extensions.rescan();
-                })),
-            );
+                seg_group()
+                    .child(tab("ext-tab-installed", &installed_label, false, cx))
+                    .child(tab("ext-tab-browse", "Browse", true, cx)),
+            )
+            .child(match (browse, community.enabled) {
+                (false, _) => buttons.child(quiet_btn("ext-rescan", "Rescan").on_click(
+                    cx.listener(|this, _, _, _| this.core.extensions.rescan()),
+                )),
+                (true, false) => buttons,
+                (true, true) => buttons
+                    .child(quiet_btn("community-refresh", "Refresh").on_click(
+                        cx.listener(|this, _, _, _| this.core.community.refresh()),
+                    ))
+                    .child(quiet_btn("community-off", "Turn off").on_click(
+                        cx.listener(|this, _, _, _| this.core.community.set_enabled(false)),
+                    )),
+            });
 
-        if state.extensions.is_empty() {
-            return div()
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(empty_state("No extensions installed."))
+        let page = div().flex().flex_col().gap(px(14.0)).child(header);
+        if browse {
+            return page
                 .child(self.render_community(&community, &state.extensions, cx))
                 .into_any_element();
         }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(header)
-            .children(
-                state
-                    .extensions
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, ext)| self.render_extension_card(idx, ext, cx)),
-            )
-            .child(self.render_community(&community, &state.extensions, cx))
-            .into_any_element()
+        page.when(state.extensions.is_empty(), |el| {
+            el.child(empty_state("No extensions installed. Find some under Browse."))
+        })
+        .children(
+            state
+                .extensions
+                .iter()
+                .enumerate()
+                .map(|(idx, ext)| self.render_extension_card(idx, ext, &community, cx)),
+        )
+        .into_any_element()
     }
 
     /// The public extension list, or the switch that allows fetching it.
@@ -94,11 +133,7 @@ impl AnchorApp {
                 .text_color(theme::rock_highlight())
                 .child(text)
         };
-        let section = div()
-            .pt(px(14.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0));
+        let section = div().flex().flex_col().gap(px(10.0));
         if !community.enabled {
             return section
                 .child(section_subhead("Community extensions"))
@@ -108,31 +143,58 @@ impl AnchorApp {
                 .child(
                     div().flex().child(
                         primary_btn("community-on", "Turn on community extensions").on_click(
-                            cx.listener(|this, _, _, _| this.core.community.set_enabled(true)),
+                            cx.listener(|this, _, window, _| {
+                                window.focus(&this.focus_handle);
+                                this.core.community.set_enabled(true);
+                            }),
                         ),
                     ),
                 )
                 .into_any_element();
         }
 
+        let found = community.search(self.ext_search.text());
+        let searching = !self.ext_search.text().trim().is_empty();
         section
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(section_subhead("Community extensions"))
+                    .gap(px(8.0))
                     .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(quiet_btn("community-refresh", "Refresh").on_click(
-                                cx.listener(|this, _, _, _| this.core.community.refresh()),
-                            ))
-                            .child(quiet_btn("community-off", "Turn off").on_click(
-                                cx.listener(|this, _, _, _| this.core.community.set_enabled(false)),
-                            )),
-                    ),
+                        text_input_box(
+                            "ext-search-box",
+                            &self.ext_search,
+                            "Search by name, author or what it does",
+                            true,
+                            false,
+                        )
+                        .flex_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                this.ext_search.handle_mouse_down(event);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            |this, event: &MouseMoveEvent, _, cx| {
+                                if this.ext_search.handle_mouse_move(event) {
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .when(searching, |el| {
+                        el.child(quiet_btn("ext-search-clear", "Clear").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.ext_search.clear();
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            },
+                        )))
+                    }),
             )
             .children(community.errors.get("").map(|err| {
                 div()
@@ -143,11 +205,17 @@ impl AnchorApp {
             .when(community.loading && community.list.is_empty(), |el| {
                 el.child(note("Loading…".into()))
             })
-            .when(
-                community.loaded && community.list.is_empty() && community.errors.is_empty(),
-                |el| el.child(note("No extensions are listed yet.".into())),
-            )
-            .children(community.list.iter().map(|item| {
+            .when(community.loaded && community.errors.get("").is_none(), |el| {
+                let total = community.list.len();
+                el.child(note(match (total, found.len()) {
+                    (0, _) => "No extensions are listed yet.".into(),
+                    (_, 0) => format!("Nothing matches \"{}\".", self.ext_search.text().trim()),
+                    (1, _) => "1 extension".into(),
+                    (_, n) if searching => format!("{n} of {total} extensions"),
+                    _ => format!("{total} extensions"),
+                }))
+            })
+            .children(found.into_iter().map(|item| {
                 let current = installed.iter().find(|e| e.id == item.id);
                 self.render_community_row(item, current, community, cx)
             }))
@@ -169,21 +237,32 @@ impl AnchorApp {
                 .child(text.to_string())
                 .into_any_element()
         };
-        let action = match current.map(|e| e.installed_version.as_deref()) {
-            _ if community.busy.contains(&item.id) => status("Working…"),
-            Some(None) => status("Using your own copy"),
-            Some(Some(version)) if !item.updates(version) => status("Installed"),
-            other => {
-                let id = item.id.clone();
-                primary_btn(
-                    SharedString::from(format!("community-install-{id}")),
-                    if other.is_some() { "Update" } else { "Install" },
-                )
-                .on_click(cx.listener(move |this, _, _, _| this.core.community.install(&id)))
-                .into_any_element()
+        let id = item.id.clone();
+        let button_id = SharedString::from(format!("community-action-{id}"));
+        let action = match current {
+            _ if community.busy.contains(&id) => status("Working…"),
+            Some(ext) if community_update(community, ext).is_some() => {
+                primary_btn(button_id, "Update")
+                    .on_click(cx.listener(move |this, _, _, _| this.core.community.install(&id)))
+                    .into_any_element()
             }
+            Some(ext) if ext.enabled => quiet_btn(button_id, "Open")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.route = Route::Extension(id.clone());
+                    cx.notify();
+                }))
+                .into_any_element(),
+            Some(_) => quiet_btn(button_id, "Enable")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.core.extensions.set_enabled(&id, true);
+                }))
+                .into_any_element(),
+            None => primary_btn(button_id, "Install")
+                .on_click(cx.listener(move |this, _, _, _| this.core.community.install(&id)))
+                .into_any_element(),
         };
-        let mut details = format!("{} · by {} · github.com/{}", item.version, item.author, item.repo);
+        let url = format!("https://github.com/{}", item.repo);
+        let mut details = format!("{} · by {}", item.version, item.author);
         if !item.needs.is_empty() {
             details.push_str(&format!(" · needs {}", item.needs.join(", ")));
         }
@@ -218,7 +297,17 @@ impl AnchorApp {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme::rock())
-                            .child(details),
+                            .flex()
+                            .gap(px(8.0))
+                            .child(details)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("community-source-{}", item.id)))
+                                    .text_color(theme::sky())
+                                    .cursor_pointer()
+                                    .child("View source")
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            ),
                     )
                     .children(community.errors.get(&item.id).map(|err| {
                         div()
@@ -243,7 +332,7 @@ impl AnchorApp {
             .enumerate()
             .find(|(_, e)| e.id == ext_id)
         {
-            self.render_extension_card(idx, ext, cx)
+            self.render_extension_card(idx, ext, &self.core.community.state(), cx)
         } else {
             empty_state("Extension is no longer installed.".to_string()).into_any_element()
         };
@@ -275,8 +364,10 @@ impl AnchorApp {
         &self,
         idx: usize,
         ext: &ExtensionRecord,
+        community: &CommunityState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id_update = ext.id.clone();
         let (status_text, status_color) = status_label_and_color(ext.status, ext.enabled);
         let id_toggle = ext.id.clone();
         let id_pin = ext.id.clone();
@@ -379,6 +470,20 @@ impl AnchorApp {
                                     .on_click(cx.listener(
                                         move |this, _, _, _| {
                                             this.core.extensions.restart(id_restart.clone());
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(community_update(community, ext).is_some(), |el| {
+                                let busy = community.busy.contains(&ext.id);
+                                el.child(
+                                    primary_btn(
+                                        SharedString::from(format!("ext-update-{idx}")),
+                                        if busy { "Updating…" } else { "Update" },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.community.install(&id_update);
                                         },
                                     )),
                                 )

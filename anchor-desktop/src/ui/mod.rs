@@ -174,6 +174,7 @@ impl GlobalView {
 enum ActiveInput {
     None,
     LogSearch,
+    ExtSearch,
     CmdName,
     CmdShell,
     VirtualWidth,
@@ -216,6 +217,9 @@ pub struct AnchorApp {
     virtual_height_draft: TextFieldState,
     match_phone_dpi: bool,
     log_search: TextFieldState,
+    ext_search: TextFieldState,
+    /// Whether the Extensions page shows the community list.
+    ext_browse: bool,
     active_input: ActiveInput,
     cmd_editing_id: Option<String>,
     cmd_name_draft: TextFieldState,
@@ -316,6 +320,8 @@ impl AnchorApp {
             virtual_height_draft: TextFieldState::new("1080"),
             match_phone_dpi: true,
             log_search: TextFieldState::default(),
+            ext_search: TextFieldState::default(),
+            ext_browse: false,
             active_input: ActiveInput::None,
             cmd_editing_id: None,
             cmd_name_draft: TextFieldState::default(),
@@ -425,7 +431,13 @@ impl AnchorApp {
         }
         if !self.palette_open {
             // Route keyboard input to focused inline text boxes (Logs search, Command creation, Virtual display).
-            let target = if self.active_input != ActiveInput::None {
+            let target = if self.route == Route::Global(GlobalView::Extensions) {
+                if self.ext_browse && self.core.community.state().enabled {
+                    ActiveInput::ExtSearch
+                } else {
+                    ActiveInput::None
+                }
+            } else if self.active_input != ActiveInput::None {
                 self.active_input
             } else if self.route == Route::Global(GlobalView::System) {
                 ActiveInput::LogSearch
@@ -435,6 +447,7 @@ impl AnchorApp {
             if target != ActiveInput::None {
                 let (field, opts) = match target {
                     ActiveInput::LogSearch => (&mut self.log_search, TextFieldOpts::default()),
+                    ActiveInput::ExtSearch => (&mut self.ext_search, TextFieldOpts::default()),
                     ActiveInput::CmdName => (&mut self.cmd_name_draft, TextFieldOpts::default()),
                     ActiveInput::CmdShell => (&mut self.cmd_shell_draft, TextFieldOpts::default()),
                     ActiveInput::VirtualWidth => (
@@ -460,6 +473,8 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Escape => {
                         if target == ActiveInput::LogSearch {
                             self.log_search.clear();
+                        } else if target == ActiveInput::ExtSearch {
+                            self.ext_search.clear();
                         } else {
                             self.active_input = ActiveInput::None;
                         }

@@ -385,7 +385,8 @@ impl AnchorApp {
                                     .text_color(fg)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::splash()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
                                         this.open_global(view);
                                         cx.notify();
                                     }))
