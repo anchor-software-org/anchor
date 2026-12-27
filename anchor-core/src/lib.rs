@@ -39,6 +39,7 @@ pub use display::{
 };
 pub use community::{
     CommunityExtension, CommunityHandle, CommunityPackage, CommunitySource, CommunityState,
+    FOLDER as COMMUNITY_FOLDER,
 };
 pub use extensions::{
     ExtensionManifest, ExtensionRecord, ExtensionsHandle, ExtensionsState, validate_manifest,

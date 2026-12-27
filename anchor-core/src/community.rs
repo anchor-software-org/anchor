@@ -22,6 +22,10 @@ use crate::{ExtensionManifest, ExtensionsHandle, SystemHandle, validate_manifest
 /// Written into folders installed from the list. Folders without it belong to
 /// the user and are never replaced or removed.
 pub(crate) const MARKER: &str = ".anchor-community";
+/// The same, for folders installed with [`CommunityHandle::install_folder`].
+const LOCAL_MARKER: &str = ".anchor-local";
+/// Where problems with installing a folder are kept in [`CommunityState::errors`].
+pub const FOLDER: &str = "/folder";
 const MAX_LIST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
@@ -202,6 +206,7 @@ impl From<ureq::Error> for Failure {
 enum Cmd {
     Refresh,
     Install(String),
+    InstallFolder(PathBuf),
     Remove(String),
 }
 
@@ -289,6 +294,11 @@ impl CommunityHandle {
         self.start(id, Cmd::Install(id.into()));
     }
 
+    /// Install a copy of a folder on this computer. Works without the public list.
+    pub fn install_folder(&self, folder: PathBuf) {
+        self.start(FOLDER, Cmd::InstallFolder(folder));
+    }
+
     pub fn remove(&self, id: &str) {
         self.start(id, Cmd::Remove(id.into()));
     }
@@ -322,6 +332,10 @@ impl Worker {
                 Cmd::Install(id) => {
                     let result = self.install(&id).await;
                     self.finish(&id, "install", result);
+                }
+                Cmd::InstallFolder(folder) => {
+                    let result = self.install_folder(folder).await;
+                    self.finish(FOLDER, "install", result);
                 }
                 Cmd::Remove(id) => {
                     let result = self.remove(&id).await;
@@ -404,10 +418,46 @@ impl Worker {
         Ok(())
     }
 
+    async fn install_folder(&self, folder: PathBuf) -> Result<(), Failure> {
+        let source = folder.clone();
+        let manifest = blocking(move || read_manifest(&source)).await?;
+        let id = manifest.id;
+        if id.starts_with('.') || id.contains(['/', '\\']) {
+            return Err(format!("Its id, '{id}', isn't valid.").into());
+        }
+        if manifest.exec[0].contains('/') && !folder.join(&manifest.exec[0]).is_file() {
+            return Err(format!("{} is missing. Build the extension first.", manifest.exec[0]).into());
+        }
+        let target = self.dir.join(&id);
+        let known = self.extensions.watch().borrow().extensions.iter().find(|e| e.id == id).cloned();
+        let existing = known.map(|e| e.dir).or(target.exists().then(|| target.clone()));
+        match existing {
+            // Installing the same folder again replaces the earlier copy.
+            Some(dir) if dir == target && is_installed_from_folder(&dir) => {}
+            Some(dir) if is_removable(&dir) => {
+                return Err(format!("{} is already installed. Remove it first.", manifest.name).into());
+            }
+            Some(dir) => {
+                return Err(format!("{} is already in {}.", manifest.name, dir.display()).into());
+            }
+            None => self.extensions.set_enabled(&id, false),
+        }
+        blocking(move || {
+            place(&target, |fresh| {
+                copy_folder(&folder, fresh)?;
+                fs::write(fresh.join(LOCAL_MARKER), "").map_err(cannot_save)
+            })
+        })
+        .await?;
+        self.extensions.rescan();
+        self.extensions.restart(&id);
+        Ok(())
+    }
+
     async fn remove(&self, id: &str) -> Result<(), Failure> {
         let target = self.dir.join(id);
-        if !is_installed_from_list(&target) {
-            return Err("It wasn't installed from the community list.".into());
+        if !is_removable(&target) {
+            return Err("You added its folder yourself, so Anchor won't delete it.".into());
         }
         self.extensions.set_enabled(id, false);
         self.extensions.set_pinned(id, false);
@@ -425,6 +475,15 @@ async fn blocking<T: Send + 'static>(
 
 fn is_installed_from_list(dir: &Path) -> bool {
     !dir.is_symlink() && dir.join(MARKER).is_file()
+}
+
+fn is_installed_from_folder(dir: &Path) -> bool {
+    !dir.is_symlink() && dir.join(LOCAL_MARKER).is_file()
+}
+
+/// Whether Anchor made this copy, so it may delete it.
+pub(crate) fn is_removable(dir: &Path) -> bool {
+    is_installed_from_list(dir) || is_installed_from_folder(dir)
 }
 
 /// The version of a folder installed from the list, or `None` for the user's own.
@@ -494,40 +553,93 @@ fn install_package(
         return Err("The download doesn't match the reviewed version.".into());
     }
 
-    // Unpack outside the extensions folder so a half-finished copy is never loaded.
-    let text = |e: io::Error| Failure::new("Anchor can't save its files.", e);
-    let extensions_dir = target.parent().ok_or("Anchor can't find the extensions folder.")?;
-    fs::create_dir_all(extensions_dir).map_err(text)?;
-    let staging = extensions_dir.with_file_name(".extension-install");
-    if staging.exists() {
-        fs::remove_dir_all(&staging).map_err(text)?;
-    }
-    let result = (|| {
-        let fresh = staging.join("new");
-        fs::create_dir_all(&fresh).map_err(text)?;
-        unpack(&bytes, &fresh)?;
-        let manifest = fs::read_to_string(fresh.join("manifest.json"))
-            .map_err(|e| Failure::new(DAMAGED, format!("manifest.json: {e}")))?;
-        let manifest: ExtensionManifest =
-            serde_json::from_str(&manifest).map_err(|e| Failure::new(DAMAGED, format!("manifest.json: {e}")))?;
-        validate_manifest(&manifest).map_err(|e| Failure::new(DAMAGED, e))?;
+    place(target, |fresh| {
+        unpack(&bytes, fresh)?;
+        let manifest = read_manifest(fresh).map_err(|e| Failure::new(DAMAGED, e.detail))?;
         if manifest.id != *id || manifest.version != *version {
             return Err("The package doesn't match its listing.".into());
         }
-        fs::write(fresh.join(MARKER), format!("{version}\n")).map_err(text)?;
+        fs::write(fresh.join(MARKER), format!("{version}\n")).map_err(cannot_save)
+    })
+}
+
+fn cannot_save(err: io::Error) -> Failure {
+    Failure::new("Anchor can't save its files.", err)
+}
+
+fn read_manifest(dir: &Path) -> Result<ExtensionManifest, Failure> {
+    let text = fs::read_to_string(dir.join("manifest.json"))
+        .map_err(|e| Failure::new("That folder has no manifest.json.", e))?;
+    let invalid = |e: String| Failure::from(format!("Its manifest.json isn't valid: {e}."));
+    let manifest: ExtensionManifest =
+        serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+    validate_manifest(&manifest).map_err(|e| invalid(e.to_string()))?;
+    Ok(manifest)
+}
+
+/// Fill a new folder, then swap it in for `target`. On failure `target` is unchanged.
+fn place(
+    target: &Path,
+    fill: impl FnOnce(&Path) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    // Work outside the extensions folder so a half-finished copy is never loaded.
+    let extensions_dir = target.parent().ok_or("Anchor can't find the extensions folder.")?;
+    fs::create_dir_all(extensions_dir).map_err(cannot_save)?;
+    let staging = extensions_dir.with_file_name(".extension-install");
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(cannot_save)?;
+    }
+    let result = (|| {
+        let fresh = staging.join("new");
+        fs::create_dir_all(&fresh).map_err(cannot_save)?;
+        fill(&fresh)?;
         let old = staging.join("old");
         if target.exists() {
-            fs::rename(target, &old).map_err(text)?;
+            fs::rename(target, &old).map_err(cannot_save)?;
         }
         fs::rename(&fresh, target).map_err(|err| {
             if old.exists() {
                 let _ = fs::rename(&old, target);
             }
-            text(err)
+            cannot_save(err)
         })
     })();
     let _ = fs::remove_dir_all(&staging);
     result
+}
+
+/// Copy an extension's folder, leaving out hidden files and build output.
+fn copy_folder(from: &Path, to: &Path) -> Result<(), Failure> {
+    let cannot_read = |e: io::Error| Failure::new("Anchor can't read that folder.", e);
+    let (mut files, mut bytes) = (0, 0);
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        fs::create_dir_all(to.join(&folder)).map_err(cannot_save)?;
+        for entry in fs::read_dir(from.join(&folder)).map_err(cannot_read)? {
+            let entry = entry.map_err(cannot_read)?;
+            let name = entry.file_name();
+            let shown = name.to_string_lossy();
+            let build_output = folder.as_os_str().is_empty() && (shown == "target" || shown == "dist");
+            if shown.starts_with('.') || shown == "__pycache__" || build_output {
+                continue;
+            }
+            let path = folder.join(&name);
+            let kind = entry.file_type().map_err(cannot_read)?;
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                files += 1;
+                bytes += entry.metadata().map_err(cannot_read)?.len();
+                if files > MAX_FILES || bytes > MAX_UNPACKED_BYTES {
+                    return Err("That folder is too big to be an extension.".into());
+                }
+                fs::copy(entry.path(), to.join(path)).map_err(cannot_save)?;
+            } else {
+                return Err(format!("It contains a link ({}), which isn't supported.", path.display()).into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Unpack a `.tar.gz`, accepting only plain files and folders inside `dest`.
@@ -807,5 +919,38 @@ mod tests {
 
         let offline = download("http://127.0.0.1:1/", 1).unwrap_err();
         assert_eq!(offline.message, "Can't reach GitHub. Check your internet connection.");
+    }
+
+    #[tokio::test]
+    async fn installs_a_folder_without_the_public_list() {
+        let f = Fixture::new();
+        let source = f.dir.path().join("source");
+        let install = async || {
+            f.community.install_folder(source.clone());
+            f.until(|s| s.busy.is_empty()).await.errors.get(FOLDER).cloned()
+        };
+        fs::create_dir_all(source.join("target")).unwrap();
+        fs::write(source.join("target/big"), "x").unwrap();
+        assert!(install().await.unwrap().contains("no manifest.json"));
+
+        let manifest = r#"{"id":"demo","name":"Demo","exec":["./run.sh"]}"#;
+        fs::write(source.join("manifest.json"), manifest).unwrap();
+        assert!(install().await.unwrap().contains("Build the extension first"));
+
+        fs::write(source.join("run.sh"), "one").unwrap();
+        assert_eq!(install().await, None);
+        fs::write(source.join("run.sh"), "two").unwrap();
+        assert_eq!(install().await, None);
+        assert_eq!(fs::read_to_string(f.target().join("run.sh")).unwrap(), "two");
+        assert!(!f.target().join("target").exists());
+        assert!(f.requests.lock().unwrap().is_empty());
+
+        f.community.remove("demo");
+        f.until(|s| s.busy.is_empty()).await;
+        assert!(!f.target().exists() && source.join("run.sh").exists());
+
+        // A folder the user put there is left alone.
+        fs::create_dir_all(f.target()).unwrap();
+        assert!(install().await.unwrap().contains("already in"));
     }
 }

@@ -17,6 +17,10 @@ The list pins one version and SHA-256 checksum per extension. Anchor downloads `
 
 To try a local list, run a debug build with `ANCHOR_COMMUNITY_SOURCE=http://127.0.0.1:<port>`. Anchor reads `/extensions.json` and `/<owner>/<repo>/releases/download/<version>/` from it.
 
+### Installing from a folder
+
+Open **Extensions**, click **Install from folder**, and choose the folder that has `manifest.json` in it. Anchor copies it, leaving out hidden files, `target/` and `dist/`. Choose the same folder again to replace the copy after a change.
+
 ### Directory layout
 
 ```text

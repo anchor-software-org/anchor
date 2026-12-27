@@ -1,7 +1,7 @@
 //! Local Extensions management view and native GPUI renderer for
 //! `org.anchor.ui@1` declarative UI trees.
 
-use anchor_core::{CommunityExtension, CommunityState, ExtensionRecord};
+use anchor_core::{COMMUNITY_FOLDER, CommunityExtension, CommunityState, ExtensionRecord};
 use anchor_sdk::ui::{
     ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiTone,
 };
@@ -88,7 +88,23 @@ impl AnchorApp {
                     .child(tab("ext-tab-browse", "Browse", true, cx)),
             )
             .child(match (browse, community.enabled) {
-                (false, _) => buttons.child(quiet_btn("ext-rescan", "Rescan").on_click(
+                (false, _) => buttons.child(
+                    primary_btn("ext-install-folder", if community.busy.contains(COMMUNITY_FOLDER) {
+                        "Installing…"
+                    } else {
+                        "Install from folder"
+                    })
+                    .on_click(cx.listener(|this, _, _, _| {
+                        let community = this.core.community.clone();
+                        this.rt.spawn_blocking(move || {
+                            let picker = rfd::FileDialog::new()
+                                .set_title("Choose an extension folder");
+                            if let Some(folder) = picker.pick_folder() {
+                                community.install_folder(folder);
+                            }
+                        });
+                    })),
+                ).child(quiet_btn("ext-rescan", "Rescan").on_click(
                     cx.listener(|this, _, _, _| this.core.extensions.rescan()),
                 )),
                 (true, false) => buttons,
@@ -107,8 +123,14 @@ impl AnchorApp {
                 .child(self.render_community(&community, &state.extensions, cx))
                 .into_any_element();
         }
-        page.when(state.extensions.is_empty(), |el| {
-            el.child(empty_state("No extensions installed. Find some under Browse."))
+        page.children(community.errors.get(COMMUNITY_FOLDER).map(|err| {
+            div()
+                .text_size(px(12.0))
+                .text_color(theme::danger())
+                .child(err.clone())
+        }))
+        .when(state.extensions.is_empty(), |el| {
+            el.child(empty_state("No extensions installed. Install one from a folder, or look under Browse."))
         })
         .children(
             state
@@ -503,7 +525,7 @@ impl AnchorApp {
                                     )),
                                 )
                             })
-                            .when(ext.installed_version.is_some(), |el| {
+                            .when(ext.removable, |el| {
                                 el.child(
                                     quiet_btn(
                                         SharedString::from(format!("ext-remove-{idx}")),
