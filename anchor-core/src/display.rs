@@ -89,6 +89,37 @@ pub struct DisplayState {
     pub peer_metrics: HashMap<PeerId, CaptureMetrics>,
 }
 
+/// A phone and the output it is on, whichever side started it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayViewer {
+    pub peer: PeerId,
+    pub output: OutputId,
+    pub state: DisplaySessionState,
+}
+
+impl DisplayState {
+    /// Everyone watching a display. Use this rather than `sessions`, which only
+    /// holds what the desktop started.
+    pub fn viewers(&self) -> Vec<DisplayViewer> {
+        let started_here = self.sessions.iter().map(|s| DisplayViewer {
+            peer: s.peer,
+            output: s.output.clone(),
+            state: s.state.clone(),
+        });
+        let mut by_phone: Vec<_> = self
+            .remote_screen_starts
+            .iter()
+            .map(|(peer, output)| DisplayViewer {
+                peer: *peer,
+                output: OutputId(output.clone()),
+                state: DisplaySessionState::Live,
+            })
+            .collect();
+        by_phone.sort_by_key(|v| v.peer.0);
+        started_here.chain(by_phone).collect()
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DisplayError {
     #[error("peer is not connected on a QUIC link")]
@@ -184,6 +215,10 @@ enum Cmd {
     Stop {
         id: DisplaySessionId,
         reply: oneshot::Sender<Result<(), DisplayError>>,
+    },
+    StopViewer {
+        peer: PeerId,
+        reply: oneshot::Sender<()>,
     },
     RemoveVirtualOutput {
         id: OutputId,
@@ -422,6 +457,16 @@ impl DisplayHandle {
             .await
             .map_err(|_| DisplayError::Closed)?;
         rx.await.map_err(|_| DisplayError::Closed)?
+    }
+
+    /// Stop whatever `peer` is watching, whichever side started it.
+    pub async fn stop_viewer(&self, peer: PeerId) -> Result<(), DisplayError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Cmd::StopViewer { peer, reply: tx })
+            .await
+            .map_err(|_| DisplayError::Closed)?;
+        rx.await.map_err(|_| DisplayError::Closed)
     }
 
     pub async fn remove_virtual_output(&self, id: OutputId) -> Result<(), DisplayError> {
@@ -786,6 +831,8 @@ async fn run_display_actor(
                     broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                 }
 
+                // One view per phone: this replaces anything the phone started.
+                state.remote_screen_starts.remove(&peer);
                 let id = DisplaySessionId(ids.next());
                 sessions.insert(
                     id,
@@ -834,9 +881,29 @@ async fn run_display_actor(
                     let _ = reply.send(Err(DisplayError::UnknownSession(id)));
                 }
             }
+            Cmd::StopViewer { peer, reply } => {
+                state.remote_screen_starts.remove(&peer);
+                state.peer_metrics.remove(&peer);
+                active_streams.remove(&peer);
+                let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
+                let outputs_changed =
+                    drop_peer_sessions(&mut state, &mut sessions, backend.as_ref(), peer);
+                if let Ok(Some((cur_gen, session))) =
+                    peers.session_for(peer, LinkPreference::QuicOnly).await
+                    && let Some(&cid) = open_outbound.get(&(peer, cur_gen))
+                {
+                    send_screen_stop_and_idle(&session, cid).await;
+                }
+                if outputs_changed {
+                    broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
+                }
+                publish(&mut state, &sessions, &state_tx);
+                let _ = reply.send(());
+            }
             Cmd::RemoveVirtualOutput { id, reply } => {
                 // Collect every peer actively streaming this output (either via a desktop-created
-                // DisplaySession or via a phone-initiated remote_screen_start / selected_output).
+                // DisplaySession or via a phone-initiated remote_screen_start). A phone that only
+                // picked it earlier may be watching something else.
                 let mut affected_peers: Vec<(PeerId, Option<SessionGen>)> = Vec::new();
                 let mut removed_session_ids = Vec::new();
                 for (sid, s) in &sessions {
@@ -847,11 +914,6 @@ async fn run_display_actor(
                 }
                 for sid in removed_session_ids {
                     sessions.remove(&sid);
-                }
-                for (peer, sel_out) in &selected_outputs {
-                    if *sel_out == id.0 && !affected_peers.iter().any(|(p, _)| p == peer) {
-                        affected_peers.push((*peer, None));
-                    }
                 }
                 for (peer, start_out) in &state.remote_screen_starts {
                     if *start_out == id.0 && !affected_peers.iter().any(|(p, _)| p == peer) {
@@ -1039,7 +1101,12 @@ async fn run_display_actor(
                     type_url, payload, ..
                 } if type_url == screen::START_TYPE_URL => {
                     if let Ok(start) = screen::decode_start(&payload) {
-                        let resolved = if !start.output_id.is_empty() {
+                        let current = active_output(&state, &sessions, peer).map(str::to_string);
+                        let resolved = if start.output_id.is_empty()
+                            && let Some(current) = current.clone()
+                        {
+                            current
+                        } else if !start.output_id.is_empty() {
                             // Unknown names pass through: capture waits briefly for a
                             // new output, then reports the failure to the phone.
                             resolve_output(&state.outputs, &start.output_id)
@@ -1051,8 +1118,17 @@ async fn run_display_actor(
                                 .or_else(|| state.outputs.first().map(|o| o.name.clone()))
                                 .unwrap_or_default()
                         };
-                        state.remote_screen_starts.insert(peer, resolved.clone());
-                        let _ = state_tx.send(state.clone());
+                        // One view per phone: this replaces anything the desktop
+                        // started, unless it is the same output.
+                        if current.as_deref() != Some(resolved.as_str())
+                            || state.remote_screen_starts.contains_key(&peer)
+                        {
+                            state.remote_screen_starts.insert(peer, resolved.clone());
+                            if drop_peer_sessions(&mut state, &mut sessions, backend.as_ref(), peer) {
+                                broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
+                            }
+                        }
+                        publish(&mut state, &sessions, &state_tx);
                         if let (Some(&cid), Some(&flow_id)) = (
                             open_outbound.get(&(peer, generation)),
                             flow_ids.get(&(peer, generation)),
@@ -1314,6 +1390,36 @@ fn fallback_output(
         .or_else(|| candidates().find(|o| !o.is_virtual))
         .or_else(|| candidates().next())
         .map(|o| o.name.clone())
+}
+
+/// Forget the sessions the desktop started for `peer` and unplug virtual outputs
+/// nobody else is watching. Returns whether the output list changed.
+fn drop_peer_sessions(
+    state: &mut DisplayState,
+    sessions: &mut HashMap<DisplaySessionId, DisplaySession>,
+    backend: &dyn OutputBackend,
+    peer: PeerId,
+) -> bool {
+    let mut extended = Vec::new();
+    sessions.retain(|_, s| {
+        if s.peer == peer && matches!(s.mode, DisplayMode::Extend { .. }) {
+            extended.push(s.output.clone());
+        }
+        s.peer != peer
+    });
+    let mut changed = false;
+    for output in extended {
+        let in_use = sessions
+            .values()
+            .any(|s| s.state == DisplaySessionState::Live && s.output == output)
+            || state.remote_screen_starts.values().any(|o| *o == output.0);
+        if !in_use && state.outputs.iter().any(|o| o.id == output) {
+            let _ = backend.remove_virtual_output(&output);
+            state.outputs.retain(|o| o.id != output);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Point everything `peer` is watching at `output`.

@@ -61,6 +61,9 @@ pub struct TestPhonePeer {
     reassembler: Reassembler,
     /// Desktop stream clock of the last complete frame, in microseconds.
     pub last_frame_pts_us: u64,
+    /// Number of the last complete frame. Like the Android app, anything not
+    /// newer is thrown away, even after a stream restarts.
+    last_sequence: Option<u64>,
 }
 
 impl TestPhonePeer {
@@ -176,6 +179,7 @@ impl TestPhonePeer {
             events,
             reassembler: Reassembler::default(),
             last_frame_pts_us: 0,
+            last_sequence: None,
         }
     }
 
@@ -276,6 +280,10 @@ impl TestPhonePeer {
                 self.flow_id,
             ) {
                 if let Ok((header, _)) = FrameHeader::decode(&dgram) {
+                    if self.last_sequence.is_some_and(|last| header.sequence <= last) {
+                        continue;
+                    }
+                    self.last_sequence = Some(header.sequence);
                     self.last_frame_pts_us = header.presentation_time_us;
                 }
                 return Ok(au);

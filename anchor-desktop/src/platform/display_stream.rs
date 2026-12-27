@@ -148,6 +148,15 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
     });
 }
 
+/// Frame number to start a stream at. A phone keeps one flow across streams and
+/// drops frames numbered below the last it showed, so restarting at zero leaves
+/// it blank until the new stream outlasts the old one. Milliseconds since the
+/// first stream always run ahead of the frame count (at most 120 per second).
+fn first_sequence() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// The output being captured is gone. Offer the ones still visible, except for
 /// portal streams: those end when the user stops sharing, so do not move on.
 fn report_missing_output(
@@ -245,7 +254,7 @@ fn run_capture_and_stream(
     let mut encoder: Option<VaapiEncoder> = None;
     let mut enc_dims = (0u32, 0u32);
     let mut cpu_fallback = false;
-    let mut seq = 0u64;
+    let mut seq = first_sequence();
     let started = Instant::now();
     let sys_settings = system.state().settings;
     let target_fps = sys_settings.encode_fps.clamp(15, 120);

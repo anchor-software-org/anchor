@@ -33,7 +33,7 @@ pub use capabilities::{
 pub use clipboard::{ClipboardError, ClipboardHandle, ClipboardItem, ClipboardState};
 pub use display::{
     CaptureMetrics, DisplayError, DisplayHandle, DisplayMode, DisplaySession, DisplaySessionState,
-    DisplayState, DisplayStreamEvent, OutputBackend, OutputInfo, PeerDisplayInfo,
+    DisplayState, DisplayStreamEvent, DisplayViewer, OutputBackend, OutputInfo, PeerDisplayInfo,
     VirtualOutputBackend,
 };
 pub use extensions::{

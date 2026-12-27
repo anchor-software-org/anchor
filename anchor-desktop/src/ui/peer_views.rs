@@ -184,7 +184,7 @@ impl AnchorApp {
             .core
             .display
             .state()
-            .sessions
+            .viewers()
             .into_iter()
             .filter(|s| s.peer == peer_id)
             .collect();
@@ -495,20 +495,19 @@ impl AnchorApp {
                         .border_color(theme::border())
                         .flex()
                         .flex_col()
-                        .children(sessions.into_iter().map(|s| {
-                            let id = s.id;
+                        .children(sessions.into_iter().enumerate().map(|(n, s)| {
                             list_row(
                                 format!("Display {}", s.output.0),
                                 display_state_label(&s.state),
                                 Some(
                                     quiet_btn(
-                                        SharedString::from(format!("ov-stop-{}", id.0)),
+                                        SharedString::from(format!("ov-stop-{n}")),
                                         "Stop",
                                     )
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         let d = this.core.display.clone();
                                         this.rt.spawn(async move {
-                                            let _ = d.stop_session(id).await;
+                                            let _ = d.stop_viewer(peer_id).await;
                                         });
                                     }))
                                     .into_any_element(),

@@ -248,3 +248,24 @@ async fn picked_monitor_survives_another_being_unplugged() {
 
     phone.disconnect().await;
 }
+
+/// A phone that watched for a while must see the next stream at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_stream_shows_immediately() {
+    let sway = HeadlessSway::start();
+    let _probe = WaylandInputProbe::connect(&sway.wayland_socket_path(), 3);
+    let id = PhoneIdentity::generate(0x68, "Phone");
+    let anchor = sway.spawn_anchor(&[id.to_trusted_peer()]);
+    let mut phone = TestPhonePeer::connect(id, &anchor.ready).await;
+
+    phone.send_screen_start("HEADLESS-1").await;
+    for _ in 0..180 {
+        phone.recv_h264_frame(FRAME).await.unwrap();
+    }
+    phone.send_screen_stop().await;
+    phone.wait_screen_status(ScreenState::Stopped, FRAME).await.unwrap();
+    phone.send_screen_start("HEADLESS-2").await;
+    recv_sps_idr_with_dims(&mut phone, 1920, 1080, Duration::from_millis(1500)).await;
+
+    phone.disconnect().await;
+}
