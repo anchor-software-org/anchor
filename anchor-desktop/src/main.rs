@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use anchor::{
     platform::{
-        AppCommand, camera as v4l_camera,
+        AppCommand, audio as pw_audio, camera as v4l_camera,
         capabilities::{PlatformPlan, WindowControl},
         clipboard as wl_clipboard, discovery, display_stream, input as wl_input,
         media as mpris_media, notifications as desktop_notifications, output_watcher,
@@ -399,7 +399,8 @@ fn main() {
     // Bridge incoming peer clipboard records -> local Wayland clipboard (wl-copy)
     // AND watch local Wayland clipboard -> auto-send to connected peers (loop-free).
     wl_clipboard::spawn_bridge(core.clone(), rt_handle.clone());
-    v4l_camera::spawn(core.clone(), rt_handle.clone());
+    v4l_camera::spawn(core.clone(), rt_handle.clone(), &config_dir);
+    pw_audio::spawn(core.clone(), rt_handle.clone());
     mpris_media::spawn(core.clone(), rt_handle.clone());
 
     // Start LAN mDNS (_anchor._udp) + USB tether UDP 5028 discovery.

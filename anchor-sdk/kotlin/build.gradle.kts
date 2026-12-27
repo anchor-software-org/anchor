@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-version = "2.0.0"
+version = "2.1.0"
 
 android {
     namespace = "org.anchor.sdk"
@@ -55,7 +55,7 @@ dependencies {
     // Generated capability messages are part of the public SDK surface, so
     // consumers compiling against ClipboardProtocol also need the lite
     // runtime on their classpath.
-    api("com.google.protobuf:protobuf-javalite:4.36.2")
+    api("com.google.protobuf:protobuf-javalite:4.37.1")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
     testImplementation(libs.junit)

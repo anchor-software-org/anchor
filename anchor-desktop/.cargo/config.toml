@@ -1,2 +1,5 @@
 [env]
-FFMPEG_SYS_NEXT_CONFIGURE_ARGS = "--disable-everything --enable-decoder=h264 --enable-parser=h264 --enable-encoder=libx264 --enable-encoder=h264_vaapi --enable-filter=buffer --enable-filter=buffersink --enable-filter=scale_vaapi"
+# --enable-libdrm is required for zero-copy capture: without it every DMA-BUF
+# import fails with ENOSYS (-38) and frames take the CPU path. The fork's
+# `build-drm` feature does not pass this flag, so it has to be listed here.
+FFMPEG_SYS_NEXT_CONFIGURE_ARGS = "--disable-everything --enable-decoder=h264 --enable-parser=h264 --enable-encoder=libx264 --enable-encoder=h264_vaapi --enable-filter=buffer --enable-filter=buffersink --enable-filter=scale_vaapi --enable-libdrm"

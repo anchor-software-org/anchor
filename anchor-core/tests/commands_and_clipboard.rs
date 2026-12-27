@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use anchor_core::{
-    AnchorCore, CoreConfig, EnvironmentCapabilities, PeerDisplayInfo, SavedCommand,
-    VirtualOutputBackend,
+    AnchorCore, ClipboardError, CoreConfig, EnvironmentCapabilities, OperationId, PeerDisplayInfo,
+    SavedCommand, VirtualOutputBackend,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
@@ -284,4 +284,153 @@ async fn supervised_command_can_be_tracked_and_killed_cleanly() {
     .expect("killed command should exit and clear from running list");
 
     m.core.shutdown().await;
+}
+
+#[tokio::test]
+async fn clipboard_png_bidirectional_sync_echo_suppression_and_validation_over_quic() {
+    let a = TestMachine::start(0x41, "png-machine-a");
+    let b = TestMachine::start(0x42, "png-machine-b");
+    pair_and_connect(&a, &b).await;
+
+    let mut png_a = clipboard::PNG_MAGIC.to_vec();
+    png_a.extend_from_slice(b"\x00\x00\x00\x0dIHDRsample-png-payload-a");
+
+    // 1. Reject non-PNG magic bytes and oversized payloads before touching the wire.
+    assert!(matches!(
+        a.core
+            .clipboard
+            .publish_local_png(b"not-a-png".to_vec(), &[b.id])
+            .await,
+        Err(ClipboardError::InvalidPng(_))
+    ));
+    let mut oversized = clipboard::PNG_MAGIC.to_vec();
+    oversized.resize(clipboard::MAX_PNG_BYTES + 1, 0xAB);
+    assert!(matches!(
+        a.core
+            .clipboard
+            .publish_local_png(oversized.clone(), &[b.id])
+            .await,
+        Err(ClipboardError::PayloadTooLarge {
+            size,
+            max
+        }) if size == clipboard::MAX_PNG_BYTES + 1 && max == clipboard::MAX_PNG_BYTES
+    ));
+    assert!(matches!(
+        b.core
+            .clipboard
+            .receive_png_from_peer(a.id, OperationId(999), b"bad".to_vec())
+            .await,
+        Err(ClipboardError::InvalidPng(_))
+    ));
+    assert!(matches!(
+        b.core
+            .clipboard
+            .receive_png_from_peer(a.id, OperationId(1000), oversized)
+            .await,
+        Err(ClipboardError::PayloadTooLarge { .. })
+    ));
+
+    // 2. Publish valid PNG from A -> B over real QUIC.
+    let sent = a
+        .core
+        .clipboard
+        .publish_local_png(png_a.clone(), &[b.id])
+        .await
+        .expect("publish_local_png A -> B");
+    assert!(sent, "fresh local PNG should send");
+
+    // Duplicate local PNG on A is suppressed.
+    let dup = a
+        .core
+        .clipboard
+        .publish_local_png(png_a.clone(), &[b.id])
+        .await
+        .expect("duplicate PNG check");
+    assert!(!dup, "duplicate local PNG must be suppressed");
+
+    // Machine B receives the PNG over QUIC.
+    let mut b_rx = b.core.clipboard.watch();
+    let received_on_b = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if b_rx.borrow().last_applied_png.as_deref() == Some(png_a.as_slice()) {
+                return true;
+            }
+            if b_rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for PNG on Machine B");
+    assert!(received_on_b);
+    assert!(b.core.clipboard.state().last_applied_png_hash.is_some());
+    assert_eq!(b.core.clipboard.state().outbound_sent_count, 0);
+
+    // 3. Echo suppression: when B's local OS clipboard watcher sees the PNG just
+    // applied from A, `publish_local_png` MUST suppress it (no echo loop).
+    let echoed = b
+        .core
+        .clipboard
+        .publish_local_png(png_a.clone(), &[a.id])
+        .await
+        .expect("PNG echo suppression check");
+    assert!(!echoed, "remote clipboard PNG must never echo back");
+    assert_eq!(b.core.clipboard.state().outbound_sent_count, 0);
+
+    // 4. Reverse direction: B publishes a fresh PNG back to A over QUIC.
+    let mut png_b = clipboard::PNG_MAGIC.to_vec();
+    png_b.extend_from_slice(b"\x00\x00\x00\x0dIHDRsample-png-payload-b");
+    png_b.resize(2 * 1024 * 1024 + 13, 0x5a);
+    let sent_back = b
+        .core
+        .clipboard
+        .publish_local_png(png_b.clone(), &[a.id])
+        .await
+        .expect("publish_local_png B -> A");
+    assert!(sent_back);
+
+    let mut a_rx = a.core.clipboard.watch();
+    let received_on_a = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if a_rx.borrow().last_applied_png.as_deref() == Some(png_b.as_slice()) {
+                return true;
+            }
+            if a_rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for PNG on Machine A");
+    assert!(received_on_a);
+
+    // Echo suppression on A too.
+    let echoed_a = a
+        .core
+        .clipboard
+        .publish_local_png(png_b.clone(), &[b.id])
+        .await
+        .expect("PNG echo suppression on A");
+    assert!(!echoed_a);
+
+    // 5. Direct `receive_png_from_peer` deduplicates by (source, op_id).
+    let mut png_c = clipboard::PNG_MAGIC.to_vec();
+    png_c.extend_from_slice(b"\x00\x00\x00\x0dIHDRdirect-receive-c");
+    assert!(
+        a.core
+            .clipboard
+            .receive_png_from_peer(b.id, OperationId(7777), png_c.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !a.core
+            .clipboard
+            .receive_png_from_peer(b.id, OperationId(7777), png_c)
+            .await
+            .unwrap()
+    );
+
+    a.core.shutdown().await;
+    b.core.shutdown().await;
 }

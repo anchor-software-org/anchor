@@ -17,7 +17,7 @@ use std::{
 
 use anchor_core::{AnchorCore, MediaTrack};
 use anchor_sdk::{
-    PeerConnectionState, PeerEvent, SessionEvent, media,
+    PeerConnectionState, PeerEvent, PeerId, SessionEvent, SessionGen, media,
     v2::capabilities::media::MediaCommandKind,
 };
 use tokio::{
@@ -154,8 +154,8 @@ pub fn should_publish_track(
     now: Instant,
     force_sync: bool,
 ) -> bool {
-    if force_sync {
-        return current.is_some();
+    if force_sync && current.is_some() {
+        return true;
     }
     if current != last_published {
         return true;
@@ -167,6 +167,62 @@ pub fn should_publish_track(
         return true;
     }
     false
+}
+
+/// Last track delivered to each phone, keyed by the session it was sent on.
+///
+/// A reconnecting phone starts out blank, so state sent on an earlier session
+/// must not suppress sending the same (possibly paused) track again.
+#[derive(Default)]
+struct PublishLedger {
+    sent: HashMap<PeerId, SentTrack>,
+}
+
+struct SentTrack {
+    generation: SessionGen,
+    track: Option<MediaTrack>,
+    at: Instant,
+}
+
+impl PublishLedger {
+    /// Sessions that need `current` sent to them now.
+    fn due(
+        &self,
+        sessions: &[(PeerId, SessionGen)],
+        current: Option<&MediaTrack>,
+        now: Instant,
+        force_sync: bool,
+    ) -> Vec<(PeerId, SessionGen)> {
+        sessions
+            .iter()
+            .copied()
+            .filter(|(peer, generation)| {
+                let sent = self.sent.get(peer).filter(|s| s.generation == *generation);
+                should_publish_track(
+                    current,
+                    sent.and_then(|s| s.track.as_ref()),
+                    sent.map(|s| s.at),
+                    now,
+                    force_sync,
+                )
+            })
+            .collect()
+    }
+
+    /// Record a successful send. Failed sends stay due and are retried.
+    fn record(
+        &mut self,
+        (peer, generation): (PeerId, SessionGen),
+        track: Option<MediaTrack>,
+        at: Instant,
+    ) {
+        self.sent.insert(peer, SentTrack { generation, track, at });
+    }
+
+    fn retain_connected(&mut self, sessions: &[(PeerId, SessionGen)]) {
+        self.sent
+            .retain(|peer, s| sessions.contains(&(*peer, s.generation)));
+    }
 }
 
 /// Spawn all three halves of the native Linux MPRIS2 media bridge:
@@ -375,8 +431,8 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
     let Ok(conn) = zbus::Connection::session().await else {
         return;
     };
-    let mut last_published: Option<MediaTrack> = None;
-    let mut last_sent_at: Option<Instant> = None;
+    let mut ledger = PublishLedger::default();
+    let mut last_logged: Option<(String, bool)> = None;
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -394,28 +450,20 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
         let current = query_local_media_track(&conn).await;
 
         let now = Instant::now();
-        if !should_publish_track(
-            current.as_ref(),
-            last_published.as_ref(),
-            last_sent_at,
-            now,
-            force_sync,
-        ) {
-            continue;
-        }
-
-        let targets: Vec<_> = core
+        let sessions: Vec<_> = core
             .peers
             .peers()
             .into_iter()
-            .filter(|p| {
-                matches!(p.connection, PeerConnectionState::Connected { .. })
-                    && p.has_capability(media::CAPABILITY_NAME, media::CAPABILITY_MAJOR)
+            .filter(|p| p.may_support(media::CAPABILITY_NAME, media::CAPABILITY_MAJOR))
+            .filter_map(|p| match p.connection {
+                PeerConnectionState::Connected { generation, .. } => Some((p.id, generation)),
+                _ => None,
             })
-            .map(|p| p.id)
             .collect();
+        ledger.retain_connected(&sessions);
 
-        if targets.is_empty() {
+        let due = ledger.due(&sessions, current.as_ref(), now, force_sync);
+        if due.is_empty() {
             continue;
         }
 
@@ -428,15 +476,16 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
         });
 
         let mut any_sent = false;
-        for peer in targets {
-            if core.media.publish_state(peer, wire_track.clone()).await.is_ok() {
+        for session in due {
+            if core.media.publish_state(session.0, wire_track.clone()).await.is_ok() {
+                ledger.record(session, current.clone(), now);
                 any_sent = true;
             }
         }
 
         if any_sent {
-            if current.as_ref().map(|t| (&t.title, t.playing))
-                != last_published.as_ref().map(|t| (&t.title, t.playing))
+            let summary = current.as_ref().map(|t| (t.title.clone(), t.playing));
+            if summary != last_logged
                 && let Some(ref track) = current
             {
                 core.system.push_log(format!(
@@ -445,8 +494,7 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
                     if track.playing { "Playing" } else { "Paused" }
                 ));
             }
-            last_published = current;
-            last_sent_at = Some(now);
+            last_logged = summary;
         }
     }
 }
@@ -818,5 +866,111 @@ mod tests {
             true
         ));
         assert!(!should_publish_track(None, None, None, t0, true));
+    }
+
+    // ── Property tests ──────────────────────────────────────────────────────
+
+    use proptest::prelude::*;
+
+    /// One step in the life of a desktop with up to three phones.
+    #[derive(Clone, Debug)]
+    enum Step {
+        Connect(u8),
+        Disconnect(u8),
+        Player(Option<(u8, bool)>),
+        Wait(u64),
+        /// Poll once. Sends to phones in the bitmask fail.
+        Poll { failing: u8, force: bool },
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            2 => (0u8..3).prop_map(Step::Connect),
+            1 => (0u8..3).prop_map(Step::Disconnect),
+            2 => proptest::option::of((0u8..3, any::<bool>())).prop_map(Step::Player),
+            2 => (0u64..40_000).prop_map(Step::Wait),
+            4 => (0u8..8, any::<bool>()).prop_map(|(failing, force)| Step::Poll { failing, force }),
+        ]
+    }
+
+    fn snapshot(player: Option<(u8, bool)>) -> Option<MediaTrack> {
+        player.map(|(title, playing)| MediaTrack {
+            title: format!("track {title}"),
+            artist: "artist".into(),
+            album: String::new(),
+            playing,
+            artwork_jpeg: Vec::new(),
+        })
+    }
+
+    proptest! {
+        /// Whatever happened before, a poll whose sends succeed leaves every
+        /// connected phone showing the desktop's track, and an immediate second
+        /// poll has nothing left to send.
+        #[test]
+        fn phones_converge_on_the_desktop_track(steps in prop::collection::vec(step(), 1..60)) {
+            let mut now = Instant::now();
+            let mut ledger = PublishLedger::default();
+            let mut player: Option<(u8, bool)> = None;
+            let mut next_gen = 0u64;
+            // What each connected phone displays; a new connection starts blank.
+            let mut phones: HashMap<PeerId, (SessionGen, Option<MediaTrack>)> = HashMap::new();
+            let id = |n: u8| PeerId([n; 32]);
+
+            let healthy_poll = Step::Poll { failing: 0, force: false };
+            for step in steps.into_iter().chain([healthy_poll]) {
+                match step {
+                    Step::Connect(n) => {
+                        next_gen += 1;
+                        phones.insert(id(n), (SessionGen(next_gen), None));
+                    }
+                    Step::Disconnect(n) => {
+                        phones.remove(&id(n));
+                    }
+                    Step::Player(p) => player = p,
+                    Step::Wait(ms) => now += Duration::from_millis(ms),
+                    Step::Poll { failing, force } => {
+                        let sessions: Vec<_> = phones.iter().map(|(p, (g, _))| (*p, *g)).collect();
+                        let current = snapshot(player);
+                        ledger.retain_connected(&sessions);
+                        for (peer, generation) in ledger.due(&sessions, current.as_ref(), now, force) {
+                            if failing & (1 << peer.0[0]) == 0 {
+                                phones.insert(peer, (generation, current.clone()));
+                                ledger.record((peer, generation), current.clone(), now);
+                            }
+                        }
+                        for (peer, (_, shown)) in &phones {
+                            if failing & (1 << peer.0[0]) != 0 {
+                                continue;
+                            }
+                            prop_assert_eq!(shown, &current);
+                        }
+                        if failing == 0 {
+                            prop_assert!(ledger.due(&sessions, current.as_ref(), now, false).is_empty());
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Players supply arbitrary metadata; a parsed track is always displayable.
+        #[test]
+        fn parsed_tracks_always_have_a_title(
+            status in prop_oneof![Just("Playing"), Just("Paused"), Just("Stopped"), Just("")],
+            title in ".{0,24}",
+            artists in prop::collection::vec(".{0,12}", 0..4),
+        ) {
+            let refs: Vec<&str> = artists.iter().map(String::as_str).collect();
+            // D-Bus strings cannot contain NUL.
+            prop_assume!(!title.contains('\0') && !artists.iter().any(|a| a.contains('\0')));
+            let meta = mk_meta(&title, &refs, "");
+            let track = parse_mpris_metadata(status, &meta);
+            let expected = matches!(status, "Playing" | "Paused") && !title.trim().is_empty();
+            prop_assert_eq!(track.is_some(), expected);
+            if let Some(track) = track {
+                prop_assert_eq!(track.title.as_str(), title.trim());
+                prop_assert_eq!(track.playing, status == "Playing");
+            }
+        }
     }
 }

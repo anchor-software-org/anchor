@@ -16,7 +16,13 @@ option swift_prefix = "ANCHClipboard";
 //
 // The serialized message must fit the capability-record size limit (initially
 // 1 MiB, to be placed in the v1 limits fixture before SDK implementation).
-// Larger data uses a future, explicitly designed content-stream contract.
+// PNGs through 900 KiB use ClipboardPublish. Larger PNGs through 64 MiB
+// use one reliable stream with payload type URL
+// type.googleapis.com/anchor.v2.capabilities.clipboard.ClipboardPngStream
+// After the SDK StreamHeader: big-endian uint64 revision, big-endian uint32
+// PNG length, 32 raw SHA-256 bytes, then exactly that many PNG bytes and FIN.
+// The authenticated peer and revision identify the publication. Apply only
+// after checking size, PNG signature, digest and FIN. No control record follows.
 
 // Replaces the receiver's current clipboard value. `origin_node_id` and
 // `revision` let each provider suppress reflected updates: a provider must not

@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "anchor"
-version = "2.0.0"
+version = "2.1.1"
 dependencies = [
  "anchor-core",
  "anchor-pipewire",
@@ -72,7 +72,7 @@ dependencies = [
  "anchor-wl-clipboard",
  "ashpd 0.12.3",
  "base64",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "drm",
  "ffmpeg-next",
  "ffmpeg-sys-next",
@@ -90,18 +90,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "wayland-client",
  "wayland-protocols 0.32.12",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
+ "wl-clipboard-rs",
  "xkbcommon 0.9.0",
  "zbus",
 ]
 
 [[package]]
 name = "anchor-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "anchor-sdk",
  "bytes",
@@ -117,14 +119,14 @@ dependencies = [
 [[package]]
 name = "anchor-pipewire"
 version = "0.1.0"
-source = "git+https://github.com/anchor-software-org/anchor-pipewire?rev=22a62af27c63b35cdec528a75df81645ba0c54d6#22a62af27c63b35cdec528a75df81645ba0c54d6"
+source = "git+https://github.com/anchor-software-org/anchor-pipewire.git?rev=fe9c5a2ef586d8c702a000f4532a7b5ef16562e2#fe9c5a2ef586d8c702a000f4532a7b5ef16562e2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "anchor-sdk"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "bytes",
  "prost",
@@ -639,20 +641,19 @@ dependencies = [
 
 [[package]]
 name = "bindgen"
-version = "0.72.1"
+version = "0.73.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+checksum = "787ef8ef523575546b106a58213d6e6b06198a05c2f757258c68a74273670cfa"
 dependencies = [
  "bitflags 2.13.2",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "regex",
  "rustc-hash 2.1.2",
- "shlex 1.3.0",
- "syn 2.0.117",
+ "shlex 2.0.1",
+ "syn 3.0.3",
 ]
 
 [[package]]
@@ -968,9 +969,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.4.7"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54413ede23c2daf518f35156dfde027feb2374004d63bd497f983c8db9c0e313"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1559,9 +1560,9 @@ dependencies = [
 
 [[package]]
 name = "dirs"
-version = "6.0.0"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
 dependencies = [
  "dirs-sys 0.5.0",
 ]
@@ -1598,7 +1599,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1824,7 +1825,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1933,8 +1934,8 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-next"
-version = "9.0.0"
-source = "git+https://github.com/zmwangx/rust-ffmpeg?rev=3751e2800d5d2f0215d69031285aadebac5db8fc#3751e2800d5d2f0215d69031285aadebac5db8fc"
+version = "9.1.0"
+source = "git+https://github.com/zmwangx/rust-ffmpeg?rev=f25d62a01e38f69553f5a20c33c60e4e83e2e7a6#f25d62a01e38f69553f5a20c33c60e4e83e2e7a6"
 dependencies = [
  "bitflags 2.13.2",
  "ffmpeg-sys-next",
@@ -1943,10 +1944,10 @@ dependencies = [
 
 [[package]]
 name = "ffmpeg-sys-next"
-version = "9.0.0"
-source = "git+https://github.com/anchor-software-org/rust-ffmpeg-sys?rev=8bb5358f19acd12447ee1f8ea773046d95ed87aa#8bb5358f19acd12447ee1f8ea773046d95ed87aa"
+version = "9.1.1"
+source = "git+https://github.com/anchor-software-org/rust-ffmpeg-sys?rev=b241a24fe33ad2751ed9f444772b7ec7d25c89af#b241a24fe33ad2751ed9f444772b7ec7d25c89af"
 dependencies = [
- "bindgen 0.72.1",
+ "bindgen 0.73.2",
  "cc",
  "libc",
  "num_cpus",
@@ -1977,9 +1978,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.13"
+version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
+checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fixedbitset"
@@ -2916,7 +2917,7 @@ dependencies = [
  "hyper",
  "libc",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tokio",
  "tower-service",
  "tracing",
@@ -3282,9 +3283,9 @@ dependencies = [
 
 [[package]]
 name = "ksni"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d49a7ac89853917f01d75f6bac3e7c8e282ae621dd63fbbfc50fe331304fa580"
+checksum = "5a8d7f1e0780c380123b30566c46f273a42612eb54b607724ed99a6f7dedb332"
 dependencies = [
  "arc-swap",
  "async-executor",
@@ -4163,7 +4164,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4528,7 +4529,7 @@ version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "itertools 0.14.0",
  "log",
  "multimap",
@@ -4631,7 +4632,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.2",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -4671,9 +4672,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5155,7 +5156,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5221,7 +5222,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6096,7 +6097,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7152,7 +7153,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
