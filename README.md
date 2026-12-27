@@ -26,19 +26,47 @@
 
 ## Features
 
-Anchor currently supports:
-- extending or mirroring your Linux Wayland desktop to a phone or tablet (virtual displays + low-latency H.264 + touch/keyboard input)
-- sharing clipboard text across devices
-- showing Android notifications on Linux
-- reading and sending SMS and MMS from Linux
-- transferring files
-- using the phone camera as a Linux video device
-- controlling media playback between devices (with album art & MPRIS2)
-- running saved remote commands (headless scripts or detached GUI apps)
-- syncing custom themes between desktop and mobile
+Anchor connects your Android phone or tablet to your Linux desktop, and turns it into a second monitor.
 
-The supported desktop session is Linux Wayland. Android support requires
-Android 11 (API 30) or newer. See the [compatibility guide](docs/public/getting-started/compatibility.md)
+### Second screen and input
+
+| Feature | What you can do |
+| --- | --- |
+| **Second monitor** | Extend your desktop onto a phone or tablet with a virtual display, or mirror a monitor you already have. |
+| **Touch input** | Tap, drag, and type on the streamed desktop. |
+| **Touchpad and keyboard** | Control your desktop from your phone without streaming the screen. |
+
+### Messages and calls
+
+| Feature | What you can do |
+| --- | --- |
+| **SMS and MMS** | Read conversations, view attachments, and send messages from Linux. |
+| **Notifications** | See Android notifications on Linux, and desktop notifications on your phone. |
+| **Call audio** | Route phone call audio through your PC over Bluetooth. |
+
+### Camera, audio, and media
+
+| Feature | What you can do |
+| --- | --- |
+| **Phone as webcam** | Use your phone's camera in Linux apps, with zoom and torch controls. |
+| **Phone as microphone** | Use your phone as a wireless mic for your PC. |
+| **Desktop audio on your phone** | Listen to your PC's sound through your phone. |
+| **Media controls** | See what's playing, with album art, and control playback between devices. |
+
+### Sharing and automation
+
+| Feature | What you can do |
+| --- | --- |
+| **Clipboard** | Copy text and PNG images on Linux and paste them on Android. Send your phone's clipboard back with a tap. |
+| **File transfer** | Send files in either direction. |
+| **Remote commands** | Run saved scripts or open desktop apps from your phone. |
+| **Themes** | Build a custom theme and sync it between desktop and phone. |
+
+Devices connect directly over Wi-Fi, USB tethering, or a VPN such as Tailscale. Connections are
+encrypted with TLS 1.3.
+
+**Requirements:** a Linux Wayland desktop and Android 11 or newer. Some features depend on your
+desktop environment, so check the [compatibility guide](docs/public/getting-started/compatibility.md)
 before installing.
 
 ## Gallery
