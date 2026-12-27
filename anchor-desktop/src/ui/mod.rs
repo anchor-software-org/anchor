@@ -207,6 +207,9 @@ pub struct AnchorApp {
     palette_open: bool,
     palette_index: usize,
     palette_scroll: gpui::ScrollHandle,
+    tabs_scroll: gpui::ScrollHandle,
+    /// The tab last scrolled into view.
+    tabs_route: Route,
     palette_query: String,
     clipboard_targets: HashSet<PeerId>,
     virtual_size_mode: VirtualSizeMode,
@@ -309,6 +312,8 @@ impl AnchorApp {
             palette_open: false,
             palette_index: 0,
             palette_scroll: gpui::ScrollHandle::new(),
+            tabs_scroll: gpui::ScrollHandle::new(),
+            tabs_route: Route::Global(GlobalView::Devices),
             palette_query: String::new(),
             clipboard_targets: HashSet::new(),
             virtual_size_mode: VirtualSizeMode::Device,
@@ -572,6 +577,8 @@ impl Render for AnchorApp {
                 .render_single_extension_workspace(&ext_id, cx)
                 .into_any_element(),
         };
+
+        self.scroll_to_open_tab();
 
         div()
             .size_full()
