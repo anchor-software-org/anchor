@@ -23,7 +23,10 @@ use anchor_core::{
 use anchor_sdk::{PeerId, v2::capabilities::input::PointerButton};
 use tokio::runtime::Handle as TokioHandle;
 
-use crate::{anchorwayland::input::OutputGeometry, platform::capabilities::InputFactory};
+use crate::{
+    anchorwayland::input::{InputBackend, OutputGeometry},
+    platform::capabilities::InputFactory,
+};
 
 const MAX_PENDING_MOTION: usize = 256;
 
@@ -60,6 +63,81 @@ fn authorize_absolute_target<'a>(
         Some(req) if req != active => None,
         _ => Some(active),
     }
+}
+
+/// Every phone drives the compositor's single cursor. Remember who moved it
+/// last and where each phone last touched, so one phone's click cannot land
+/// where another phone left the cursor.
+#[derive(Default)]
+struct SharedCursor {
+    last_moved_by: Option<PeerId>,
+    last_touch: HashMap<PeerId, (f64, f64)>,
+    held_buttons: HashMap<PeerId, Vec<u32>>,
+}
+
+impl SharedCursor {
+    fn moved_to(&mut self, peer: PeerId, x: f64, y: f64) {
+        self.last_moved_by = Some(peer);
+        self.last_touch.insert(peer, (x, y));
+    }
+
+    /// Relative motion makes the stored touch position stale.
+    fn moved_by(&mut self, peer: PeerId) {
+        self.last_moved_by = Some(peer);
+        self.last_touch.remove(&peer);
+    }
+
+    /// Where to put the cursor back before `peer` acts, if someone else moved it.
+    fn position_to_restore(&mut self, peer: PeerId) -> Option<(f64, f64)> {
+        if self.last_moved_by == Some(peer) {
+            return None;
+        }
+        let touch = self.last_touch.get(&peer).copied()?;
+        self.last_moved_by = Some(peer);
+        Some(touch)
+    }
+
+    /// Track a button. Returns false for a release of a button that is not held.
+    fn button(&mut self, peer: PeerId, code: u32, pressed: bool) -> bool {
+        let held = self.held_buttons.entry(peer).or_default();
+        let was_held = held.contains(&code);
+        held.retain(|c| *c != code);
+        if pressed {
+            held.push(code);
+        }
+        pressed || was_held
+    }
+
+    /// Forget `peer`'s touch and return the buttons it still held.
+    fn end_stream(&mut self, peer: PeerId) -> Vec<u32> {
+        self.last_touch.remove(&peer);
+        self.held_buttons.remove(&peer).unwrap_or_default()
+    }
+}
+
+fn restore_cursor(
+    backend: &mut dyn InputBackend,
+    ts: u32,
+    cursor: &mut SharedCursor,
+    peer: PeerId,
+    output: &str,
+) {
+    if let Some((x, y)) = cursor.position_to_restore(peer) {
+        backend.pointer_motion_absolute_targeted(ts, x, y, Some(output));
+        backend.pointer_frame();
+    }
+}
+
+/// A monitor can vanish mid-drag, and the phone may never send the release.
+fn release_held_buttons(backend: &mut dyn InputBackend, ts: u32, buttons: Vec<u32>) {
+    if buttons.is_empty() {
+        return;
+    }
+    for code in buttons {
+        backend.pointer_button(ts, code, false);
+    }
+    backend.pointer_frame();
+    backend.flush();
 }
 
 fn pointer_button_to_linux_code(button: i32) -> Option<u32> {
@@ -153,14 +231,19 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                 backend.set_output_layout(&initial_geoms);
             }
             let mut peer_outputs = initial_peer_outputs;
+            let mut cursor = SharedCursor::default();
             let start = Instant::now();
             while let Ok(msg) = rx.recv() {
                 let ts = start.elapsed().as_millis() as u32;
                 match msg {
                     InputThreadMsg::PeerStreamStarted { peer, output_name } => {
+                        if peer_outputs.get(&peer) != Some(&output_name) {
+                            release_held_buttons(backend.as_mut(), ts, cursor.end_stream(peer));
+                        }
                         peer_outputs.insert(peer, output_name);
                     }
                     InputThreadMsg::PeerStreamStopped { peer } => {
+                        release_held_buttons(backend.as_mut(), ts, cursor.end_stream(peer));
                         peer_outputs.remove(&peer);
                     }
                     InputThreadMsg::OutputLayout(geoms) => {
@@ -195,6 +278,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                                     y_norm,
                                     Some(authorized),
                                 );
+                                cursor.moved_to(peer, x_norm, y_norm);
                                 backend.pointer_frame();
                                 backend.flush();
                             }
@@ -202,14 +286,19 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                                 if let Some(active) = peer_outputs.get(&peer) {
                                     let _ = backend.select_pointer_for_output(active);
                                 }
+                                cursor.moved_by(peer);
                                 backend.pointer_motion(ts, dx, dy);
                                 backend.pointer_frame();
                                 backend.flush();
                             }
                             RemoteInputEvent::PointerButton { button, pressed } => {
                                 if let Some(code) = pointer_button_to_linux_code(button) {
+                                    if !cursor.button(peer, code, pressed) {
+                                        continue; // Already released when its stream ended.
+                                    }
                                     if let Some(active) = peer_outputs.get(&peer) {
                                         let _ = backend.select_pointer_for_output(active);
+                                        restore_cursor(backend.as_mut(), ts, &mut cursor, peer, active);
                                     }
                                     backend.pointer_button(ts, code, pressed);
                                     backend.pointer_frame();
@@ -222,6 +311,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                             } => {
                                 if let Some(active) = peer_outputs.get(&peer) {
                                     let _ = backend.select_pointer_for_output(active);
+                                    restore_cursor(backend.as_mut(), ts, &mut cursor, peer, active);
                                 }
                                 if horizontal.abs() > 0.001 {
                                     backend.pointer_axis(ts, true, horizontal * 15.0);
@@ -340,6 +430,30 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_cursor_restores_position_only_after_another_peer_moved_it() {
+        let (a, b) = (PeerId([1; 32]), PeerId([2; 32]));
+        let mut cursor = SharedCursor::default();
+        cursor.moved_to(a, 0.1, 0.2);
+        assert_eq!(cursor.position_to_restore(a), None);
+        cursor.moved_to(b, 0.8, 0.9);
+        assert_eq!(cursor.position_to_restore(a), Some((0.1, 0.2)));
+        assert_eq!(cursor.position_to_restore(a), None);
+        cursor.moved_by(a);
+        cursor.moved_by(b);
+        assert_eq!(cursor.position_to_restore(a), None);
+    }
+
+    #[test]
+    fn ending_a_stream_releases_held_buttons_once() {
+        let peer = PeerId([1; 32]);
+        let mut cursor = SharedCursor::default();
+        assert!(cursor.button(peer, 0x110, true));
+        assert_eq!(cursor.end_stream(peer), vec![0x110]);
+        assert!(!cursor.button(peer, 0x110, false));
+        assert!(cursor.end_stream(peer).is_empty());
+    }
 
     #[test]
     fn authorize_absolute_target_enforces_per_peer_active_output() {
