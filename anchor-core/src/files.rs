@@ -121,6 +121,14 @@ pub struct FilesHandle {
 
 impl FilesHandle {
     pub fn spawn(peers: PeersHandle, shared_folder: PathBuf) -> Self {
+        Self::spawn_with_clipboard(peers, shared_folder, None)
+    }
+
+    pub(crate) fn spawn_with_clipboard(
+        peers: PeersHandle,
+        shared_folder: PathBuf,
+        clipboard: Option<crate::ClipboardHandle>,
+    ) -> Self {
         let initial = FilesState {
             shared_folder,
             transfers: Vec::new(),
@@ -161,7 +169,9 @@ impl FilesHandle {
         });
 
         let self_tx = cmd_tx.clone();
-        tokio::spawn(run_files_actor(peers, initial, cmd_rx, self_tx, state_tx));
+        tokio::spawn(run_files_actor(
+            peers, initial, cmd_rx, self_tx, state_tx, clipboard,
+        ));
         Self { cmd_tx, state_rx }
     }
 
@@ -403,6 +413,7 @@ async fn run_files_actor(
     mut cmd_rx: mpsc::Receiver<Cmd>,
     self_tx: mpsc::Sender<Cmd>,
     state_tx: watch::Sender<FilesState>,
+    clipboard: Option<crate::ClipboardHandle>,
 ) {
     let ids = IdGen::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
@@ -424,7 +435,12 @@ async fn run_files_actor(
                     peers.session_for(peer, LinkPreference::Fastest).await
                     && cur_gen == generation
                 {
-                    spawn_inbound_file_accepter(peer, session, self_tx.clone());
+                    spawn_inbound_stream_accepter(
+                        peer,
+                        session,
+                        self_tx.clone(),
+                        clipboard.clone(),
+                    );
                 }
             }
             Cmd::PeerDisconnected { peer, generation } => {
@@ -1073,9 +1089,46 @@ where
     Ok(())
 }
 
-fn spawn_inbound_file_accepter(peer: PeerId, session: Session, cmd_tx: mpsc::Sender<Cmd>) {
+fn spawn_inbound_stream_accepter(
+    peer: PeerId,
+    session: Session,
+    cmd_tx: mpsc::Sender<Cmd>,
+    clipboard: Option<crate::ClipboardHandle>,
+) {
     tokio::spawn(async move {
+        let image_slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         while let Ok(mut accepted) = session.accept_stream().await {
+            if accepted.payload_type_url == anchor_sdk::clipboard::PNG_STREAM_TYPE_URL {
+                if let (Some(handle), Ok(slot)) =
+                    (clipboard.clone(), image_slot.clone().try_acquire_owned())
+                {
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        let read = async {
+                            let mut header = [0; 44];
+                            accepted.stream.recv.read_exact(&mut header).await.ok()?;
+                            let (revision, size, digest) =
+                                anchor_sdk::clipboard::parse_png_header(&header)?;
+                            let mut png = vec![0; size];
+                            accepted.stream.recv.read_exact(&mut png).await.ok()?;
+                            if accepted.stream.recv.read(&mut [0]).await.ok()?.is_some()
+                                || Sha256::digest(&png)[..] != digest
+                            {
+                                return None;
+                            }
+                            Some((revision, png))
+                        };
+                        if let Ok(Some((revision, png))) =
+                            tokio::time::timeout(std::time::Duration::from_secs(120), read).await
+                        {
+                            let _ = handle
+                                .receive_png_from_peer(peer, OperationId(revision), png)
+                                .await;
+                        }
+                    });
+                }
+                continue;
+            }
             if accepted.payload_type_url != files::CONTENT_STREAM_TYPE_URL {
                 continue;
             }

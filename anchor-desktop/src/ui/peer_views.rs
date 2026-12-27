@@ -168,6 +168,7 @@ impl AnchorApp {
             PeerTab::Files => self.render_peer_files_tab(peer_id, cx),
             PeerTab::Messages => self.messages_panel.clone().into_any_element(),
             PeerTab::Camera => self.render_peer_camera_tab(peer_id, cx),
+            PeerTab::Audio => self.render_peer_audio_tab(peer_id, cx),
             PeerTab::Media => self.render_peer_media_tab(peer_id, cx),
             PeerTab::Commands => self.render_commands_view(Some(peer), cx),
         }
@@ -198,7 +199,7 @@ impl AnchorApp {
                     .flex()
                     .gap(px(8.0))
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             screen::CAPABILITY_NAME,
                             screen::CAPABILITY_MAJOR,
                         ),
@@ -225,7 +226,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
+                        peer.may_support(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR),
                         |el| {
                             el.child(quiet_btn("qa-file", "Send files…").on_click(
                                 cx.listener(move |this, _, _, _| {
@@ -242,7 +243,7 @@ impl AnchorApp {
                         },
                     )
                     .when(
-                        peer.has_capability(
+                        peer.may_support(
                             camera::CAPABILITY_NAME,
                             camera::CAPABILITY_MAJOR,
                         ),
@@ -267,6 +268,7 @@ impl AnchorApp {
                         },
                     ),
             )
+            .children(self.camera_error_line(peer_id))
             // Bluetooth Link & HFP Call Audio card
             .child({
                 let bt_state = self.core.bluetooth.state();
@@ -673,6 +675,12 @@ impl AnchorApp {
             .into_any_element()
     }
 
+    /// Why this phone's camera last failed to stream, if it did.
+    fn camera_error_line(&self, peer_id: PeerId) -> Option<gpui::Div> {
+        let (_, reason) = self.core.camera.state().stream_error.filter(|(p, _)| *p == peer_id)?;
+        Some(div().text_size(px(12.0)).text_color(theme::splash()).child(reason))
+    }
+
     fn render_peer_camera_tab(
         &self,
         peer_id: PeerId,
@@ -681,17 +689,12 @@ impl AnchorApp {
         let cam = self.core.camera.state();
         let has_loopback = cam.loopback_device.is_some();
         let is_source = has_loopback && cam.source_peer == Some(peer_id);
-        let dev_label = cam
-            .loopback_device
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| {
-                "Install and load the v4l2loopback kernel module to enable virtual webcam".into()
-            });
         div()
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(self.camera_output_row(&cam, cx).max_w(px(620.0)))
+            .children(self.camera_error_line(peer_id))
             .child(
                 div()
                     .max_w(px(620.0))
@@ -716,64 +719,16 @@ impl AnchorApp {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(theme::splash())
-                                    .child(if has_loopback {
-                                        format!(
-                                            "{} fps · {} kbps · torch {}",
-                                            cam.fps,
-                                            cam.bitrate_kbps,
-                                            if cam.torch { "on" } else { "off" }
-                                        )
-                                    } else {
-                                        "Virtual webcam unavailable".to_string()
-                                    }),
+                                    .child(if is_source { "Selected phone" } else { "Camera stream target" }),
                             )
                             .child(
                                 div()
-                                    .font_family(if has_loopback {
-                                        "IBM Plex Mono"
-                                    } else {
-                                        "IBM Plex Sans"
-                                    })
+                                    .font_family("IBM Plex Mono")
                                     .text_size(px(12.0))
                                     .text_color(theme::rock_highlight())
-                                    .child(dev_label),
+                                    .child(format!("Target: {} fps · {} kbps", cam.fps, cam.bitrate_kbps)),
                             ),
                     )
-                    .when(!has_loopback, |el| {
-                        el.child(
-                            primary_btn("cam-load-v4l2", "Create virtual webcam").on_click(
-                                cx.listener(|this, _, _, _| {
-                                    let cam = this.core.camera.clone();
-                                    let sys = this.core.system.clone();
-                                    this.rt.spawn(async move {
-                                        let res = tokio::task::spawn_blocking(
-                                            crate::platform::camera::load_v4l2loopback,
-                                        )
-                                        .await;
-                                        match res {
-                                            Ok(Ok(dev)) => {
-                                                sys.push_log(format!(
-                                                    "camera: virtual webcam created at {}",
-                                                    dev.display()
-                                                ));
-                                                cam.set_loopback_device(Some(dev));
-                                            }
-                                            Ok(Err(err)) => {
-                                                sys.push_log(format!(
-                                                    "camera: failed to create virtual webcam: {err}"
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                sys.push_log(format!(
-                                                    "camera: virtual webcam task failed: {err}"
-                                                ));
-                                            }
-                                        }
-                                    });
-                                }),
-                            ),
-                        )
-                    })
                     .when(has_loopback, |el| {
                         el.child(
                             div()
@@ -806,6 +761,297 @@ impl AnchorApp {
                                             Some(peer_id)
                                         });
                                     })),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_peer_audio_tab(
+        &self,
+        peer_id: PeerId,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let audio = self.core.audio.state();
+        let pipewire_ok = self.core.system.state().env.audio_bridge.is_usable();
+        let mic_active = audio.mic_source_peer == Some(peer_id);
+        let desktop_active = audio.desktop_target_peer == Some(peer_id);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // ── Card 1: Phone as Microphone (PHONE_TO_DESKTOP) ──
+            .child(
+                div()
+                    .max_w(px(640.0))
+                    .p(px(12.0))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(if mic_active && audio.mic_status == "Streaming" {
+                        theme::green()
+                    } else {
+                        theme::border()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme::splash())
+                                            .child("Phone as Microphone"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme::rock_highlight())
+                                            .child(if pipewire_ok {
+                                                format!(
+                                                    "{} · {} · {} Hz · {} ch",
+                                                    audio.mic_status,
+                                                    audio.mic_codec.label(),
+                                                    audio.mic_sample_rate_hz,
+                                                    audio.mic_channels
+                                                )
+                                            } else {
+                                                "PipeWire unavailable (libpipewire-0.3.so.0 not found)"
+                                                    .into()
+                                            }),
+                                    ),
+                            )
+                            .when(pipewire_ok, |el| {
+                                el.child(
+                                    primary_btn(
+                                        "audio-mic-toggle",
+                                        if mic_active && audio.mic_status != "Streaming" {
+                                            "Cancel"
+                                        } else if mic_active {
+                                            "Stop mic"
+                                        } else {
+                                            "Use as mic"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.audio.set_mic_source_peer(if mic_active {
+                                                None
+                                            } else {
+                                                Some(peer_id)
+                                            });
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .when(pipewire_ok, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    seg_btn(
+                                        "audio-mic-mute",
+                                        if audio.mic_muted {
+                                            "Muted"
+                                        } else {
+                                            "Mute"
+                                        },
+                                        audio.mic_muted,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let muted = !this.core.audio.state().mic_muted;
+                                            this.core.audio.set_mic_muted(muted);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "audio-mic-aec",
+                                        if audio.mic_aec_enabled {
+                                            "AEC: On"
+                                        } else {
+                                            "AEC: Off"
+                                        },
+                                        audio.mic_aec_enabled,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let aec = !this.core.audio.state().mic_aec_enabled;
+                                            this.core.audio.set_mic_aec(aec);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "audio-mic-codec-opus",
+                                        "Opus",
+                                        audio.mic_codec == anchor_core::AudioCodecChoice::Opus,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core
+                                                .audio
+                                                .set_mic_codec(anchor_core::AudioCodecChoice::Opus);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "audio-mic-codec-pcm",
+                                        "PCM",
+                                        audio.mic_codec == anchor_core::AudioCodecChoice::PcmS16Le,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.audio.set_mic_codec(
+                                                anchor_core::AudioCodecChoice::PcmS16Le,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
+            )
+            // ── Card 2: Desktop Audio to Phone (DESKTOP_TO_PHONE) ──
+            .child(
+                div()
+                    .max_w(px(640.0))
+                    .p(px(12.0))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(if desktop_active {
+                        theme::green()
+                    } else {
+                        theme::border()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme::splash())
+                                            .child("Desktop Audio to Phone"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme::rock_highlight())
+                                            .child(if pipewire_ok {
+                                                format!(
+                                                    "{} · {} · {} Hz · {} ch",
+                                                    audio.desktop_status,
+                                                    audio.desktop_codec.label(),
+                                                    audio.desktop_sample_rate_hz,
+                                                    audio.desktop_channels
+                                                )
+                                            } else {
+                                                "PipeWire unavailable (libpipewire-0.3.so.0 not found)"
+                                                    .into()
+                                            }),
+                                    ),
+                            )
+                            .when(pipewire_ok, |el| {
+                                el.child(
+                                    primary_btn(
+                                        "audio-desktop-toggle",
+                                        if desktop_active {
+                                            "Stop audio"
+                                        } else {
+                                            "Stream to phone"
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.audio.set_desktop_target_peer(
+                                                if desktop_active {
+                                                    None
+                                                } else {
+                                                    Some(peer_id)
+                                                },
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                    .when(pipewire_ok, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    seg_btn(
+                                        "audio-desktop-mute",
+                                        if audio.desktop_muted {
+                                            "Muted"
+                                        } else {
+                                            "Mute"
+                                        },
+                                        audio.desktop_muted,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            let muted = !this.core.audio.state().desktop_muted;
+                                            this.core.audio.set_desktop_muted(muted);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "audio-desktop-codec-opus",
+                                        "Opus",
+                                        audio.desktop_codec == anchor_core::AudioCodecChoice::Opus,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.audio.set_desktop_codec(
+                                                anchor_core::AudioCodecChoice::Opus,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    seg_btn(
+                                        "audio-desktop-codec-pcm",
+                                        "PCM",
+                                        audio.desktop_codec
+                                            == anchor_core::AudioCodecChoice::PcmS16Le,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, _| {
+                                            this.core.audio.set_desktop_codec(
+                                                anchor_core::AudioCodecChoice::PcmS16Le,
+                                            );
+                                        },
+                                    )),
                                 ),
                         )
                     }),

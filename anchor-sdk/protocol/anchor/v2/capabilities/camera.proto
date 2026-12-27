@@ -32,6 +32,8 @@ message CameraStatus {
   uint32 height = 3;
   uint32 fps = 4;
   uint32 bitrate_kbps = 5;
+  // User-facing explanation for CAMERA_STATE_FAILED. Empty on older peers.
+  string failure_reason = 6;
 }
 
 enum CameraCodec {

@@ -17,6 +17,43 @@ use super::widgets::{
 use super::{ActiveInput, AnchorApp, GlobalView};
 
 impl AnchorApp {
+    pub(super) fn camera_output_row(
+        &self,
+        cam: &anchor_core::CameraState,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use crate::platform::camera::{OUTPUT_HEIGHT, OUTPUT_WIDTH};
+        let device = match &cam.loopback_device {
+            Some(path) if cam.has_v4l2() => format!("V4L2 · {}", path.display()),
+            Some(_) => "PipeWire · Anchor Camera".into(),
+            None => "Virtual webcam unavailable".into(),
+        };
+        let status = if cam.creating_loopback {
+            "Creating V4L2 webcam…".into()
+        } else if cam.loopback_device.is_none() {
+            "Requires v4l2loopback or PipeWire".into()
+        } else {
+            let rate = if cam.source_peer.is_some() || cam.decoded_fps > 0 {
+                format!("{} fps decoded", cam.decoded_fps)
+            } else {
+                "Ready".into()
+            };
+            format!("{OUTPUT_WIDTH}×{OUTPUT_HEIGHT} · {rate}")
+        };
+        let action = (!cam.has_v4l2() && !cam.creating_loopback).then(|| {
+            quiet_btn("cam-load-v4l2", "Create V4L2 webcam")
+                .on_click(cx.listener(|this, _, _, _| this.core.camera.request_loopback()))
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(list_row(device, status, action))
+            .when_some(cam.loopback_error.clone(), |el, error| {
+                el.child(div().text_size(px(12.0)).text_color(theme::splash()).child(error))
+            })
+    }
+
     pub(super) fn render_global_workspace(
         &self,
         view: GlobalView,
@@ -319,8 +356,11 @@ impl AnchorApp {
                                         }))
                                     })
                                     .child(
-                                        primary_btn("g-clip-send-local", "Send desktop clipboard")
+                                        primary_btn("g-clip-send-local", if crate::platform::clipboard::file_offer().is_some() {
+                                            "Send image as file (>64 MiB)"
+                                        } else { "Send desktop clipboard" })
                                             .on_click(cx.listener({
+                                                let offer = crate::platform::clipboard::file_offer();
                                                 let targets = targets.clone();
                                                 move |this, _, _, _| {
                                                     let tgts = if targets.is_empty() {
@@ -342,9 +382,22 @@ impl AnchorApp {
                                                     if tgts.is_empty() {
                                                         return;
                                                     }
+                                                    if let Some(file) = offer.clone() {
+                                                        let files = this.core.files.clone();
+                                                        this.rt.spawn(async move {
+                                                            for peer in tgts {
+                                                                let _ = files.send_files(peer, vec![file.path().to_owned()]).await;
+                                                            }
+                                                        });
+                                                        return;
+                                                    }
                                                     let c = this.core.clipboard.clone();
                                                     this.rt.spawn(async move {
-                                                        if let Some(text) =
+                                                        if let Some(png) =
+                                                            crate::platform::clipboard::get_local_clipboard_png()
+                                                        {
+                                                            let _ = c.send_png(png, &tgts).await;
+                                                        } else if let Some(text) =
                                                             crate::platform::clipboard::get_local_clipboard()
                                                         {
                                                             let _ = c.send_text(text, &tgts).await;
@@ -379,6 +432,7 @@ impl AnchorApp {
                                     None => "local".into(),
                                 };
                                 let text_to_send = item.text.clone();
+                                let png_to_send = item.png.clone();
                                 let send_targets = targets.clone();
                                 let send_label = if send_targets.is_empty() {
                                     "Pick target above"
@@ -386,6 +440,7 @@ impl AnchorApp {
                                     "Send"
                                 };
                                 let text_to_copy = item.text.clone();
+                                let png_to_copy = item.png.clone();
                                 list_row(
                                     item.text,
                                     origin,
@@ -401,9 +456,13 @@ impl AnchorApp {
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, _| {
                                                     let t = text_to_copy.clone();
+                                                    let p = png_to_copy.clone();
                                                     this.rt.spawn(async move {
-                                                        let _ =
-                                                            crate::platform::clipboard::set_local_clipboard(&t);
+                                                        if let Some(png) = p {
+                                                            let _ = crate::platform::clipboard::set_local_clipboard_png(&png);
+                                                        } else {
+                                                            let _ = crate::platform::clipboard::set_local_clipboard(&t);
+                                                        }
                                                     });
                                                 })),
                                             )
@@ -418,9 +477,14 @@ impl AnchorApp {
                                                     }
                                                     let c = this.core.clipboard.clone();
                                                     let t = text_to_send.clone();
+                                                    let p = png_to_send.clone();
                                                     let tgts = send_targets.clone();
                                                     this.rt.spawn(async move {
-                                                        let _ = c.send_text(t, &tgts).await;
+                                                        if let Some(png) = p {
+                                                            let _ = c.send_png(png.to_vec(), &tgts).await;
+                                                        } else {
+                                                            let _ = c.send_text(t, &tgts).await;
+                                                        }
                                                     });
                                                 })),
                                             )
@@ -758,9 +822,10 @@ impl AnchorApp {
                                             .into_any_element(),
                                         ),
                                     ))
+                                    .child(self.camera_output_row(&cam, cx))
                                     .child(list_row(
                                         "Auto-create virtual webcam".into(),
-                                        "/dev/video42".into(),
+                                        "Load V4L2 on launch · may request administrator approval".into(),
                                         Some(
                                             toggle_pill("set-cam-auto", s.camera_auto_load)
                                                 .on_click(cx.listener(|this, _, _, _| {
@@ -768,36 +833,19 @@ impl AnchorApp {
                                                     this.core.system.update_settings(|st| {
                                                         st.camera_auto_load = next;
                                                     });
-                                                    if next && this.core.camera.state().loopback_device.is_none() {
-                                                        let cam = this.core.camera.clone();
-                                                        let sys = this.core.system.clone();
-                                                        this.rt.spawn(async move {
-                                                            if let Ok(Ok(dev)) = tokio::task::spawn_blocking(
-                                                                crate::platform::camera::load_v4l2loopback,
-                                                            )
-                                                            .await
-                                                            {
-                                                                sys.push_log(format!(
-                                                                    "camera: virtual webcam created at {}",
-                                                                    dev.display()
-                                                                ));
-                                                                cam.set_loopback_device(Some(dev));
-                                                            }
-                                                        });
-                                                    }
                                                 }))
                                                 .into_any_element(),
                                         ),
                                     ))
                                     .child(list_row(
-                                        "Camera stream".into(),
+                                        "Camera stream target".into(),
                                         format!("{} fps · {} kbps", cam.fps, cam.bitrate_kbps),
                                         Some(
                                             seg_group()
                                                 .children([(30u32, 2000u32), (30, 6000), (60, 6000), (60, 12000)].into_iter().enumerate().map(|(idx, (fps, br))| {
                                                     joined_seg(
                                                         SharedString::from(format!("cam-{fps}-{br}")),
-                                                        &format!("{fps}p/{}M", br / 1000),
+                                                        &format!("{fps} fps/{}M", br / 1000),
                                                         cam.fps == fps && cam.bitrate_kbps == br,
                                                         idx == 3,
                                                     )

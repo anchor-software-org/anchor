@@ -40,6 +40,20 @@ fun ClipboardScreen(
     onBack: () -> Unit
 ) {
     val history by clipboardPlugin.history.collectAsState()
+    val offer by clipboardPlugin.fileOffer.collectAsState()
+    if (offer != null) {
+        AlertDialog(
+            onDismissRequest = { clipboardPlugin.resolveOffer(false) },
+            title = { Text("Send original as a file?") },
+            text = { Text("This image couldn’t be sent through the clipboard. The PNG limit is 64 MiB.") },
+            confirmButton = {
+                TextButton(onClick = { clipboardPlugin.resolveOffer(true) }) { Text("Send file") }
+            },
+            dismissButton = {
+                TextButton(onClick = { clipboardPlugin.resolveOffer(false) }) { Text("Cancel") }
+            },
+        )
+    }
 
     ClipboardScreenContent(
         history = history,
@@ -204,7 +218,13 @@ private fun ClipboardHistoryCard(entry: ClipboardHistoryEntry) {
 
     val bitmap = remember(entry.imageBytes) {
         entry.imageBytes?.let { bytes ->
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            options.inJustDecodeBounds = false
+            while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 768) {
+                options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
         }
     }
 

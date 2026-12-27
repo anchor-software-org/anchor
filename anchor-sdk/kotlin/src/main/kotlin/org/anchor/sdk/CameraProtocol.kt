@@ -22,6 +22,7 @@ object CameraProtocol {
         val height: Int,
         val fps: Int,
         val bitrateKbps: Int,
+        val failureReason: String = "",
     )
     data class Control(
         val kindValue: Int,
@@ -58,16 +59,18 @@ object CameraProtocol {
         height: Int,
         fps: Int,
         bitrateKbps: Int,
+        failureReason: String = "",
     ): ByteArray = CameraStatus.newBuilder()
         .setStateValue(stateValue)
         .setWidth(width)
         .setHeight(height)
         .setFps(fps)
         .setBitrateKbps(bitrateKbps)
+        .setFailureReason(failureReason)
         .build()
         .toByteArray()
     fun decodeStatus(bytes: ByteArray): Status = CameraStatus.parseFrom(bytes).let {
-        Status(it.stateValue, it.width, it.height, it.fps, it.bitrateKbps)
+        Status(it.stateValue, it.width, it.height, it.fps, it.bitrateKbps, it.failureReason)
     }
     fun decodeStart(bytes: ByteArray): StartConfig = CameraStart.parseFrom(bytes).let {
         StartConfig(it.maxWidth, it.maxHeight, it.maxFps, it.targetBitrateKbps, it.cameraId)

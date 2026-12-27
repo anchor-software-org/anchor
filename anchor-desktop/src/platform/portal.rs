@@ -511,13 +511,17 @@ impl PortalCaptureBackend {
                 let node_id = fresh_target.node_id;
                 self.session = Some(fresh);
                 self.stream = None;
-                self.stream = Some(PipeWireVideoStream::connect(fd, node_id)?);
+                self.stream = Some(PipeWireVideoStream::connect_with_dmabuf(fd, node_id, false)?);
                 self.active_output_idx = output_index;
                 return Ok(());
             }
         };
         self.stream = None;
-        self.stream = Some(PipeWireVideoStream::connect(fd, target.node_id)?);
+        self.stream = Some(PipeWireVideoStream::connect_with_dmabuf(
+            fd,
+            target.node_id,
+            false,
+        )?);
         self.active_output_idx = output_index;
         Ok(())
     }
@@ -552,9 +556,15 @@ impl CaptureBackend for PortalCaptureBackend {
             .as_mut()
             .ok_or_else(|| "PipeWire stream not connected".to_string())?
             .next_frame(Duration::from_millis(500))?;
+        let pixels = match frame.data {
+            anchor_pipewire::PipeWireFrameData::Pixels(p) => p,
+            anchor_pipewire::PipeWireFrameData::DmaBuf(_) => {
+                return Err("unexpected DMA-BUF frame on CPU-only PipeWire stream".into());
+            }
+        };
         Ok(CapturedFrame {
             dma_buf: None,
-            pixels: Some(frame.pixels),
+            pixels: Some(pixels),
             cpu_buffer: None,
             width: frame.width,
             height: frame.height,

@@ -129,6 +129,14 @@ impl PeerSnapshot {
                 .any(|cap| cap.name == capability_name && cap.major == major)
         })
     }
+
+    /// Returns true unless this peer's advertisement rules the capability out.
+    ///
+    /// Android advertises no endpoints and opens each capability itself, so an
+    /// empty list means "unknown", not "unsupported".
+    pub fn may_support(&self, capability_name: &str, major: u32) -> bool {
+        self.endpoints.is_empty() || self.has_capability(capability_name, major)
+    }
 }
 
 /// Trusted peer credential material stored by the host.

@@ -3,8 +3,12 @@ package com.anchor.plugin
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import androidx.core.content.FileProvider
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
@@ -24,6 +28,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.security.MessageDigest
 
 private const val TAG = "anchor.clipboard"
@@ -32,24 +38,34 @@ private const val COMPRESS_THRESHOLD = 1024 // 1KB
 /**
  * Clipboard sync plugin — mirrors Rust's ClipboardPlugin.
  *
- * Watches the local clipboard for changes and sends them to the desktop.
+ * Sends the local clipboard on explicit user request.
  * Receives clipboard content from the desktop and applies it locally.
  * The desktop-local broker representation compresses text over 1 KiB with zlib. The SDK
- * protobuf path sends typed bytes directly and will gain an explicit content
- * stream for larger payloads in a later protocol revision.
+ * path uses a reliable stream for larger PNGs.
  */
 class ClipboardPlugin(
     private val broker: MessageBroker,
-    private val context: Context
+    private val context: Context,
+    private val sendFile: (Uri) -> Unit,
 ) : Plugin {
 
     override val pluginId = "clipboard"
 
     private var listenJob: Job? = null
     private var sdkScope: CoroutineScope? = null
-    private var sdkCapability: AnchorCapability? = null
+    @Volatile private var sdkCapability: AnchorCapability? = null
+    private var peerId: ByteArray? = null
+    private var incomingImage: Job? = null
+    private var outgoingImage: Job? = null
+    val fileOffer = MutableStateFlow<Uri?>(null)
+
+    fun resolveOffer(send: Boolean) {
+        val uri = fileOffer.value ?: return
+        fileOffer.value = null
+        if (send) sendFile(uri)
+    }
     private var sdkOriginNodeId: ByteArray? = null
-    private var sdkRevision = 0L
+    private val sdkRevision = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
     private val clipboardManager by lazy {
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     }
@@ -80,7 +96,7 @@ class ClipboardPlugin(
         // NOTE: Android 10+ blocks background clipboard access, so we do NOT
         // register a ClipboardManager listener. Clipboard sync is receive-only
         // (desktop → phone). The phone can send clipboard when the user
-        // explicitly triggers it from the UI (future feature).
+        // explicitly triggers it from the UI.
 
         Log.i(TAG, "ClipboardPlugin started (receive-only until an SDK session is attached)")
     }
@@ -88,7 +104,32 @@ class ClipboardPlugin(
     override fun stop() {
         listenJob?.cancel()
         listenJob = null
+        onTransportStopped()
+    }
+
+    fun onTransportStopped() {
         sdkCapability = null
+        incomingImage?.cancel()
+        outgoingImage?.cancel()
+        fileOffer.value = null
+        lastSentHash = null
+    }
+
+    fun onSdkStreamAccepted(accepted: org.anchor.sdk.AcceptedAnchorStream) {
+        val capability = sdkCapability ?: return accepted.stream.discardIncoming()
+        val peer = peerId ?: return accepted.stream.discardIncoming()
+        if (accepted.capabilitySessionId != capability.sessionId) return accepted.stream.discardIncoming()
+        incomingImage?.cancel()
+        incomingImage = sdkScope?.launch(Dispatchers.IO) {
+            try {
+                val message = withTimeout(120_000) {
+                    ClipboardProtocol.receiveStream(peer, accepted.stream::receive)
+                }
+                if (isActive && sdkCapability === capability) applySdkPublish(message)
+            } catch (error: Exception) {
+                Log.w(TAG, "Clipboard stream rejected: ${error.message}")
+            }
+        }?.also { job -> job.invokeOnCompletion { accepted.stream.discardIncoming() } }
     }
 
     /**
@@ -103,12 +144,12 @@ class ClipboardPlugin(
         scope: CoroutineScope? = sdkScope,
     ) {
         require(originNodeId.size == 32) { "originNodeId must be exactly 32 bytes" }
-        val eventScope = requireNotNull(scope) {
+        sdkScope = requireNotNull(scope) {
             "ClipboardPlugin must be started before attaching an SDK session"
         }
-        sdkCapability = capability
+        peerId = session.peer.nodeId
         sdkOriginNodeId = originNodeId.copyOf()
-        sdkRevision = 0L
+        sdkCapability = capability
         Log.i(TAG, "SDK clipboard capability attached (session=${capability.sessionId})")
     }
 
@@ -119,7 +160,12 @@ class ClipboardPlugin(
             event.capabilitySessionId == capability.sessionId &&
             event.typeUrl == ClipboardProtocol.PUBLISH_TYPE_URL
         ) {
-            runCatching { applySdkPublish(ClipboardProtocol.decodePublish(event.payload)) }
+            runCatching {
+                val publication = ClipboardProtocol.decodePublish(event.payload)
+                require((publication.png?.size ?: 0) <= ClipboardProtocol.INLINE_PNG_BYTES)
+                incomingImage?.cancel()
+                applySdkPublish(publication)
+            }
                 .onFailure { error -> Log.w(TAG, "SDK clipboard record rejected: ${error.message}") }
         }
     }
@@ -127,12 +173,11 @@ class ClipboardPlugin(
     /**
      * Send current clipboard to desktop. Call from UI when user taps "Send Clipboard".
      * Only works when app is in the foreground (Android 10+ restriction).
+     * Supports both `image/png` (or any image MIME type) content URIs and UTF-8 text.
      */
     fun sendCurrentClipboard() {
-        val text = try {
-            val clip = clipboardManager.primaryClip ?: return
-            if (clip.itemCount == 0) return
-            clip.getItemAt(0).coerceToText(context)?.toString() ?: return
+        val clip = try {
+            clipboardManager.primaryClip ?: return
         } catch (e: SecurityException) {
             Log.d(TAG, "Clipboard access denied (app not in foreground)")
             return
@@ -140,10 +185,31 @@ class ClipboardPlugin(
             Log.w(TAG, "Clipboard read failed: ${e.message}")
             return
         }
+        if (clip.itemCount == 0) return
+
+        val item = clip.getItemAt(0)
+        val uri = item.uri
+        if (uri != null) {
+            val mimeType = context.contentResolver.getType(uri)
+                ?: (0 until clip.description.mimeTypeCount)
+                    .map { clip.description.getMimeType(it) }
+                    .firstOrNull { it == "image/png" || it.startsWith("image/") }
+            if (mimeType == "image/png" || mimeType?.startsWith("image/") == true) {
+                sendImageClip(uri)
+                return
+            }
+        }
+
+        val text = try {
+            item.coerceToText(context)?.toString() ?: return
+        } catch (e: Exception) {
+            Log.w(TAG, "Clipboard text read failed: ${e.message}")
+            return
+        }
         if (text.isEmpty()) return
 
         val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
-        if (hash == lastSentHash) return
+        if (hash == lastSentHash || hash == lastAppliedHash) return
         lastSentHash = hash
 
         val timestamp = System.currentTimeMillis()
@@ -151,7 +217,7 @@ class ClipboardPlugin(
         val sdk = sdkCapability
         val origin = sdkOriginNodeId
         if (sdk != null && origin != null) {
-            val revision = ++sdkRevision
+            val revision = sdkRevision.incrementAndGet()
             addToHistory(text, "local", compressed = false)
             sdkScope?.launch(Dispatchers.IO) {
                 try {
@@ -187,6 +253,91 @@ class ClipboardPlugin(
             target = AnchorTarget.Device,
             message = AnchorMessage.Json(packet.toString())
         ))
+    }
+
+    private fun sendImageClip(uri: Uri) {
+        val scope = sdkScope ?: return
+        if (outgoingImage?.isActive == true) return
+        val sdk = sdkCapability ?: return
+        val origin = sdkOriginNodeId ?: return
+        outgoingImage = scope.launch(Dispatchers.IO) {
+            val pngBytes = try {
+                readAndEncodePng(uri)
+            } catch (error: Exception) {
+                Log.w(TAG, "Could not prepare image: ${error.message}")
+                null
+            } ?: run {
+                if (isActive) fileOffer.value = uri
+                return@launch
+            }
+            if (!ClipboardProtocol.isValidPng(pngBytes)) {
+                Log.w(TAG, "Outbound clipboard PNG failed validation (${pngBytes.size} bytes)")
+                return@launch
+            }
+            val hash = sha256Hex(pngBytes)
+            if (hash == lastSentHash || hash == lastAppliedHash) return@launch
+            if (!isActive || sdk !== sdkCapability) return@launch
+            val revision = sdkRevision.incrementAndGet()
+            try {
+                if (pngBytes.size > ClipboardProtocol.INLINE_PNG_BYTES) {
+                    ClipboardProtocol.sendStream(sdk, revision, pngBytes)
+                } else {
+                    sdk.sendRecord(
+                        ClipboardProtocol.PUBLISH_TYPE_URL,
+                        ClipboardProtocol.encodePublishPng(origin, revision, pngBytes),
+                    )
+                }
+                lastSentHash = hash
+                addToHistory(
+                    text = null,
+                    source = "local",
+                    compressed = false,
+                    imageBytes = pngBytes,
+                    contentType = "image/png",
+                )
+                Log.i(TAG, "Sent ${pngBytes.size} byte PNG through Anchor SDK")
+            } catch (error: Exception) {
+                Log.w(TAG, "SDK clipboard PNG send failed: ${error.message}")
+                if (isActive) fileOffer.value = uri
+            }
+        }
+    }
+
+    private fun readAndEncodePng(uri: Uri): ByteArray? {
+        val file = File.createTempFile("clip-", ".image", context.cacheDir)
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                file.outputStream().use { out ->
+                    val buf = ByteArray(65536)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > ClipboardProtocol.MAX_PNG_BYTES) return null
+                        out.write(buf, 0, n)
+                    }
+                }
+            } ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            if (bounds.outMimeType != "image/png") {
+                if (bounds.outWidth.toLong() * bounds.outHeight > 24_000_000) return null
+                val decoded = BitmapFactory.decodeFile(file.path) ?: return null
+                try {
+                    file.outputStream().use {
+                        if (!decoded.compress(Bitmap.CompressFormat.PNG, 100, it)) return null
+                    }
+                } finally {
+                    decoded.recycle()
+                }
+            }
+            if (file.length() > ClipboardProtocol.MAX_PNG_BYTES) return null
+            return file.readBytes()
+        } finally {
+            file.delete()
+        }
     }
 
     // ── Desktop → Local clipboard ──────────────────────────────────────
@@ -318,23 +469,31 @@ class ClipboardPlugin(
             }
             message.png != null -> {
                 val imageBytes = requireNotNull(message.png)
-                if (sha256Hex(imageBytes) == lastSentHash) return
+                if (!ClipboardProtocol.isValidPng(imageBytes)) {
+                    Log.w(TAG, "Ignoring invalid or oversized SDK clipboard PNG (${imageBytes.size} bytes)")
+                    return
+                }
+                val hash = sha256Hex(imageBytes)
+                if (hash == lastSentHash || hash == lastAppliedHash) return
                 try {
-                    val bitmap = android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-                    if (bitmap == null) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                         Log.w(TAG, "SDK clipboard PNG could not be decoded")
                         return
                     }
-                    val file = java.io.File(context.cacheDir, "clipboard_image.png")
-                    file.outputStream().use { out ->
-                        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
-                    }
-                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                    val dir = File(context.cacheDir, "clipboard").apply { mkdirs() }
+                    val file = File(dir, "anchor_clip.png")
+                    file.writeBytes(imageBytes)
+                    val uri = FileProvider.getUriForFile(
                         context, "${context.packageName}.fileprovider", file
                     )
                     withContext(Dispatchers.Main) {
-                        clipboardManager.setPrimaryClip(ClipData.newUri(context.contentResolver, "anchor image", uri))
+                        clipboardManager.setPrimaryClip(
+                            ClipData.newUri(context.contentResolver, "Anchor Image", uri)
+                        )
                     }
+                    lastAppliedHash = hash
                     addToHistory(null, "desktop", compressed = false, imageBytes = imageBytes, contentType = "image/png")
                     Log.i(TAG, "Applied ${imageBytes.size} byte PNG from Anchor SDK")
                 } catch (error: Exception) {
@@ -401,7 +560,14 @@ class ClipboardPlugin(
         val current = _history.value.toMutableList()
         current.add(0, entry)
         if (current.size > maxHistorySize) current.removeAt(current.lastIndex)
-        _history.value = current
+        var remaining = ClipboardProtocol.MAX_PNG_BYTES
+        _history.value = current.filter {
+            val size = it.imageBytes?.size ?: 0
+            if (size > remaining) false else {
+                remaining -= size
+                true
+            }
+        }
     }
 
     fun clearHistory() {

@@ -19,6 +19,7 @@ object VideoFrameProtocol {
      * during decode-kind filtering, so senders may emit parity unconditionally.
      */
     const val KIND_PARITY = 3
+    const val KIND_AUDIO = 4
     /**
      * Wire version stamped on parity datagrams, tagging the grouping scheme:
      * v1 covered contiguous 16-fragment groups, v2 interleaves members so a
@@ -30,6 +31,9 @@ object VideoFrameProtocol {
     const val PARITY_GROUP_FRAGMENTS = 16
     const val FLAG_KEYFRAME = 1
     const val FLAG_CODEC_CONFIG = 1 shl 1
+    const val FLAG_AUDIO_OPUS = 1 shl 2
+    const val FLAG_AUDIO_PCM_S16LE = 1 shl 3
+    const val FLAG_AUDIO_DISCONTINUITY = 1 shl 4
     const val MAX_FRAME_BYTES = 8 * 1024 * 1024
     private val MAGIC = byteArrayOf('A'.code.toByte(), 'N'.code.toByte(), 'F'.code.toByte(), 'R'.code.toByte())
 
@@ -75,7 +79,7 @@ object VideoFrameProtocol {
         codecConfigId: Long,
         payload: ByteArray,
     ): List<ByteArray> {
-        require(kind == KIND_SCREEN || kind == KIND_CAMERA) { "unsupported frame kind" }
+        require(kind == KIND_SCREEN || kind == KIND_CAMERA || kind == KIND_AUDIO) { "unsupported frame kind" }
         require(payload.isNotEmpty()) { "frame payload must not be empty" }
         require(payload.size <= MAX_FRAME_BYTES) { "frame payload exceeds limit" }
         val count = (payload.size + PAYLOAD_BYTES - 1) / PAYLOAD_BYTES
@@ -173,7 +177,7 @@ object VideoFrameProtocol {
         val buffer = ByteBuffer.wrap(datagram).order(ByteOrder.LITTLE_ENDIAN)
         buffer.position(5)
         val kind = buffer.get().toInt() and 0xff
-        if (kind != KIND_SCREEN && kind != KIND_CAMERA && kind != KIND_PARITY) return null
+        if (kind != KIND_SCREEN && kind != KIND_CAMERA && kind != KIND_PARITY && kind != KIND_AUDIO) return null
         val flags = buffer.short.toInt() and 0xffff
         val capabilitySessionId = buffer.long
         val flowId = buffer.long

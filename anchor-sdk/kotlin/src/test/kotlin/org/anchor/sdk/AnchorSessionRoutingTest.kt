@@ -236,6 +236,24 @@ class AnchorSessionRoutingTest {
     }
 
     @Test
+    fun abandonedClipboardStreamReleasesChunksAndAllowsNextImage() = runBlocking {
+        val transport = ScriptedTransport()
+        val session = connectSession(transport)
+        val capability = session.openCapability(
+            ClipboardProtocol.ENDPOINT_ID,
+            ClipboardProtocol.CAPABILITY_NAME,
+            ClipboardProtocol.CAPABILITY_MAJOR,
+        )
+        val header = StreamHeaderFraming.encode(capability.sessionId, ClipboardProtocol.PNG_STREAM_TYPE_URL)
+        transport.enqueue(QuicEvent.StreamData(41, header + ByteArray(128), false))
+        session.acceptStream().stream.discardIncoming()
+        transport.enqueue(QuicEvent.StreamData(41, ByteArray(256), true))
+        transport.enqueue(QuicEvent.StreamData(45, header + byteArrayOf(7), true))
+        assertArrayEquals(byteArrayOf(7), session.acceptStream().stream.receive().bytes)
+        assertEquals(0L, session.queueMetrics().streamQueueBytes.toLong())
+    }
+
+    @Test
     fun finishedReliableStreamDoesNotDeliverDataAfterItsFin() = runBlocking {
         val transport = ScriptedTransport()
         val session = connectSession(transport)

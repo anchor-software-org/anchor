@@ -18,8 +18,8 @@ use anchor_core::{
     CapabilityStatus, EnvironmentCapabilities, OutputBackend, OutputId, OutputInfo, SessionKind,
 };
 use anchor_sdk::{
-    calls, camera as sdk_camera, clipboard, commands, device, files, input, media, notifications,
-    screen, sms, ui, v2,
+    audio as sdk_audio, calls, camera as sdk_camera, clipboard, commands, device, files, input,
+    media, notifications, screen, sms, ui, v2,
 };
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
@@ -244,6 +244,7 @@ impl BackendSelection {
             keyboard_input: self.keyboard_input_status(probe),
             clipboard: self.clipboard_status(probe),
             webcam_sink: webcam_status(probe),
+            audio_bridge: audio_status(probe),
         }
     }
 
@@ -463,6 +464,14 @@ fn webcam_status(probe: &HostProbe) -> CapabilityStatus {
     }
 }
 
+fn audio_status(probe: &HostProbe) -> CapabilityStatus {
+    if probe.tools.pipewire_lib {
+        CapabilityStatus::available("PipeWire Audio")
+    } else {
+        CapabilityStatus::unavailable("libpipewire-0.3.so.0 not found")
+    }
+}
+
 /// Concrete platform plan resolved from a `HostProbe`.
 pub struct PlatformPlan {
     pub selection: BackendSelection,
@@ -566,6 +575,9 @@ impl PlatformPlan {
         }
         if self.capabilities.webcam_sink.is_usable() {
             caps.push(sdk_camera::advertisement());
+        }
+        if self.capabilities.audio_bridge.is_usable() {
+            caps.push(sdk_audio::advertisement());
         }
         if self.capabilities.clipboard.is_usable() {
             caps.push(clipboard::advertisement());
@@ -1018,17 +1030,26 @@ mod tests {
                 .collect()
         };
 
-        assert_eq!(caps(&sway_probe()).len(), 12);
+        let sway_caps = caps(&sway_probe());
+        assert_eq!(sway_caps.len(), 13);
+        assert!(sway_caps.iter().any(|c| c == "org.anchor.audio"));
 
         let mut pure_gnome = portal_probe("GNOME", false);
         pure_gnome.has_x11_display = false;
         let gnome_caps = caps(&pure_gnome);
-        assert_eq!(gnome_caps.len(), 11);
+        assert_eq!(gnome_caps.len(), 12);
+        assert!(gnome_caps.iter().any(|c| c == "org.anchor.audio"));
         assert!(!gnome_caps.iter().any(|c| c == "org.anchor.clipboard"));
 
         let headless_caps = caps(&HostProbe::default());
         assert_eq!(headless_caps.len(), 8);
-        for omitted in ["org.anchor.screen", "org.anchor.input", "org.anchor.camera", "org.anchor.clipboard"] {
+        for omitted in [
+            "org.anchor.screen",
+            "org.anchor.input",
+            "org.anchor.camera",
+            "org.anchor.audio",
+            "org.anchor.clipboard",
+        ] {
             assert!(!headless_caps.iter().any(|c| c == omitted));
         }
     }

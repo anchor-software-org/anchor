@@ -7,6 +7,7 @@
 //! - `ThemesHandle` (theme catalog sync over `org.anchor.device@1`)
 //! - `SystemHandle` (environment capabilities & structured log ring)
 
+pub mod audio;
 pub mod camera;
 pub mod commands;
 pub mod media;
@@ -15,6 +16,7 @@ pub mod sms;
 pub mod system;
 pub mod themes;
 
+pub use audio::{AudioCodecChoice, AudioHandle, AudioState};
 pub use camera::{CameraHandle, CameraState};
 pub use commands::{
     CommandError, CommandsHandle, CommandsState, RemoteCommandRun, RunningCommand, SavedCommand,
