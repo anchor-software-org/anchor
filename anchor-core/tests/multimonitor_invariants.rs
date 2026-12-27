@@ -660,3 +660,133 @@ async fn disconnect_unplugs_extend_virtual_output_and_auto_releases_inbound_held
     phone_a.shutdown().await;
     desktop.shutdown().await;
 }
+
+/// Next record of `type_url` that the phone receives.
+async fn next_record(
+    events: &mut tokio::sync::broadcast::Receiver<PeerEvent>,
+    wanted: &str,
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(PeerEvent::SessionEvent {
+                event: SessionEvent::CapabilityRecord { type_url, payload, .. },
+                ..
+            }) = events.recv().await
+                && type_url == wanted
+            {
+                return payload;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("phone never received {wanted}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_picks_follow_the_monitor_not_its_position() {
+    let (d_ident, d_fp, d_node) = make_identity(0xD0);
+    let d_id = PeerId(d_node);
+    let dir = tempfile::tempdir().unwrap();
+    let removed = Arc::new(AtomicUsize::new(0));
+    let dp1 = output_info("DP-1", 1920, 1080, false);
+    let dp2 = output_info("DP-2", 2560, 1440, false);
+    let desktop = AnchorCore::start(CoreConfig {
+        endpoint: EndpointConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            identity: d_ident,
+            session_identity: SessionIdentity {
+                node_id: d_node,
+                display_name: "Desktop".into(),
+                device_kind: v2::DeviceKind::Desktop as i32,
+                endpoints: vec![v2::EndpointAdvertisement {
+                    endpoint_id: "io.anchor.desktop".into(),
+                    capabilities: vec![screen::advertisement(), input::advertisement()],
+                }],
+            },
+        },
+        shared_folder: dir.path().to_path_buf(),
+        environment: EnvironmentCapabilities::default(),
+        output_backend: Box::new(TrackingOutputBackend::new(vec![dp1.clone(), dp2.clone()], removed.clone())),
+    })
+    .unwrap();
+    let (peer, phone, session, screen_cid, _input, _events) =
+        connect_phone_with_screen_and_input(&desktop, d_id, d_fp, 0xD1, "Phone").await;
+    let watching = || desktop.display.state().remote_screen_starts.get(&peer).cloned();
+    let start = |id: &str| {
+        v2::capabilities::screen::ScreenStart {
+            output_id: id.into(),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    };
+    let select = |id: &str| {
+        v2::capabilities::screen::ScreenSelectOutput { output_id: id.into() }.encode_to_vec()
+    };
+    let status = |bytes: Vec<u8>| screen::ScreenStatus::decode(bytes.as_slice()).unwrap();
+
+    // Starting by position (iPad) or by name (Android) reaches the same monitor.
+    for id in ["1", "DP-2"] {
+        session.send_record(screen_cid, screen::START_TYPE_URL, start(id)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while watching().as_deref() != Some("DP-2") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("start {id} chose {:?}", watching()));
+        if id == "1" {
+            session.send_record(screen_cid, screen::STOP_TYPE_URL, Vec::new()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while watching().is_some() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    // Unplugging the first monitor moves DP-2 to position 0; the phone is told.
+    let mut events_after = phone.subscribe();
+    desktop.display.set_outputs(vec![dp2.clone()]).await;
+    next_record(&mut events_after, screen::OUTPUT_LIST_TYPE_URL).await;
+    let st = status(next_record(&mut events_after, screen::STATUS_TYPE_URL).await);
+    assert_eq!((st.output_id.as_str(), st.width), ("0", 2560));
+    assert_eq!(watching().as_deref(), Some("DP-2"));
+
+    // Picking monitors that are gone changes nothing and corrects the phone.
+    for gone in ["DP-1", "1", ""] {
+        let mut events_after = phone.subscribe();
+        session
+            .send_record(screen_cid, screen::SELECT_OUTPUT_TYPE_URL, select(gone))
+            .await
+            .unwrap();
+        next_record(&mut events_after, screen::OUTPUT_LIST_TYPE_URL).await;
+        let st = status(next_record(&mut events_after, screen::STATUS_TYPE_URL).await);
+        assert_eq!(st.output_id, "0", "after picking {gone:?}");
+        assert_eq!(watching().as_deref(), Some("DP-2"), "after picking {gone:?}");
+    }
+
+    // The same stale pick must not tear down a virtual display in use.
+    let mut events_after = phone.subscribe();
+    desktop
+        .display
+        .start_session(peer, DisplayMode::Extend { width: 1280, height: 720, refresh_mhz: None })
+        .await
+        .unwrap();
+    while status(next_record(&mut events_after, screen::STATUS_TYPE_URL).await).output_id != "1" {}
+    session
+        .send_record(screen_cid, screen::SELECT_OUTPUT_TYPE_URL, select("DP-1"))
+        .await
+        .unwrap();
+    next_record(&mut events_after, screen::OUTPUT_LIST_TYPE_URL).await;
+    let st = status(next_record(&mut events_after, screen::STATUS_TYPE_URL).await);
+    assert_eq!(st.output_id, "1", "phone must still be on its virtual display");
+    assert_eq!(removed.load(Ordering::Relaxed), 0);
+    assert!(desktop.display.state().sessions.iter().any(|s| {
+        matches!(s.mode, DisplayMode::Extend { .. }) && s.state == DisplaySessionState::Live
+    }));
+
+    phone.shutdown().await;
+    desktop.shutdown().await;
+}

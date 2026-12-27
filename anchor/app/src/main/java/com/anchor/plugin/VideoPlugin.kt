@@ -84,6 +84,7 @@ class VideoPlugin(
     data class Display(val id: Int, val name: String, val width: Int, val height: Int)
     private val _availableDisplays = MutableStateFlow<List<Display>>(emptyList())
     val availableDisplays = _availableDisplays.asStateFlow()
+    private val displayPicker = DisplayPicker()
     private val _selectedDisplayIndex = MutableStateFlow(0)
     val selectedDisplayIndex = _selectedDisplayIndex.asStateFlow()
 
@@ -247,7 +248,7 @@ class VideoPlugin(
                 _streamStatus.value = "error"
             }
         }
-        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart())) {
+        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart(outputId = displayPicker.selectedName))) {
             return
         }
         broker.send(
@@ -287,9 +288,9 @@ class VideoPlugin(
         // Reflect the tap immediately so the UI highlights the chosen screen
         // even when not streaming. The desktop remains authoritative and will
         // confirm/correct via stream_status (selected_index) once it responds.
-        val max = (_availableDisplays.value.size - 1).coerceAtLeast(0)
-        _selectedDisplayIndex.value = index.coerceIn(0, max)
-        if (sendSdk(ScreenProtocol.SELECT_OUTPUT_TYPE_URL, ScreenProtocol.encodeSelectOutput(index.toString()))) return
+        val name = displayPicker.pick(index) ?: return
+        _selectedDisplayIndex.value = displayPicker.selectedIndex
+        if (sendSdk(ScreenProtocol.SELECT_OUTPUT_TYPE_URL, ScreenProtocol.encodeSelectOutput(name))) return
         broker.send(
             AnchorEvent(
                 target = AnchorTarget.Device,
@@ -709,11 +710,9 @@ class VideoPlugin(
                 _streamStatus.value = state
                 _streamError.value = error
                 Log.i(TAG, "stream_status: $state${if (error != null) " error=$error" else ""}")
-                // Desktop is authoritative for the selected index.
-                json["selected_index"]?.jsonPrimitive?.int?.let { idx ->
-                    val max = (_availableDisplays.value.size - 1).coerceAtLeast(0)
-                    _selectedDisplayIndex.value = idx.coerceIn(0, max)
-                }
+                // Desktop is authoritative for what is streaming.
+                displayPicker.onStatus(state, json["selected_index"]?.jsonPrimitive?.int)
+                _selectedDisplayIndex.value = displayPicker.selectedIndex
                 if (state == "idle" || state == "stopping" || state == "error") {
                     _isReceiving.value = false
                     _fps.value = 0
@@ -733,11 +732,8 @@ class VideoPlugin(
                     )
                 }
                 _availableDisplays.value = displays
-                // Clamp selection to valid range after list change.
-                val max = (displays.size - 1).coerceAtLeast(0)
-                if (_selectedDisplayIndex.value > max) {
-                    _selectedDisplayIndex.value = max
-                }
+                displayPicker.onList(displays.map { it.name })
+                _selectedDisplayIndex.value = displayPicker.selectedIndex
                 Log.i(TAG, "output_list: ${displays.size} displays — $displays")
                 return
             }

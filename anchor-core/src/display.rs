@@ -495,7 +495,7 @@ async fn run_display_actor(
                     }
                 }
 
-                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
             }
             Cmd::UpdateMetrics {
                 peer,
@@ -570,7 +570,7 @@ async fn run_display_actor(
             } => match backend.create_virtual_output_scaled(width, height, refresh_mhz, scale) {
                 Ok(info) => {
                     state.outputs.push(info.clone());
-                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                     let _ = state_tx.send(state.clone());
                     let _ = reply.send(Ok(info));
                 }
@@ -688,7 +688,7 @@ async fn run_display_actor(
                     // Broadcast updated output list (if virtual output added/evicted) + Streaming status
                     // so connected phones immediately reflect the PC's streaming state.
                     if outputs_changed {
-                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                        broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                     } else {
                         send_output_list_to_peer(&session, cid, &state.outputs).await;
                     }
@@ -701,7 +701,7 @@ async fn run_display_actor(
                     )
                     .await;
                 } else if outputs_changed {
-                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                 }
 
                 let id = DisplaySessionId(ids.next());
@@ -744,7 +744,7 @@ async fn run_display_actor(
                     {
                         let _ = backend.remove_virtual_output(&removed.output);
                         state.outputs.retain(|o| o.id != removed.output);
-                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                        broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                     }
                     publish(&mut state, &sessions, &state_tx);
                     let _ = reply.send(Ok(()));
@@ -797,7 +797,7 @@ async fn run_display_actor(
                 let _ = backend.remove_virtual_output(&id);
                 state.outputs.retain(|o| o.id != id);
                 // Refresh output list on every connected screen capability so phones drop the removed output.
-                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                 publish(&mut state, &sessions, &state_tx);
                 let _ = reply.send(Ok(()));
             }
@@ -861,7 +861,7 @@ async fn run_display_actor(
                 }
 
                 if outputs_changed {
-                    broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                    broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                     changed = true;
                 }
                 if changed {
@@ -902,11 +902,7 @@ async fn run_display_actor(
                         // Immediately publish available desktop outputs + current streaming status.
                         send_output_list_to_peer(&session, capability_session_id, &state.outputs)
                             .await;
-                        let active_out = sessions
-                            .values()
-                            .find(|s| s.peer == peer && s.state == DisplaySessionState::Live)
-                            .map(|s| s.output.0.as_str())
-                            .or_else(|| state.remote_screen_starts.get(&peer).map(|s| s.as_str()));
+                        let active_out = active_output(&state, &sessions, peer);
                         send_screen_status_to_peer(
                             &session,
                             capability_session_id,
@@ -962,7 +958,10 @@ async fn run_display_actor(
                 } if type_url == screen::START_TYPE_URL => {
                     if let Ok(start) = screen::decode_start(&payload) {
                         let resolved = if !start.output_id.is_empty() {
-                            start.output_id.clone()
+                            // Unknown names pass through: capture waits briefly for a
+                            // new output, then reports the failure to the phone.
+                            resolve_output(&state.outputs, &start.output_id)
+                                .unwrap_or(start.output_id)
                         } else {
                             selected_outputs
                                 .get(&peer)
@@ -1004,13 +1003,28 @@ async fn run_display_actor(
                     type_url, payload, ..
                 } if type_url == screen::SELECT_OUTPUT_TYPE_URL => {
                     if let Ok(sel) = screen::decode_select_output(&payload) {
-                        let resolved = sel
-                            .output_id
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|idx| state.outputs.get(idx).map(|o| o.name.clone()))
-                            .unwrap_or(sel.output_id);
-                        if !resolved.is_empty() {
+                        let Some(resolved) = resolve_output(&state.outputs, &sel.output_id) else {
+                            // The phone picked from an outdated list. Keep what it is
+                            // watching and send it the current outputs.
+                            if let Some(&cid) = open_outbound.get(&(peer, generation))
+                                && let Ok(Some((cur_gen, session))) =
+                                    peers.session_for(peer, LinkPreference::QuicOnly).await
+                                && cur_gen == generation
+                            {
+                                let active = active_output(&state, &sessions, peer);
+                                send_output_list_to_peer(&session, cid, &state.outputs).await;
+                                send_screen_status_to_peer(
+                                    &session,
+                                    cid,
+                                    &state.outputs,
+                                    active.is_some(),
+                                    active.unwrap_or(""),
+                                )
+                                .await;
+                            }
+                            continue;
+                        };
+                        {
                             selected_outputs.insert(peer, resolved.clone());
                             let mut updated_session = false;
                             let mut outputs_changed = false;
@@ -1048,7 +1062,7 @@ async fn run_display_actor(
                                 updated_session = true;
                             }
                             if outputs_changed {
-                                broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                                broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                             }
                             if updated_session || outputs_changed {
                                 publish(&mut state, &sessions, &state_tx);
@@ -1123,7 +1137,7 @@ async fn run_display_actor(
                     }
                     state.peer_metrics.remove(&peer);
                     if outputs_changed {
-                        broadcast_output_list(&peers, &open_outbound, &state.outputs).await;
+                        broadcast_output_list(&peers, &open_outbound, &state, &sessions).await;
                     }
                     publish(&mut state, &sessions, &state_tx);
                     let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
@@ -1170,17 +1184,49 @@ async fn run_display_actor(
     }
 }
 
+/// Name of the output a phone means: an exact name, or a position in the last
+/// list it was sent (older phones and iPads).
+fn resolve_output(outputs: &[OutputInfo], wanted: &str) -> Option<String> {
+    outputs
+        .iter()
+        .find(|o| o.name == wanted || o.id.0 == wanted)
+        .or_else(|| wanted.parse::<usize>().ok().and_then(|idx| outputs.get(idx)))
+        .map(|o| o.name.clone())
+}
+
+/// Output `peer` is currently watching, whichever side started it.
+fn active_output<'a>(
+    state: &'a DisplayState,
+    sessions: &'a HashMap<DisplaySessionId, DisplaySession>,
+    peer: PeerId,
+) -> Option<&'a str> {
+    sessions
+        .values()
+        .find(|s| s.peer == peer && s.state == DisplaySessionState::Live)
+        .map(|s| s.output.0.as_str())
+        .or_else(|| state.remote_screen_starts.get(&peer).map(String::as_str))
+}
+
+/// Send every phone the outputs. Positions may have shifted, so phones that are
+/// watching one are also told its new position.
 async fn broadcast_output_list(
     peers: &PeersHandle,
     open_outbound: &HashMap<(PeerId, SessionGen), u64>,
-    outputs: &[OutputInfo],
+    state: &DisplayState,
+    sessions: &HashMap<DisplaySessionId, DisplaySession>,
 ) {
+    let outputs = &state.outputs;
     for (&(peer, cur_gen), &cid) in open_outbound {
         if let Ok(Some((live_gen, session))) =
             peers.session_for(peer, LinkPreference::QuicOnly).await
             && live_gen == cur_gen
         {
             send_output_list_to_peer(&session, cid, outputs).await;
+            if let Some(active) = active_output(state, sessions, peer)
+                && outputs.iter().any(|o| o.name == active || o.id.0 == active)
+            {
+                send_screen_status_to_peer(&session, cid, outputs, true, active).await;
+            }
         }
     }
 }

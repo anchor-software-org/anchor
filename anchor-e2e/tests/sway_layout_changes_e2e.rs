@@ -210,3 +210,44 @@ async fn rotated_monitor_streams_upright_with_aligned_touch() {
 
     phone.disconnect().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn picked_monitor_survives_another_being_unplugged() {
+    let sway = HeadlessSway::start();
+    let _probe = WaylandInputProbe::connect(&sway.wayland_socket_path(), 3);
+    let id = PhoneIdentity::generate(0x67, "Phone");
+    let anchor = sway.spawn_anchor(&[id.to_trusted_peer()]);
+    let mut phone = TestPhonePeer::connect(id, &anchor.ready).await;
+
+    let name_at = |list: &[anchor_sdk::screen::ScreenOutput], id: &str| {
+        list.iter().find(|o| o.output_id == id).map(|o| o.display_name.clone())
+    };
+    // The first list arrives while connecting; an unknown pick makes the desktop resend it.
+    phone.send_select_output("NOT-A-MONITOR").await;
+    let list = phone.wait_output_list(FRAME, |l| l.len() == 3).await.unwrap();
+    let position = list.iter().find(|o| o.display_name == "HEADLESS-3").unwrap().output_id.clone();
+
+    // By position, the way an iPad starts.
+    phone.send_screen_start(&position).await;
+    recv_sps_idr_with_dims(&mut phone, 2560, 1440, FRAME).await;
+
+    sway.swaymsg(&["output", "HEADLESS-1", "disable"]).expect("disable HEADLESS-1");
+    let list = phone.wait_output_list(FRAME, |l| l.len() == 2).await.unwrap();
+    let st = phone.wait_screen_status(ScreenState::Streaming, FRAME).await.unwrap();
+    assert_eq!(name_at(&list, &st.output_id).as_deref(), Some("HEADLESS-3"));
+
+    // Tapping the monitor that just vanished must not interrupt the stream.
+    phone.send_select_output("HEADLESS-1").await;
+    let st = phone.wait_screen_status(ScreenState::Streaming, FRAME).await.unwrap();
+    assert_eq!(name_at(&list, &st.output_id).as_deref(), Some("HEADLESS-3"));
+    phone.send_request_keyframe().await;
+    recv_sps_idr_with_dims(&mut phone, 2560, 1440, FRAME).await;
+
+    // Stop, then start again by name, the way Android does.
+    phone.send_screen_stop().await;
+    phone.wait_screen_status(ScreenState::Stopped, FRAME).await.unwrap();
+    phone.send_screen_start("HEADLESS-3").await;
+    recv_sps_idr_with_dims(&mut phone, 2560, 1440, FRAME).await;
+
+    phone.disconnect().await;
+}
