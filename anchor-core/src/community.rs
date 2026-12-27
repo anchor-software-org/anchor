@@ -61,7 +61,7 @@ pub struct CommunityExtension {
     pub author: String,
     pub description: String,
     pub repo: String,
-    pub version: String,
+    pub version: u32,
     #[serde(default)]
     pub needs: Vec<String>,
     pub packages: BTreeMap<String, CommunityPackage>,
@@ -87,21 +87,12 @@ impl CommunityExtension {
                     && !part.starts_with('.')
                     && part.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
             });
-        id_ok && repo_ok && parse_version(&self.version).is_some()
+        id_ok && repo_ok
     }
 
-    pub fn updates(&self, installed: &str) -> bool {
-        parse_version(&self.version) > parse_version(installed)
+    pub fn updates(&self, installed: u32) -> bool {
+        self.version > installed
     }
-}
-
-fn parse_version(text: &str) -> Option<[u64; 3]> {
-    let mut parts = text.split('.').map(|part| {
-        let digits = !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
-        digits.then(|| part.parse().ok()).flatten()
-    });
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -137,7 +128,7 @@ impl CommunityState {
     }
 
     pub fn update_for(&self, ext: &ExtensionRecord) -> Option<&CommunityExtension> {
-        let version = ext.installed_version.as_deref()?;
+        let version = ext.installed_version?;
         self.list.iter().find(|item| item.id == ext.id && item.updates(version))
     }
 
@@ -477,11 +468,11 @@ pub(crate) fn is_removable(dir: &Path) -> bool {
     is_installed_from_list(dir) || is_installed_from_folder(dir)
 }
 
-pub(crate) fn installed_version(dir: &Path) -> Option<String> {
+pub(crate) fn installed_version(dir: &Path) -> Option<u32> {
     is_installed_from_list(dir)
         .then(|| fs::read_to_string(dir.join(MARKER)).ok())
         .flatten()
-        .map(|v| v.trim().to_string())
+        .map(|v| v.trim().parse().unwrap_or(0))
 }
 
 fn download(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
@@ -723,9 +714,9 @@ mod tests {
         tar.into_inner().unwrap().finish().unwrap()
     }
 
-    fn demo(version: &str) -> Vec<u8> {
+    fn demo(version: u32) -> Vec<u8> {
         let manifest = format!(
-            r#"{{"id":"demo","name":"Demo","version":"{version}","exec":["./run.sh"]}}"#
+            r#"{{"id":"demo","name":"Demo","version":{version},"exec":["./run.sh"]}}"#
         );
         package(&[("./manifest.json", &manifest), ("./run.sh", "#!/bin/sh\ncat")])
     }
@@ -744,11 +735,12 @@ mod tests {
             Self { dir, files, requests, system, community }
         }
 
-        fn publish(&self, version: &str, listed: &[u8], served: Vec<u8>) {
+        fn publish(&self, version: u32, listed: &[u8], served: Vec<u8>) {
             let sha256: String = Sha256::digest(listed).iter().map(|b| format!("{b:02x}")).collect();
             let list = serde_json::json!({"schema": 1, "extensions": [
-                {"id": "../bad", "name": "", "author": "", "description": "", "repo": "a/b", "version": "1.0.0", "packages": {}},
+                {"id": "../bad", "name": "", "author": "", "description": "", "repo": "a/b", "version": 1, "packages": {}},
                 "nonsense",
+                {"id": "old", "name": "", "author": "", "description": "", "repo": "a/b", "version": "1.0.0", "packages": {}},
                 {"id": "demo", "name": "Demo", "author": "Me", "description": "", "repo": "me/demo", "version": version,
                  "packages": {"any": {"sha256": sha256, "size": listed.len()}}},
             ]});
@@ -787,7 +779,7 @@ mod tests {
             author: author.into(),
             description: description.into(),
             repo: "a/b".into(),
-            version: "1.0.0".into(),
+            version: 1,
             needs: vec![],
             packages: BTreeMap::new(),
         };
@@ -809,7 +801,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_requested_until_turned_on() {
         let f = Fixture::new();
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.community.ensure_loaded();
         f.community.refresh();
         assert!(f.install().await.unwrap().contains("off"));
@@ -839,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn checks_at_startup_when_the_setting_is_on() {
         let f = Fixture::new();
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.system.update_settings(|s| s.community_extensions = true);
         f.until(|s| s.loaded).await;
         f.community.ensure_loaded();
@@ -851,17 +843,19 @@ mod tests {
     #[tokio::test]
     async fn installs_updates_and_removes() {
         let f = Fixture::new();
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.load().await;
         assert_eq!(f.install().await, None);
-        assert_eq!(installed_version(&f.target()).as_deref(), Some("1.0.0"));
+        assert_eq!(installed_version(&f.target()), Some(1));
+        fs::write(f.target().join(MARKER), "0.1.1\n").unwrap();
+        assert_eq!(installed_version(&f.target()), Some(0), "old versions can still update");
 
-        f.publish("1.10.0", &demo("1.10.0"), demo("1.10.0"));
+        f.publish(10, &demo(10), demo(10));
         f.community.refresh();
-        let state = f.until(|s| s.list.iter().any(|e| e.version == "1.10.0")).await;
-        assert!(state.list[0].updates("1.9.0") && !state.list[0].updates("1.10.0"));
+        let state = f.until(|s| s.list.iter().any(|e| e.version == 10)).await;
+        assert!(state.list[0].updates(9) && !state.list[0].updates(10));
         assert_eq!(f.install().await, None);
-        assert_eq!(installed_version(&f.target()).as_deref(), Some("1.10.0"));
+        assert_eq!(installed_version(&f.target()), Some(10));
         assert!(!f.dir.path().join(".extension-install").exists());
 
         f.community.remove("demo");
@@ -872,22 +866,22 @@ mod tests {
     #[tokio::test]
     async fn a_failed_update_keeps_the_working_version() {
         let f = Fixture::new();
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.load().await;
         assert_eq!(f.install().await, None);
-        let wrong = demo("9.0.0");
+        let wrong = demo(9);
         for (listed, served, reason) in [
-            (demo("2.0.0"), demo("2.0.1"), "reviewed version"),
+            (demo(2), demo(3), "reviewed version"),
             (wrong.clone(), wrong, "match its listing"),
             (b"junk".to_vec(), b"junk".to_vec(), "damaged"),
             (package(&[("../escape", "x")]), package(&[("../escape", "x")]), "unsafe path"),
         ] {
-            f.publish("2.0.0", &listed, served);
+            f.publish(2, &listed, served);
             f.load().await;
             let error = f.install().await.unwrap();
             assert!(error.contains(reason), "{error}");
             assert!(error.starts_with("Couldn't update it."), "{error}");
-            assert_eq!(installed_version(&f.target()).as_deref(), Some("1.0.0"));
+            assert_eq!(installed_version(&f.target()), Some(1));
         }
         assert!(!f.dir.path().join("escape").exists());
     }
@@ -897,7 +891,7 @@ mod tests {
         let f = Fixture::new();
         fs::create_dir_all(f.target()).unwrap();
         fs::write(f.target().join("mine"), "keep").unwrap();
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.load().await;
         assert!(f.install().await.is_some());
         f.community.remove("demo");
@@ -913,7 +907,7 @@ mod tests {
         assert_eq!(state.errors[""], "It isn't available on GitHub right now.");
         assert!(!state.loaded, "opening the page tries again");
 
-        f.publish("1.0.0", &demo("1.0.0"), demo("1.0.0"));
+        f.publish(1, &demo(1), demo(1));
         f.community.ensure_loaded();
         assert!(f.until(|s| s.loaded).await.errors.is_empty());
 
