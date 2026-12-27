@@ -77,6 +77,8 @@ pub struct WaylandInput {
     /// True only when `virtual_pointer` is constrained to the streamed output.
     pointer_is_output_bound: bool,
     virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    /// XKB mask of the modifier keys currently held through `key_hid`.
+    held_modifiers: u32,
     char_to_keycode: HashMap<char, (u32, bool)>,
     outputs: HashMap<u32, OutputInfo>,
     /// Last topology published by the capture worker. It supplies output
@@ -543,6 +545,7 @@ impl WaylandInput {
             output_virtual_pointers,
             pointer_is_output_bound: false,
             virtual_keyboard,
+            held_modifiers: 0,
             char_to_keycode,
             outputs: initial_outputs,
             reported_outputs: None,
@@ -864,6 +867,13 @@ impl InputBackend for WaylandInput {
             return false;
         };
         vk.key(time, keycode, u32::from(pressed));
+        // Compositors do not derive modifiers from virtual keyboard keys, so
+        // without this Ctrl+C from a phone reaches apps as a plain "c".
+        let modifiers = update_modifiers(self.held_modifiers, keycode, pressed);
+        if modifiers != self.held_modifiers {
+            self.held_modifiers = modifiers;
+            vk.modifiers(modifiers, 0, 0, 0);
+        }
         true
     }
 
@@ -1014,6 +1024,19 @@ fn modifier_to_xkb_mask(name: &str) -> u32 {
         "super" => 64, // XKB_MOD_NAME_LOGO (Mod4)
         _ => 0,
     }
+}
+
+/// Apply an evdev key press or release to a held XKB modifier mask.
+fn update_modifiers(held: u32, keycode: u32, pressed: bool) -> u32 {
+    let name = match keycode {
+        29 => "ctrl",
+        42 => "shift",
+        56 => "alt",
+        125 => "super",
+        _ => return held,
+    };
+    let mask = modifier_to_xkb_mask(name);
+    if pressed { held | mask } else { held & !mask }
 }
 
 // -- Wayland dispatch --
@@ -1237,6 +1260,19 @@ mod coordinate_tests {
 
     fn output(x: i32, y: i32, width: u32, height: u32) -> OutputInfo {
         OutputInfo { x, y, width, height, ..OutputInfo::default() }
+    }
+
+    #[test]
+    fn hid_modifier_keys_update_the_xkb_mask() {
+        for (usage, mask) in [(0xe0, 4), (0xe1, 1), (0xe2, 8), (0xe3, 64)] {
+            let keycode = hid_usage_to_evdev(usage).unwrap();
+            assert_eq!(update_modifiers(0, keycode, true), mask);
+            assert_eq!(update_modifiers(mask, keycode, false), 0);
+        }
+        // Ctrl+Shift+C: the letter changes nothing, and each release is separate.
+        let held = update_modifiers(update_modifiers(0, 29, true), 42, true);
+        assert_eq!(update_modifiers(held, 46, true), 5);
+        assert_eq!(update_modifiers(held, 42, false), 4);
     }
 
     #[test]
