@@ -191,7 +191,7 @@ private fun ExtensionPage(ext: ExtensionDescriptor, plugin: ExtensionsPlugin, mo
 }
 
 @Composable
-private fun ExtensionCard(
+internal fun ExtensionCard(
     ext: ExtensionDescriptor,
     pinned: Boolean,
     plugin: ExtensionsPlugin,
@@ -215,49 +215,43 @@ private fun ExtensionCard(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ExtensionIcon(iconName = ext.iconName, iconPng = ext.iconPng.toByteArray())
+            Text(
+                ext.name,
+                color = ActiveAnchorPalette.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 15.sp,
                 modifier = Modifier.weight(1f),
+            )
+            Text(
+                statusLabel,
+                color = statusColor,
+                fontSize = 11.sp,
+                softWrap = false,
+                modifier = Modifier.background(NordDark0).padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        if (ext.description.isNotEmpty()) {
+            Text(ext.description, color = NordLight2, fontSize = 12.sp)
+        }
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            if (ext.status == ExtensionStatus.EXTENSION_STATUS_ERROR ||
+                ext.status == ExtensionStatus.EXTENSION_STATUS_CRASH_LOOP
             ) {
-                ExtensionIcon(iconName = ext.iconName, iconPng = ext.iconPng.toByteArray())
-                Column {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(ext.name, color = ActiveAnchorPalette.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        Text(
-                            statusLabel,
-                            color = statusColor,
-                            fontSize = 11.sp,
-                            modifier = Modifier.background(NordDark0).padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                    if (ext.description.isNotEmpty()) {
-                        Text(ext.description, color = NordLight2, fontSize = 12.sp)
-                    }
+                TextButton(onClick = { plugin.restartExtension(ext.id) }) {
+                    Text("Restart", color = AnchorSky, fontSize = 12.sp)
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onOpen) { Text("Open", color = AnchorSky, fontSize = 12.sp) }
-                TextButton(onClick = { plugin.togglePinned(ext.id) }) {
-                    Text(
-                        if (pinned) "Unpin" else "Pin",
-                        color = if (pinned) AnchorSky else NordLight2,
-                        fontSize = 12.sp,
-                    )
-                }
-                if (ext.status == ExtensionStatus.EXTENSION_STATUS_ERROR ||
-                    ext.status == ExtensionStatus.EXTENSION_STATUS_CRASH_LOOP
-                ) {
-                    TextButton(onClick = { plugin.restartExtension(ext.id) }) {
-                        Text("Restart", color = AnchorSky, fontSize = 12.sp)
-                    }
-                }
+            TextButton(onClick = { plugin.togglePinned(ext.id) }) {
+                Text(
+                    if (pinned) "Unpin" else "Pin",
+                    color = if (pinned) AnchorSky else NordLight2,
+                    fontSize = 12.sp,
+                )
             }
+            TextButton(onClick = onOpen) { Text("Open", color = AnchorSky, fontSize = 12.sp) }
         }
 
         if (ext.error.isNotEmpty()) {

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- An extension's status no longer runs down the side of its card on the phone in
+  portrait.
+
 ## 2.2.0 — 2026-12-28
 
 Works with 2.0 and 2.1 devices. USB, auto-connect and the new extension
