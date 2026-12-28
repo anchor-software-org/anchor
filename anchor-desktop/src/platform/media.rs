@@ -24,6 +24,7 @@ use tokio::{
     runtime::Handle as TokioHandle,
     sync::{broadcast, mpsc},
 };
+use super::album_art::AlbumArt;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 const POLL_INTERVAL_PLAYING: Duration = Duration::from_secs(1);
@@ -407,14 +408,16 @@ async fn get_player_position_ms(conn: &zbus::Connection, bus_name: &str) -> u64 
     extract_micros_as_ms(Some(&val))
 }
 
-async fn query_local_media_track(conn: &zbus::Connection) -> Option<MediaTrack> {
+/// The playing song, and a link to its cover if it has one.
+async fn query_local_media_track(conn: &zbus::Connection) -> Option<(MediaTrack, String)> {
     let (bus, status) = pick_active_player(conn).await.ok()??;
     if status != "Playing" && status != "Paused" {
         return None;
     }
     let metadata = get_player_metadata(conn, &bus).await?;
     let position_ms = get_player_position_ms(conn, &bus).await;
-    parse_mpris_track(&status, &metadata, position_ms, Some(Instant::now()))
+    let track = parse_mpris_track(&status, &metadata, position_ms, Some(Instant::now()))?;
+    Some((track, extract_string(metadata.get("mpris:artUrl")).unwrap_or_default()))
 }
 
 async fn dispatch_mpris_action(
@@ -529,10 +532,12 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
     let mut ledger = PublishLedger::default();
     let mut last_logged: Option<(String, bool)> = None;
     let mut next_delay = Duration::ZERO;
+    let mut art = AlbumArt::default();
 
     loop {
         let force_sync = tokio::select! {
             _ = tokio::time::sleep(next_delay) => false,
+            _ = art.loaded() => false,
             msg = sync_rx.recv() => {
                 if msg.is_none() {
                     break;
@@ -559,7 +564,11 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             continue;
         }
 
-        let current = query_local_media_track(&conn).await;
+        let (mut current, art_url) = query_local_media_track(&conn).await.unzip();
+        art.follow(art_url.as_deref().unwrap_or_default());
+        if let Some(track) = &mut current {
+            track.artwork_jpeg = art.jpeg.clone();
+        }
         next_delay = poll_interval_for(current.as_ref());
 
         let now = Instant::now();

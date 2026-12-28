@@ -1,3 +1,4 @@
+mod album_art;
 pub mod audio;
 pub mod bluetooth;
 pub mod camera;
