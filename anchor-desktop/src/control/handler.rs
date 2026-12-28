@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
-use anchor_core::{AnchorCore, OperationState};
+use anchor_core::{AnchorCore, MediaTrack, OperationState};
 use anchor_sdk::{
     PeerConnectionState, PeerId, PeerSnapshot, TrustState,
     v2::capabilities::media::MediaCommandKind,
@@ -43,7 +43,8 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
                 MediaAction::Next => MediaCommandKind::Next,
                 MediaAction::Previous => MediaCommandKind::Previous,
             };
-            let device = find_device(&core.peers.peers(), device.as_deref())?;
+            let tracks = core.media.state().remote_by_peer;
+            let device = find_media_device(&core.peers.peers(), &tracks, device.as_deref())?;
             core.media.send_command(device.id, kind).await?;
             Ok(Reply::done(None))
         }
@@ -197,6 +198,42 @@ fn find_device(peers: &[PeerSnapshot], wanted: Option<&str>) -> Result<PeerSnaps
     }
 }
 
+/// Like [`find_device`], but the device must have media. With no device named,
+/// one that is playing is chosen over one that is paused.
+fn find_media_device(
+    peers: &[PeerSnapshot],
+    tracks: &HashMap<PeerId, MediaTrack>,
+    wanted: Option<&str>,
+) -> Result<PeerSnapshot, String> {
+    let nothing_on = |name: &str| format!("Nothing is playing or paused on {name}");
+    if wanted.is_some() {
+        let device = find_device(peers, wanted)?;
+        return if tracks.contains_key(&device.id) {
+            Ok(device)
+        } else {
+            Err(nothing_on(&device.display_name))
+        };
+    }
+    let connected: Vec<PeerSnapshot> = peers.iter().filter(|p| is_connected(p)).cloned().collect();
+    let with_track = |accept: fn(&MediaTrack) -> bool| -> Vec<PeerSnapshot> {
+        connected
+            .iter()
+            .filter(|p| tracks.get(&p.id).is_some_and(accept))
+            .cloned()
+            .collect()
+    };
+    for found in [with_track(|t| t.playing), with_track(|_| true)] {
+        if !found.is_empty() {
+            return find_device(&found, None);
+        }
+    }
+    match connected.as_slice() {
+        [] => find_device(&connected, None),
+        [device] => Err(nothing_on(&device.display_name)),
+        _ => Err(nothing_on("any connected device")),
+    }
+}
+
 fn is_connected(peer: &PeerSnapshot) -> bool {
     peer.trust == TrustState::Trusted
         && matches!(peer.connection, PeerConnectionState::Connected { .. })
@@ -252,6 +289,45 @@ mod tests {
         let mut stranger = peer(4, "Stranger", true);
         stranger.trust = TrustState::Untrusted;
         assert!(find_device(&[stranger], None).is_err());
+    }
+
+    #[test]
+    fn media_goes_to_the_device_that_has_some() {
+        let peers = [
+            peer(1, "Tab", true),
+            peer(2, "Phone", true),
+            peer(3, "Old", false),
+        ];
+        let find = |media: &[(u8, bool)], wanted| {
+            let tracks = media
+                .iter()
+                .map(|&(id, playing)| {
+                    let track = MediaTrack {
+                        playing,
+                        ..Default::default()
+                    };
+                    (PeerId([id; 32]), track)
+                })
+                .collect();
+            find_media_device(&peers, &tracks, wanted).map(|p| p.id.0[0])
+        };
+
+        assert_eq!(find(&[(1, false), (2, true)], None), Ok(2), "playing wins");
+        assert_eq!(find(&[(1, false)], None), Ok(1), "paused is next");
+        assert_eq!(find(&[(1, false), (2, true)], Some("tab")), Ok(1));
+        assert!(find(&[(1, true), (2, true)], None).unwrap_err().contains("--device"));
+        assert_eq!(
+            find(&[(2, true)], Some("tab")).unwrap_err(),
+            "Nothing is playing or paused on Tab"
+        );
+        assert_eq!(
+            find(&[(3, true)], None).unwrap_err(),
+            "Nothing is playing or paused on any connected device"
+        );
+        assert_eq!(
+            find_media_device(&peers[2..], &HashMap::new(), None).unwrap_err(),
+            "No device is connected"
+        );
     }
 
     #[test]

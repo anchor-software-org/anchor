@@ -19,6 +19,8 @@ If more than one device is connected, choose one with `--device` and its name, p
 anchor send photo.jpg --device tablet
 ```
 
+`anchor media` doesn't need `--device` if only one device is playing, or if none are and only one is paused. It fails if there is nothing playing or paused. On Android, Anchor needs notification access to see and control media.
+
 ## Scripts
 
 Add `--json` for JSON output. Commands exit with `0` if they worked, `1` if they failed and `2` if they were typed wrong. With `--json`, a failed command prints `{"error": "..."}`.
