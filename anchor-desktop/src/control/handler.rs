@@ -12,13 +12,23 @@ use super::{Request, request::MediaAction};
 use crate::platform::AppCommand;
 
 /// What a command prints: `text` normally, `data` with `--json`.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Reply {
     pub text: String,
     pub data: Value,
     /// Sent to the window after the reply, so quitting can't cut it off.
     #[serde(skip)]
     pub then: Option<AppCommand>,
+}
+
+impl Reply {
+    fn done(then: Option<AppCommand>) -> Self {
+        Self {
+            text: String::new(),
+            data: json!({}),
+            then,
+        }
+    }
 }
 
 pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String> {
@@ -35,18 +45,11 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
             };
             let device = find_device(&core.peers.peers(), device.as_deref())?;
             core.media.send_command(device.id, kind).await?;
-            Ok(Reply::default())
+            Ok(Reply::done(None))
         }
-        Request::Show => Ok(window(AppCommand::Show)),
-        Request::Hide => Ok(window(AppCommand::Hide)),
-        Request::Quit => Ok(window(AppCommand::Quit)),
-    }
-}
-
-fn window(command: AppCommand) -> Reply {
-    Reply {
-        then: Some(command),
-        ..Default::default()
+        Request::Show => Ok(Reply::done(Some(AppCommand::Show))),
+        Request::Hide => Ok(Reply::done(Some(AppCommand::Hide))),
+        Request::Quit => Ok(Reply::done(Some(AppCommand::Quit))),
     }
 }
 
@@ -120,21 +123,10 @@ async fn send(
         .await
         .map_err(|e| e.to_string())?;
     let transfers = core.files.state().transfers;
-    let failed: Vec<String> = ids
+    let states = ids
         .iter()
-        .zip(&files)
-        .filter_map(|(id, file)| {
-            let reason = match &transfers.iter().find(|t| t.id == *id)?.state {
-                OperationState::Completed => return None,
-                OperationState::Failed { reason } => reason.as_str(),
-                _ => "not confirmed",
-            };
-            Some(format!("{}: {reason}", file.display()))
-        })
-        .collect();
-    if !failed.is_empty() {
-        return Err(format!("Not sent: {}", failed.join("; ")));
-    }
+        .map(|id| transfers.iter().find(|t| t.id == *id).map(|t| &t.state));
+    check_sent(&files, states)?;
     let what = match files.as_slice() {
         [file] => file.file_name().unwrap_or_default().to_string_lossy().into(),
         _ => format!("{} files", files.len()),
@@ -144,6 +136,35 @@ async fn send(
         data: json!({ "device": id_text(device.id), "files": files }),
         then: None,
     })
+}
+
+/// An error naming every file that isn't known to have been sent. The state is
+/// missing if the transfer history was cleared meanwhile.
+fn check_sent<'a>(
+    files: &[PathBuf],
+    states: impl Iterator<Item = Option<&'a OperationState>>,
+) -> Result<(), String> {
+    let failed: Vec<String> = files
+        .iter()
+        .zip(states)
+        .filter_map(|(file, state)| {
+            let reason = match state {
+                Some(OperationState::Completed) => return None,
+                Some(OperationState::Failed { reason }) => reason.as_str(),
+                _ => "not confirmed",
+            };
+            Some(format!("{}: {reason}", file.display()))
+        })
+        .collect();
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let sent = files.len() - failed.len();
+    Err(format!(
+        "Sent {sent} of {}. Not sent: {}",
+        files.len(),
+        failed.join("; ")
+    ))
 }
 
 /// The connected device matching `wanted`, or the only one connected.
@@ -231,5 +252,19 @@ mod tests {
         let mut stranger = peer(4, "Stranger", true);
         stranger.trust = TrustState::Untrusted;
         assert!(find_device(&[stranger], None).is_err());
+    }
+
+    #[test]
+    fn files_not_known_to_be_sent_are_reported() {
+        let files: Vec<PathBuf> = ["a", "b", "c"].map(PathBuf::from).into();
+        let done = OperationState::Completed;
+        let failed = OperationState::Failed {
+            reason: "disconnected".into(),
+        };
+        assert_eq!(check_sent(&files, [Some(&done); 3].into_iter()), Ok(()));
+        assert_eq!(
+            check_sent(&files, [Some(&done), Some(&failed), None].into_iter()).unwrap_err(),
+            "Sent 1 of 3. Not sent: b: disconnected; c: not confirmed"
+        );
     }
 }

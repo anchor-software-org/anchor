@@ -105,7 +105,7 @@ mod tests {
         pc.system.update_settings(|s| s.cli_access = CliAccess::Basic);
         assert!(ask(Request::Status).await.unwrap().text.contains("no devices"));
         assert_eq!(ask(send(&file)).await.unwrap_err(), "No device is connected");
-        ask(Request::Hide).await.unwrap();
+        assert!(ask(Request::Hide).await.unwrap().data.is_object());
         assert_eq!(window.recv().await, Some(AppCommand::Hide));
 
         pc.peers.add_trusted_peer(tablet_trust.clone()).await.unwrap();
