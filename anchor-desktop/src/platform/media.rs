@@ -33,6 +33,9 @@ const SEEK_DRIFT_THRESHOLD_MS: u64 = 1_500;
 
 const MPRIS_BUS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const MIRROR_BUS_NAME: &str = "org.mpris.MediaPlayer2.anchor_phone_media";
+/// Repeats other players, including our phone mirror, so reading it would
+/// send the phone's own media back to it in a loop.
+const PLAYERCTLD_BUS_NAME: &str = "org.mpris.MediaPlayer2.playerctld";
 const MPRIS_OBJ_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
@@ -306,6 +309,11 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
 
 // ── Native zbus MPRIS2 client helpers ───────────────────────────────────────
 
+fn is_local_player(bus_name: &str) -> bool {
+    bus_name.starts_with(MPRIS_BUS_PREFIX)
+        && ![MIRROR_BUS_NAME, PLAYERCTLD_BUS_NAME].contains(&bus_name)
+}
+
 async fn list_local_mpris_players(conn: &zbus::Connection) -> Result<Vec<String>, String> {
     let reply = conn
         .call_method(
@@ -323,7 +331,7 @@ async fn list_local_mpris_players(conn: &zbus::Connection) -> Result<Vec<String>
         .map_err(|e| format!("invalid ListNames reply: {e}"))?;
     Ok(names
         .into_iter()
-        .filter(|n| n.starts_with(MPRIS_BUS_PREFIX) && n != MIRROR_BUS_NAME)
+        .filter(|n| is_local_player(n))
         .collect())
 }
 
@@ -866,6 +874,14 @@ mod tests {
             OwnedValue::try_from(Value::from(album)).unwrap(),
         );
         m
+    }
+
+    #[test]
+    fn phone_media_is_never_read_back_as_local() {
+        assert!(is_local_player("org.mpris.MediaPlayer2.spotify"));
+        assert!(!is_local_player("org.mpris.MediaPlayer2.anchor_phone_media"));
+        assert!(!is_local_player("org.mpris.MediaPlayer2.playerctld"));
+        assert!(!is_local_player("org.freedesktop.DBus"));
     }
 
     #[test]
