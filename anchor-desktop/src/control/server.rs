@@ -65,9 +65,8 @@ async fn serve(
 
     // Opening Anchor again brings up its window, whatever the setting is.
     if line.trim() == ACTIVATE {
-        write.write_all(b"ok\n").await?;
         let _ = app.send(AppCommand::Show);
-        return Ok(());
+        return write.write_all(b"ok\n").await;
     }
 
     let result = answer(core, &line).await;

@@ -102,6 +102,7 @@ mod tests {
         assert_eq!(answer, "ok\n");
         assert_eq!(window.recv().await, Some(AppCommand::Show));
 
+        pc.system.load_settings(dir.path().join("settings.json"));
         pc.system.update_settings(|s| s.cli_access = CliAccess::Basic);
         assert!(ask(Request::Status).await.unwrap().text.contains("no devices"));
         assert_eq!(ask(send(&file)).await.unwrap_err(), "No device is connected");
@@ -121,7 +122,8 @@ mod tests {
         assert_eq!(set("encode_fps", "30").await.unwrap().data, 30);
         assert_eq!(pc.system.state().settings.encode_fps, 30);
         assert!(set("encode_fps", "fast").await.is_err());
-        for name in ["cli_access", "community_extensions"] {
+        for name in handler::WINDOW_ONLY {
+            assert!(all.data.get(name).is_some(), "{name} was renamed");
             assert!(set(name, "true").await.unwrap_err().contains("only be changed in"));
         }
 

@@ -155,6 +155,8 @@ pub enum CliAccess {
     Basic,
 }
 
+/// `anchor settings` can change every field here. Add those that give programs
+/// more access to `WINDOW_ONLY` in anchor-desktop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
@@ -280,32 +282,29 @@ impl SystemHandle {
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut DesktopSettings)) {
-        if let Err(err) = self.try_update_settings(f) {
-            self.push_log(format!("settings: {err}"));
-        }
-    }
-
-    /// Change one setting by its name in settings.json, and save it.
-    pub fn set_setting(&self, name: &str, value: Value) -> Result<(), String> {
-        let mut checked = Ok(());
-        let saved = self.try_update_settings(|settings| match settings.with(name, value) {
-            Ok(changed) => *settings = changed,
-            Err(err) => checked = Err(err),
-        });
-        checked.and(saved)
-    }
-
-    fn try_update_settings(&self, f: impl FnOnce(&mut DesktopSettings)) -> Result<(), String> {
         let path = self.settings_path.lock().unwrap();
         let before = self.state().settings;
         self.state_tx.send_modify(|s| f(&mut s.settings));
         let after = self.state().settings;
-        match path.as_deref() {
-            Some(path) if after != before => after
-                .save(path)
-                .map_err(|err| format!("cannot save {}: {err}", path.display())),
-            _ => Ok(()),
+        if after != before
+            && let Some(path) = path.as_deref()
+            && let Err(err) = after.save(path)
+        {
+            self.push_log(format!("settings: cannot save {}: {err}", path.display()));
         }
+    }
+
+    /// Save and apply one setting by its name in settings.json. Nothing changes
+    /// if it can't be saved.
+    pub fn set_setting(&self, name: &str, value: Value) -> Result<(), String> {
+        let path = self.settings_path.lock().unwrap();
+        let changed = self.state().settings.with(name, value)?;
+        let path = path.as_deref().ok_or("Settings can't be saved. See Anchor's log.")?;
+        changed
+            .save(path)
+            .map_err(|err| format!("Cannot save {}: {err}", path.display()))?;
+        self.state_tx.send_modify(|s| s.settings = changed);
+        Ok(())
     }
 
     pub fn load_settings(&self, path: PathBuf) {
@@ -451,6 +450,7 @@ mod tests {
             assert!(!value.is_array() && !value.is_object() && !value.is_null(), "{name}");
             let other = match &value {
                 Value::Bool(on) => Value::Bool(!on),
+                Value::Number(n) => (n.as_u64().unwrap() + 1).into(),
                 same => same.clone(),
             };
             handle.set_setting(&name, other.clone()).unwrap();
@@ -464,6 +464,17 @@ mod tests {
         assert!(set("nope", true.into()).contains("no setting called \"nope\""));
         assert!(set("encode_fps", 500.into()).contains("15 to 120"));
         assert!(set("link_priority", "bluetooth".into()).contains("wifi_first"));
+        assert_eq!(handle.state().settings, before);
+
+        // A failed save is an error every time, and changes nothing.
+        let folder = dir.path().join("gone");
+        *handle.settings_path.lock().unwrap() = Some(folder.join("settings.json"));
+        fs::write(&folder, "").unwrap();
+        for _ in 0..2 {
+            assert!(set("encode_fps", 30.into()).contains("Cannot save"));
+        }
+        *handle.settings_path.lock().unwrap() = None;
+        assert!(set("encode_fps", 30.into()).contains("can't be saved"));
         assert_eq!(handle.state().settings, before);
     }
 

@@ -15,7 +15,7 @@ use super::{
 use crate::platform::AppCommand;
 
 /// Settings that give programs more access, so only the window changes them.
-const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
+pub(super) const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
 
 /// What a command prints: `text` normally, `data` with `--json`.
 #[derive(Debug, Serialize, Deserialize)]
