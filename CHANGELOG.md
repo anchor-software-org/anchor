@@ -39,6 +39,14 @@ controls need 2.2 on both.
 - Ctrl, Shift, Alt and Super sent from a phone work in shortcuts on Wayland.
 - Media from the PC shows its cover on the phone, and the playback position
   updates every second.
+- Keys and mouse buttons held from a phone are released on the PC when the phone
+  disconnects.
+
+**Security**
+
+- Anchor no longer keeps special keys and shortcuts sent from a phone in memory.
+  Typed text was never kept.
+- Only your user account can read the PC's private key.
 
 ## 2.1.1 — 2026-12-26
 
