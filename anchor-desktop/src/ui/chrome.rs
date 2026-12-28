@@ -12,8 +12,14 @@ use super::widgets::{connection_label, primary_btn, quiet_btn, render_link_icons
 use super::{AnchorApp, GlobalView, Route};
 
 #[derive(Clone)]
+pub(super) enum PaletteIcon {
+    Svg(&'static str),
+    Extension { name: String, png: Vec<u8> },
+}
+
+#[derive(Clone)]
 pub(super) struct PaletteItem {
-    pub(super) icon: &'static str,
+    pub(super) icon: PaletteIcon,
     pub(super) label: String,
     pub(super) hint: String,
     pub(super) action: PaletteAction,
@@ -23,6 +29,7 @@ pub(super) struct PaletteItem {
 pub(super) enum PaletteAction {
     OpenGlobal(GlobalView),
     SelectPeer(PeerId),
+    OpenExtension(String),
     ClearClipboard,
 }
 
@@ -31,7 +38,7 @@ impl AnchorApp {
         let mut items = Vec::new();
         for p in peers {
             items.push(PaletteItem {
-                icon: icons::IC_DEVICES,
+                icon: PaletteIcon::Svg(icons::IC_DEVICES),
                 label: p.display_name.clone(),
                 hint: connection_label(&p.connection).into(),
                 action: PaletteAction::SelectPeer(p.id),
@@ -39,14 +46,26 @@ impl AnchorApp {
         }
         for view in GlobalView::ALL {
             items.push(PaletteItem {
-                icon: view.icon_path(),
+                icon: PaletteIcon::Svg(view.icon_path()),
                 label: view.label().into(),
                 hint: "view".into(),
                 action: PaletteAction::OpenGlobal(*view),
             });
         }
+        let extensions = self.core.extensions.watch().borrow().extensions.clone();
+        for ext in extensions.into_iter().filter(|e| e.enabled) {
+            items.push(PaletteItem {
+                icon: PaletteIcon::Extension {
+                    name: ext.icon_name,
+                    png: ext.icon_png,
+                },
+                label: ext.name,
+                hint: "extension".into(),
+                action: PaletteAction::OpenExtension(ext.id),
+            });
+        }
         items.push(PaletteItem {
-            icon: icons::IC_TRASH,
+            icon: PaletteIcon::Svg(icons::IC_TRASH),
             label: "Clear clipboard history".into(),
             hint: "action".into(),
             action: PaletteAction::ClearClipboard,
@@ -71,12 +90,13 @@ impl AnchorApp {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PaletteAction::OpenGlobal(view) => self.route = Route::Global(view),
+            PaletteAction::OpenGlobal(view) => self.open_global(view),
             PaletteAction::SelectPeer(id) => {
                 if let Some(peer) = peers.iter().find(|p| p.id == id) {
                     self.select_peer(peer, cx);
                 }
             }
+            PaletteAction::OpenExtension(id) => self.route = Route::Extension(id),
             PaletteAction::ClearClipboard => {
                 let clip = self.core.clipboard.clone();
                 self.rt.spawn(async move { clip.clear_history().await });
@@ -297,12 +317,47 @@ impl AnchorApp {
         )
     }
 
+    fn pinned_extensions(&self) -> Vec<anchor_core::ExtensionRecord> {
+        let state = self.core.extensions.watch();
+        let state = state.borrow();
+        state.extensions.iter().filter(|e| e.enabled && e.pinned).cloned().collect()
+    }
+
+    pub(super) fn scroll_to_open_tab(&mut self) {
+        if self.tabs_route == self.route {
+            return;
+        }
+        self.tabs_route = self.route.clone();
+        let tab = match &self.route {
+            Route::Global(view) => GlobalView::ALL.iter().position(|v| v == view),
+            Route::Extension(id) => self
+                .pinned_extensions()
+                .iter()
+                .position(|e| e.id == *id)
+                .map(|i| GlobalView::ALL.len() + i),
+            Route::Peer { .. } => None,
+        };
+        if let Some(tab) = tab {
+            self.tabs_scroll.scroll_to_item(tab);
+        }
+    }
+
     pub(super) fn render_topbar(
         &self,
         peers: &[PeerSnapshot],
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let community = self.core.community.state();
+        let updates = self
+            .core
+            .extensions
+            .watch()
+            .borrow()
+            .extensions
+            .iter()
+            .filter(|ext| community.update_for(ext).is_some())
+            .count();
         let connected = peers
             .iter()
             .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
@@ -317,9 +372,11 @@ impl AnchorApp {
             .border_color(theme::border())
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(16.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
@@ -327,6 +384,7 @@ impl AnchorApp {
                     .when(!has_csd, |el| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -342,6 +400,11 @@ impl AnchorApp {
                     })
                     .child(
                         div()
+                            .id("top-tabs")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll)
                             .h_full()
                             .flex()
                             .items_center()
@@ -354,6 +417,7 @@ impl AnchorApp {
                                 };
                                 div()
                                     .id(SharedString::from(format!("top-{}", view.label())))
+                                    .flex_shrink_0()
                                     .h_full()
                                     .px(px(10.0))
                                     .flex()
@@ -365,23 +429,26 @@ impl AnchorApp {
                                     .text_color(fg)
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::splash()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.route = Route::Global(view);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        window.focus(&this.focus_handle);
+                                        this.open_global(view);
                                         cx.notify();
                                     }))
                                     .child(icons::icon_el(view.icon_path(), 13.5, fg))
                                     .child(view.label())
+                                    .when(view == GlobalView::Extensions && updates > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .bg(theme::sky())
+                                                .text_size(px(10.5))
+                                                .text_color(theme::ink())
+                                                .child(updates.to_string()),
+                                        )
+                                    })
                             }))
                             .children(
-                                self.core
-                                    .extensions
-                                    .watch()
-                                    .borrow()
-                                    .extensions
-                                    .iter()
-                                    .filter(|e| e.enabled && e.pinned)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
+                                self.pinned_extensions()
                                     .into_iter()
                                     .map(|ext| {
                                         let active = self.route == Route::Extension(ext.id.clone());
@@ -393,6 +460,7 @@ impl AnchorApp {
                                         let ext_id = ext.id.clone();
                                         div()
                                             .id(SharedString::from(format!("top-ext-{}", ext.id)))
+                                            .flex_shrink_0()
                                             .h_full()
                                             .px(px(10.0))
                                             .flex()
@@ -425,6 +493,7 @@ impl AnchorApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
@@ -441,6 +510,7 @@ impl AnchorApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.palette_open = !this.palette_open;
                                 this.palette_index = 0;
+                                this.palette_scroll.scroll_to_item(0);
                                 this.palette_query.clear();
                                 window.focus(&this.focus_handle);
                                 cx.notify();
@@ -896,7 +966,7 @@ impl AnchorApp {
                 div()
                     .id("palette-modal")
                     .w(px(460.0))
-                    .max_h(px(360.0))
+                    .max_h(px(480.0))
                     .border_1()
                     .border_color(theme::border())
                     .bg(theme::surface())
@@ -916,7 +986,7 @@ impl AnchorApp {
                             .child(if self.palette_query.is_empty() {
                                 div()
                                     .text_color(theme::rock())
-                                    .child("Type to filter peers, views, or actions…")
+                                    .child("Type to filter peers, views, extensions, or actions…")
                             } else {
                                 div()
                                     .text_color(theme::splash())
@@ -926,14 +996,25 @@ impl AnchorApp {
                     )
                     .child(
                         div()
+                            .id("palette-items")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.palette_scroll)
                             .py(px(4.0))
                             .flex()
                             .flex_col()
                             .children(items.into_iter().enumerate().map(|(idx, item)| {
                                 let is_sel = idx == selected;
                                 let action = item.action.clone();
+                                let icon_color = if is_sel {
+                                    theme::sky()
+                                } else {
+                                    theme::rock_highlight()
+                                };
                                 div()
                                     .id(SharedString::from(format!("pal-{idx}")))
+                                    .flex_none()
                                     .px(px(12.0))
                                     .py(px(7.0))
                                     .bg(if is_sel {
@@ -955,15 +1036,16 @@ impl AnchorApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(8.0))
-                                            .child(icons::icon_el(
-                                                item.icon,
-                                                14.0,
-                                                if is_sel {
-                                                    theme::sky()
-                                                } else {
-                                                    theme::rock_highlight()
-                                                },
-                                            ))
+                                            .child(match &item.icon {
+                                                PaletteIcon::Svg(path) => {
+                                                    icons::icon_el(path, 14.0, icon_color)
+                                                }
+                                                PaletteIcon::Extension { name, png } => {
+                                                    icons::extension_icon_el(
+                                                        name, png, 14.0, icon_color,
+                                                    )
+                                                }
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(px(13.0))

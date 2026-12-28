@@ -193,18 +193,6 @@ pub fn detect_loopback_device() -> Option<PathBuf> {
     None
 }
 
-fn auto_create_enabled(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|v| v.trim() == "true")
-}
-
-fn save_auto_create(path: &Path, enabled: bool) -> std::io::Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    use std::io::Write;
-    writeln!(file, "{enabled}")?;
-    file.persist(path)?;
-    Ok(())
-}
-
 /// Spawn the phone-camera V4L2 loopback bridge and camera control dispatcher.
 ///
 /// - Probes for an existing `v4l2loopback` device on startup and logs status via
@@ -214,13 +202,10 @@ fn save_auto_create(path: &Path, enabled: bool) -> std::io::Result<()> {
 ///   decodes H.264 to YUV420P, and writes them to the loopback device when present.
 /// - Watches `core.camera.watch()` and sends `CameraControl` records when fps,
 ///   bitrate, torch, zoom, or exposure change.
-pub fn spawn(core: AnchorCore, rt: TokioHandle, config_dir: &Path) {
-    let pref = config_dir.join("camera_auto_load");
-    let enabled = auto_create_enabled(&pref);
-    core.system.update_settings(|s| s.camera_auto_load = enabled);
+pub fn spawn(core: AnchorCore, rt: TokioHandle) {
+    let enabled = core.system.state().settings.camera_auto_load;
     let mut settings = core.system.watch();
     let camera = core.camera.clone();
-    let system = core.system.clone();
     rt.spawn(async move {
         let mut previous = enabled;
         while settings.changed().await.is_ok() {
@@ -229,9 +214,6 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, config_dir: &Path) {
                 continue;
             }
             previous = next;
-            if let Err(err) = save_auto_create(&pref, next) {
-                system.push_log(format!("camera: cannot save auto-create: {err}"));
-            }
             if next {
                 camera.request_loopback();
             }
@@ -1361,17 +1343,6 @@ fn decoder_loop(sink: Arc<CameraOutput>, rx: Receiver<Vec<u8>>) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn auto_create_is_opt_in_and_survives_restart() {
-        let config = tempfile::tempdir().unwrap();
-        let path = config.path().join("camera_auto_load");
-        assert!(!auto_create_enabled(&path));
-        for enabled in [true, false] {
-            save_auto_create(&path, enabled).unwrap();
-            assert_eq!(auto_create_enabled(&path), enabled);
-        }
-    }
 
     #[test]
     fn pipewire_permits_creation_and_retry_without_losing_the_source() {

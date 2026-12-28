@@ -174,6 +174,7 @@ impl GlobalView {
 enum ActiveInput {
     None,
     LogSearch,
+    ExtSearch,
     CmdName,
     CmdShell,
     VirtualWidth,
@@ -205,6 +206,10 @@ pub struct AnchorApp {
     focus_handle: FocusHandle,
     palette_open: bool,
     palette_index: usize,
+    palette_scroll: gpui::ScrollHandle,
+    tabs_scroll: gpui::ScrollHandle,
+    /// The tab last scrolled into view.
+    tabs_route: Route,
     palette_query: String,
     clipboard_targets: HashSet<PeerId>,
     virtual_size_mode: VirtualSizeMode,
@@ -215,6 +220,8 @@ pub struct AnchorApp {
     virtual_height_draft: TextFieldState,
     match_phone_dpi: bool,
     log_search: TextFieldState,
+    ext_search: TextFieldState,
+    ext_browse: bool,
     active_input: ActiveInput,
     cmd_editing_id: Option<String>,
     cmd_name_draft: TextFieldState,
@@ -241,6 +248,7 @@ impl AnchorApp {
         let mut themes_watch = core.themes.watch();
         let mut bluetooth_watch = core.bluetooth.watch();
         let mut extensions_watch = core.extensions.watch();
+        let mut community_watch = core.community.watch();
 
         // Event-driven UI wakeup: wake immediately on any AnchorCore state change
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms),
@@ -279,6 +287,7 @@ impl AnchorApp {
                     res = themes_watch.changed() => { if res.is_err() { break; } None },
                     res = bluetooth_watch.changed() => { if res.is_err() { break; } None },
                     res = extensions_watch.changed() => { if res.is_err() { break; } None },
+                    res = community_watch.changed() => { if res.is_err() { break; } None },
                     _ = media_tick.tick(), if media_playing => None,
                 };
                 if wake_tx.send(pairing).await.is_err() {
@@ -314,6 +323,9 @@ impl AnchorApp {
             focus_handle: cx.focus_handle(),
             palette_open: false,
             palette_index: 0,
+            palette_scroll: gpui::ScrollHandle::new(),
+            tabs_scroll: gpui::ScrollHandle::new(),
+            tabs_route: Route::Global(GlobalView::Devices),
             palette_query: String::new(),
             clipboard_targets: HashSet::new(),
             virtual_size_mode: VirtualSizeMode::Device,
@@ -324,6 +336,8 @@ impl AnchorApp {
             virtual_height_draft: TextFieldState::new("1080"),
             match_phone_dpi: true,
             log_search: TextFieldState::default(),
+            ext_search: TextFieldState::default(),
+            ext_browse: false,
             active_input: ActiveInput::None,
             cmd_editing_id: None,
             cmd_name_draft: TextFieldState::default(),
@@ -332,6 +346,13 @@ impl AnchorApp {
             messages_panel,
             themes_panel,
         }
+    }
+
+    fn open_global(&mut self, view: GlobalView) {
+        if view == GlobalView::Extensions {
+            self.core.community.ensure_loaded();
+        }
+        self.route = Route::Global(view);
     }
 
     fn select_peer(&mut self, peer: &PeerSnapshot, cx: &mut Context<Self>) {
@@ -419,13 +440,20 @@ impl AnchorApp {
         if ctrl_or_cmd && key.eq_ignore_ascii_case("k") {
             self.palette_open = !self.palette_open;
             self.palette_index = 0;
+            self.palette_scroll.scroll_to_item(0);
             self.palette_query.clear();
             cx.notify();
             return;
         }
         if !self.palette_open {
             // Route keyboard input to focused inline text boxes (Logs search, Command creation, Virtual display).
-            let target = if self.active_input != ActiveInput::None {
+            let target = if self.route == Route::Global(GlobalView::Extensions) {
+                if self.ext_browse && self.core.community.state().enabled {
+                    ActiveInput::ExtSearch
+                } else {
+                    ActiveInput::None
+                }
+            } else if self.active_input != ActiveInput::None {
                 self.active_input
             } else if self.route == Route::Global(GlobalView::System) {
                 ActiveInput::LogSearch
@@ -435,6 +463,7 @@ impl AnchorApp {
             if target != ActiveInput::None {
                 let (field, opts) = match target {
                     ActiveInput::LogSearch => (&mut self.log_search, TextFieldOpts::default()),
+                    ActiveInput::ExtSearch => (&mut self.ext_search, TextFieldOpts::default()),
                     ActiveInput::CmdName => (&mut self.cmd_name_draft, TextFieldOpts::default()),
                     ActiveInput::CmdShell => (&mut self.cmd_shell_draft, TextFieldOpts::default()),
                     ActiveInput::VirtualWidth => (
@@ -460,6 +489,8 @@ impl AnchorApp {
                     TextFieldKeyOutcome::Escape => {
                         if target == ActiveInput::LogSearch {
                             self.log_search.clear();
+                        } else if target == ActiveInput::ExtSearch {
+                            self.ext_search.clear();
                         } else {
                             self.active_input = ActiveInput::None;
                         }
@@ -500,12 +531,14 @@ impl AnchorApp {
             "down" => {
                 if !items.is_empty() {
                     self.palette_index = (self.palette_index + 1) % items.len();
+                    self.palette_scroll.scroll_to_item(self.palette_index);
                     cx.notify();
                 }
             }
             "up" => {
                 if !items.is_empty() {
                     self.palette_index = (self.palette_index + items.len() - 1) % items.len();
+                    self.palette_scroll.scroll_to_item(self.palette_index);
                     cx.notify();
                 }
             }
@@ -517,6 +550,7 @@ impl AnchorApp {
             "backspace" => {
                 self.palette_query.pop();
                 self.palette_index = 0;
+                self.palette_scroll.scroll_to_item(0);
                 cx.notify();
             }
             _ => {
@@ -528,6 +562,7 @@ impl AnchorApp {
                 {
                     self.palette_query.push_str(ch);
                     self.palette_index = 0;
+                    self.palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
             }
@@ -554,6 +589,8 @@ impl Render for AnchorApp {
                 .render_single_extension_workspace(&ext_id, cx)
                 .into_any_element(),
         };
+
+        self.scroll_to_open_tab();
 
         div()
             .size_full()

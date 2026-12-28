@@ -1,3 +1,10 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 /// Display server session detected on the host.
@@ -117,13 +124,15 @@ impl EnvironmentCapabilities {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinkPriorityPolicy {
     UsbFirst,
     WifiFirst,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WindowControlsMode {
     /// Show in-app minimize/maximize/close buttons automatically when the
     /// compositor does not draw server-side titlebar decorations (e.g. GNOME Wayland).
@@ -135,7 +144,7 @@ pub enum WindowControlsMode {
     Never,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
     pub encode_fps: u32,
@@ -148,6 +157,7 @@ pub struct DesktopSettings {
     pub camera_auto_load: bool,
     pub bt_auto_route_audio: bool,
     pub window_controls: WindowControlsMode,
+    pub community_extensions: bool,
 }
 
 impl Default for DesktopSettings {
@@ -164,7 +174,44 @@ impl Default for DesktopSettings {
             camera_auto_load: false,
             bt_auto_route_audio: false,
             window_controls: WindowControlsMode::Auto,
+            community_extensions: false,
         }
+    }
+}
+
+impl DesktopSettings {
+    fn from_json(text: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
+        let saved: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
+        let mut merged = serde_json::to_value(Self::default())?;
+        let mut ignored = Vec::new();
+        for (name, value) in saved {
+            let mut candidate = merged.clone();
+            let known = candidate.get(&name).is_some();
+            candidate[&name] = value;
+            let valid = serde_json::from_value::<Self>(candidate.clone())
+                .is_ok_and(|settings| settings.in_range());
+            if known && valid {
+                merged = candidate;
+            } else {
+                ignored.push(name);
+            }
+        }
+        Ok((serde_json::from_value(merged)?, ignored))
+    }
+
+    fn in_range(&self) -> bool {
+        (15..=120).contains(&self.encode_fps)
+            && (2..=60).contains(&self.encode_bitrate_mbps)
+            && matches!(self.rate_control.as_str(), "VBR" | "CBR")
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, serde_json::to_string_pretty(self)? + "\n")?;
+        fs::rename(&temp, path)
     }
 }
 
@@ -179,6 +226,7 @@ pub struct SystemState {
 pub struct SystemHandle {
     state_tx: watch::Sender<SystemState>,
     state_rx: watch::Receiver<SystemState>,
+    settings_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl SystemHandle {
@@ -188,11 +236,63 @@ impl SystemHandle {
             settings: DesktopSettings::default(),
             logs: Vec::new(),
         });
-        Self { state_tx, state_rx }
+        Self {
+            state_tx,
+            state_rx,
+            settings_path: Arc::default(),
+        }
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut DesktopSettings)) {
+        let path = self.settings_path.lock().unwrap();
+        let before = self.state().settings;
         self.state_tx.send_modify(|s| f(&mut s.settings));
+        let after = self.state().settings;
+        if after != before
+            && let Some(path) = path.as_deref()
+            && let Err(err) = after.save(path)
+        {
+            self.push_log(format!("settings: cannot save {}: {err}", path.display()));
+        }
+    }
+
+    pub fn load_settings(&self, path: PathBuf) {
+        let mut slot = self.settings_path.lock().unwrap();
+        // Follow links, so saving doesn't replace a linked dotfile.
+        let path = path.canonicalize().unwrap_or(path);
+        match fs::read(&path) {
+            Ok(bytes) => {
+                match DesktopSettings::from_json(&String::from_utf8_lossy(&bytes)) {
+                    Ok((settings, ignored)) => {
+                        self.state_tx.send_modify(|s| s.settings = settings);
+                        if !ignored.is_empty() {
+                            self.push_log(format!(
+                                "settings: ignored unknown or invalid values: {}",
+                                ignored.join(", ")
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let broken = path.with_extension("json.broken");
+                        self.push_log(format!("settings: using defaults, invalid JSON: {err}"));
+                        if let Err(err) = fs::rename(&path, &broken) {
+                            // Never overwrite a file we could neither read nor keep.
+                            self.push_log(format!("settings: changes won't be saved: {err}"));
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                self.push_log(format!(
+                    "settings: cannot read {}, changes won't be saved: {err}",
+                    path.display()
+                ));
+                return;
+            }
+        }
+        *slot = Some(path);
     }
 
     pub fn update_environment(&self, f: impl FnOnce(&mut EnvironmentCapabilities)) {
@@ -268,5 +368,74 @@ mod tests {
             updated.env.screen_capture,
             CapabilityStatus::available("xdg-portal-pipewire")
         );
+    }
+
+    fn load(text: &str) -> (tempfile::TempDir, SystemHandle) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("settings.json"), text).unwrap();
+        let handle = SystemHandle::new(EnvironmentCapabilities::default());
+        handle.load_settings(dir.path().join("settings.json"));
+        (dir, handle)
+    }
+
+    #[test]
+    fn settings_load_from_json() {
+        let (_dir, handle) =
+            load(r#"{"encode_fps": 120, "window_controls": "always", "link_priority": "wifi_first"}"#);
+        let expected = DesktopSettings {
+            encode_fps: 120,
+            window_controls: WindowControlsMode::Always,
+            link_priority: LinkPriorityPolicy::WifiFirst,
+            ..Default::default()
+        };
+        assert_eq!(handle.state().settings, expected);
+        assert!(handle.state().logs.is_empty());
+    }
+
+    #[test]
+    fn one_bad_setting_does_not_reset_the_others() {
+        let (_dir, handle) = load(
+            r#"{"encode_fps": "fast", "encode_bitrate_mbps": 9000, "rate_control": null,
+                "window_controls": "sideways", "from_the_future": 1, "mdns_discovery": false}"#,
+        );
+        let expected = DesktopSettings {
+            mdns_discovery: false,
+            ..Default::default()
+        };
+        assert_eq!(handle.state().settings, expected);
+        for name in ["encode_fps", "encode_bitrate_mbps", "rate_control", "window_controls", "from_the_future"] {
+            assert!(handle.state().logs[0].contains(name), "{name} not reported");
+        }
+    }
+
+    #[test]
+    fn broken_json_is_kept_and_defaults_are_used() {
+        for text in ["", "{\"encode_fps\": 120", "[]", "null", "\0\0\0"] {
+            let (dir, handle) = load(text);
+            assert_eq!(handle.state().settings, DesktopSettings::default());
+            let broken = dir.path().join("settings.json.broken");
+            assert_eq!(fs::read_to_string(&broken).unwrap(), text);
+
+            handle.update_settings(|s| s.encode_fps = 30);
+            let saved = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+            assert_eq!(DesktopSettings::from_json(&saved).unwrap().0.encode_fps, 30);
+            assert_eq!(fs::read_to_string(&broken).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn missing_or_unreadable_settings_use_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = SystemHandle::new(EnvironmentCapabilities::default());
+        handle.load_settings(dir.path().join("settings.json"));
+        assert_eq!(handle.state().settings, DesktopSettings::default());
+
+        let folder = dir.path().join("folder.json");
+        fs::create_dir(&folder).unwrap();
+        let handle = SystemHandle::new(EnvironmentCapabilities::default());
+        handle.load_settings(folder.clone());
+        handle.update_settings(|s| s.encode_fps = 30);
+        assert_eq!(handle.state().settings.encode_fps, 30);
+        assert!(folder.is_dir());
     }
 }

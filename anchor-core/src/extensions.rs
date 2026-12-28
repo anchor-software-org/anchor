@@ -39,7 +39,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 
-use crate::SystemHandle;
+use crate::{SystemHandle, community::{installed_version, is_removable}};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_LINE_BYTES: usize = 512 * 1024;
@@ -53,6 +53,9 @@ const BACKOFF_SECS: &[u64] = &[1, 2, 5, 15];
 pub struct ExtensionManifest {
     pub id: String,
     pub name: String,
+    /// A whole number for listed extensions. Your own can use anything.
+    #[serde(default)]
+    pub version: serde_json::Value,
     #[serde(default)]
     pub description: String,
     /// Either a semantic icon name (e.g. `"lightbulb"`, `"bolt"`, `"sliders"`,
@@ -83,6 +86,8 @@ pub struct ExtensionRecord {
     pub ui_tree: Option<UiTree>,
     pub last_toast: Option<UiToast>,
     pub dir: PathBuf,
+    pub installed_version: Option<u32>,
+    pub removable: bool,
 }
 
 impl ExtensionRecord {
@@ -496,6 +501,11 @@ async fn run_extensions_actor(
                         if let Some(ext) = managed.get_mut(&id)
                             && ext.run_id == run_id
                         {
+                            if ext.record.ui_tree.is_none() {
+                                ext.record.error = format!(
+                                    "It's running, but Anchor can't read what it sends ({message})"
+                                );
+                            }
                             push_stderr(&mut ext.record.stderr_tail, format!("[anchor] {message}"));
                             publish_state(&extensions_dir, &managed, &state_tx);
                         }
@@ -697,6 +707,8 @@ fn rescan_extensions(
             existing.record.icon_name = icon_name;
             existing.record.icon_png = icon_png;
             existing.record.pinned = pinned;
+            existing.record.installed_version = installed_version(&ext_dir);
+            existing.record.removable = is_removable(&ext_dir);
             existing.record.dir = ext_dir;
             continue;
         }
@@ -714,6 +726,8 @@ fn rescan_extensions(
                 stderr_tail: Vec::new(),
                 ui_tree: None,
                 last_toast: None,
+                installed_version: installed_version(&ext_dir),
+                removable: is_removable(&ext_dir),
                 dir: ext_dir.clone(),
             },
             manifest,
@@ -824,8 +838,16 @@ fn spawn_child(
         Ok(c) => c,
         Err(err) => {
             ext.record.status = ExtensionStatus::Error;
-            ext.record.error = format!("failed to spawn {}: {err}", program.display());
-            system.push_log(format!("extension '{id}': {}", ext.record.error));
+            let reason = match err.kind() {
+                std::io::ErrorKind::NotFound => "it's missing or not installed".into(),
+                std::io::ErrorKind::PermissionDenied => "it isn't executable".into(),
+                _ => err.to_string(),
+            };
+            ext.record.error = format!("Can't start {raw_prog}: {reason}");
+            system.push_log(format!(
+                "extension '{id}': failed to start {}: {err}",
+                program.display()
+            ));
             return;
         }
     };
@@ -1294,6 +1316,7 @@ mod tests {
         let bad_id = ExtensionManifest {
             id: "org.anchor.fake".into(),
             name: "Fake".into(),
+            version: Default::default(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],
@@ -1304,6 +1327,7 @@ mod tests {
         let bad_cap = ExtensionManifest {
             id: "com.example.ok".into(),
             name: "OK".into(),
+            version: Default::default(),
             description: String::new(),
             icon: None,
             exec: vec!["./run.sh".into()],
