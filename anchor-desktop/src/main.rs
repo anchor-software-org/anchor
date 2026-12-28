@@ -1,6 +1,7 @@
 use std::{
-    fs,
-    path::PathBuf,
+    fs, io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{
         Arc,
@@ -54,22 +55,42 @@ impl log::Log for SystemLogBridge {
 
 const APP_ID: &str = "io.anchor.desktop";
 
+/// Writes a file that only this user can read.
+fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    io::Write::write_all(&mut file, contents.as_bytes())
+}
+
 fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32]) {
     let cert_path = config_dir.join("cert.pem");
     let key_path = config_dir.join("key.pem");
     let (cert_pem, key_pem) = if cert_path.exists() && key_path.exists() {
+        // Older versions let other users read the key.
+        if let Err(err) = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)) {
+            eprintln!("[anchor] warning: couldn't make key.pem private: {err}");
+        }
         (
             fs::read_to_string(&cert_path).expect("read cert.pem"),
             fs::read_to_string(&key_path).expect("read key.pem"),
         )
     } else {
-        fs::create_dir_all(config_dir).expect("create config dir");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(config_dir)
+            .expect("create config dir");
         let generated = generate_simple_self_signed(vec!["anchor.local".into()])
             .expect("generate self-signed cert");
         let cert_pem = generated.cert.pem();
         let key_pem = generated.signing_key.serialize_pem();
         fs::write(&cert_path, &cert_pem).expect("write cert.pem");
-        fs::write(&key_path, &key_pem).expect("write key.pem");
+        write_private(&key_path, &key_pem).expect("write key.pem");
         (cert_pem, key_pem)
     };
     let identity = EndpointIdentity::from_pem(cert_pem, key_pem);
@@ -559,4 +580,31 @@ fn hostname_or_default() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Linux Desktop".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_user_can_read_the_private_key() {
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("anchor");
+        let key = config.join("key.pem");
+
+        let (_, created) = load_or_create_identity(&config);
+        assert_eq!((mode(&config), mode(&key)), (0o700, 0o600));
+
+        // A key from an older version is made private, and stays the same.
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, loaded) = load_or_create_identity(&config);
+        assert_eq!((mode(&key), created), (0o600, loaded));
+
+        // So is one that is replaced because its certificate is missing.
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(config.join("cert.pem")).unwrap();
+        load_or_create_identity(&config);
+        assert_eq!(mode(&key), 0o600);
+    }
 }
