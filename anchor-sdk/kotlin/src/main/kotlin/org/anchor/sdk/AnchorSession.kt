@@ -324,6 +324,9 @@ class AnchorSession private constructor(
 
     override fun close() = transport.close()
 
+    /** Closes and tells the peer, for when the user ends the session. */
+    fun closeAndNotify() = transport.closeAndNotify()
+
     internal fun registerPendingResponse(requestId: Long): kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent> {
         val waiter = kotlinx.coroutines.CompletableDeferred<AnchorSessionEvent>()
         synchronized(queueLock) {

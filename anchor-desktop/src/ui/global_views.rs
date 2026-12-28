@@ -1,6 +1,6 @@
 //! Global workspace views: Devices, Clipboard, Transfers, Settings, and Logs.
 
-use anchor_core::LinkPriorityPolicy;
+use anchor_core::{CliAccess, LinkPriorityPolicy};
 use anchor_sdk::{PeerConnectionState, PeerId, TrustState};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -11,7 +11,7 @@ use gpui::{
 use super::text_input::text_input_box;
 use super::theme::{self, spx as px};
 use super::widgets::{
-    empty_state, joined_seg, link_label, list_row, primary_btn, quiet_btn, render_transfer_row,
+    empty_state, joined_seg, list_row, primary_btn, quiet_btn, render_transfer_row,
     section_subhead, seg_btn, seg_group, toggle_pill,
 };
 use super::{ActiveInput, AnchorApp, GlobalView};
@@ -113,7 +113,7 @@ impl AnchorApp {
                                                 let links = peer
                                                     .active_links
                                                     .iter()
-                                                    .map(link_label)
+                                                    .map(|l| l.label())
                                                     .collect::<Vec<_>>()
                                                     .join(" + ");
                                                 format!("Connected · {links}{battery_suffix}")
@@ -596,6 +596,22 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
+                                        "Command line".into(),
+                                        "Let programs on this PC control Anchor with the anchor command".into(),
+                                        Some(
+                                            toggle_pill("set-cli", s.cli_access != CliAccess::Off)
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.core.system.update_settings(|st| {
+                                                        st.cli_access = match st.cli_access {
+                                                            CliAccess::Off => CliAccess::Basic,
+                                                            CliAccess::Basic => CliAccess::Off,
+                                                        };
+                                                    });
+                                                }))
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Node identity".into(),
                                         id_short,
                                         None,
@@ -758,7 +774,7 @@ impl AnchorApp {
                                     ))
                                     .child(list_row(
                                         "Rate control".into(),
-                                        String::new(),
+                                        "Applies to new streams.".into(),
                                         Some(
                                             seg_group()
                                                 .children(["VBR", "CBR"].into_iter().enumerate().map(|(idx, rc)| {
@@ -773,19 +789,6 @@ impl AnchorApp {
                                                             st.rate_control = rc.into();
                                                         });
                                                     }))
-                                                }))
-                                                .into_any_element(),
-                                        ),
-                                    ))
-                                    .child(list_row(
-                                        "Split-GPU VPP".into(),
-                                        "color convert on capture GPU, encode on iGPU".into(),
-                                        Some(
-                                            toggle_pill("set-split", s.split_gpu_vpp)
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    this.core.system.update_settings(|st| {
-                                                        st.split_gpu_vpp = !st.split_gpu_vpp;
-                                                    });
                                                 }))
                                                 .into_any_element(),
                                         ),
@@ -810,13 +813,8 @@ impl AnchorApp {
                                         Some(
                                             toggle_pill("set-bt-auto-audio", s.bt_auto_route_audio)
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                let next = !this.core.system.state().settings.bt_auto_route_audio;
                                                 this.core.system.update_settings(|st| {
-                                                    st.bt_auto_route_audio = next;
-                                                });
-                                                let bt = this.core.bluetooth.clone();
-                                                this.rt.spawn(async move {
-                                                    bt.set_auto_route_audio(next).await;
+                                                    st.bt_auto_route_audio = !st.bt_auto_route_audio;
                                                 });
                                             }))
                                             .into_any_element(),

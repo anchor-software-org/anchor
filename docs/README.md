@@ -8,6 +8,7 @@ This directory contains documentation for Anchor users, contributors, and mainta
 - `public/getting-started/installation.md`
 - `public/getting-started/compatibility.md`
 - `public/reference/feature-comparison.md`
+- `public/reference/command-line.md`
 - `public/tutorials/clipboard-sync.md`
 - `public/tutorials/extend-display.md`
 - `public/tutorials/phone-as-webcam.md`

@@ -7,6 +7,7 @@ import com.anchor.core.MessageBroker
 import com.anchor.core.Plugin
 import com.anchor.data.TrustedStore
 import com.anchor.data.DeviceListEntry
+import com.anchor.data.WiredProbe
 import android.util.Log
 import android.content.Context
 import android.content.Intent
@@ -205,7 +206,7 @@ class NetworkPlugin(
             try {
                 val session = AnchorSession.accept(accepted, sessionIdentity)
                 activeSession = session
-                attachSdkSession(session, desktopId, hostLabel, nodeId)
+                attachSdkSession(session, desktopId, hostLabel, nodeId, dialed = false)
             } catch (error: Exception) {
                 runCatching { accepted.transport.close() }
                 Log.w(TAG, "Inbound QUIC SDK session failed: ${error.message}")
@@ -368,6 +369,7 @@ class NetworkPlugin(
                         localIdentity = QuicClientIdentity(identity.certificatePemPath, identity.privateKeyPemPath),
                         trustedPeerCertificatePemPath = "",
                         pairingBootstrap = true,
+                        interfaceIndex = WiredProbe.interfaceIndexFor(host),
                     ),
                     hello,
                 )
@@ -491,6 +493,7 @@ class NetworkPlugin(
                         localIdentity = QuicClientIdentity(identity.certificatePemPath, identity.privateKeyPemPath),
                         trustedPeerCertificatePemPath = "",
                         pairingBootstrap = true,
+                        interfaceIndex = WiredProbe.interfaceIndexFor(clean),
                     ),
                     hello,
                 )
@@ -602,6 +605,7 @@ class NetworkPlugin(
                 expectedCertificateFingerprint = fingerprint,
                 localIdentity = QuicClientIdentity(clientCert.path, clientKey.path),
                 trustedPeerCertificatePemPath = serverCert.path,
+                interfaceIndex = WiredProbe.interfaceIndexFor(clean),
             )
         } catch (error: IllegalArgumentException) {
             Log.w(TAG, "SDK connect request invalid: ${error.message}")
@@ -621,7 +625,7 @@ class NetworkPlugin(
             try {
                 val session = AnchorSession.connect(transport, request, sessionIdentity)
                 activeSession = session
-                attachSdkSession(session, desktopId, ip, nodeId)
+                attachSdkSession(session, desktopId, ip, nodeId, usb = request.interfaceIndex != 0)
             } catch (error: Exception) {
                 transport.close()
                 Log.w(TAG, "QUIC SDK session unavailable: ${error.message}")
@@ -639,6 +643,8 @@ class NetworkPlugin(
         desktopId: String,
         host: String,
         nodeId: ByteArray,
+        dialed: Boolean = true,
+        usb: Boolean = false,
     ) {
         isVideoTransportReady = true
         trustedStore.updateDeviceName(desktopId, session.peer.displayName)
@@ -713,7 +719,7 @@ class NetworkPlugin(
         // installed (when advertised), so the application's immediate battery
         // refresh uses the same typed channel as later broadcasts.
         broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-            """{"type":"connection_status","status":"connected","host":"$host","port":5027,"device_id":"$desktopId"}"""
+            """{"type":"connection_status","status":"connected","host":"$host","port":5027,"device_id":"$desktopId","dialed":$dialed,"usb":$usb}"""
         )))
         tryOpenCapability(
             NotificationsProtocol.ENDPOINT_ID,
@@ -811,7 +817,44 @@ class NetworkPlugin(
         )))
     }
 
+    /** Moves the live session to another address of the same desktop. */
+    fun switchTo(ip: String, desktopId: String) {
+        Log.i(TAG, "Moving the connection to $ip")
+        closeSession()
+        confirmClosed()
+        connect(ip, desktopId)
+    }
+
+    /** Drops an attempt that auto-connect started. */
+    fun cancelAttempt() {
+        closeSession()
+        confirmClosed()
+        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
+            """{"type":"connection_status","status":"disconnected","reason":"cancelled","error":""}"""
+        )))
+    }
+
     fun disconnect() {
+        // Before the jobs using it are cancelled, as they may close it quietly.
+        activeSession?.let { runCatching { it.closeAndNotify() } }
+        closeSession()
+        confirmClosed()
+        broker.send(
+            AnchorEvent(
+                target = AnchorTarget.Gui,
+                message = AnchorMessage.Json(
+                    """{"type":"connection_status","status":"disconnected","reason":"user_disconnect"}"""
+                )
+            )
+        )
+    }
+
+    /** Marks where the statuses of the closed connection end. */
+    private fun confirmClosed() {
+        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json("""{"type":"connection_closed"}""")))
+    }
+
+    private fun closeSession() {
         sdkSessionGeneration.incrementAndGet()
         sdkSessionJob?.cancel()
         sdkSessionJob = null
@@ -824,14 +867,6 @@ class NetworkPlugin(
         deviceCapability = null
         onSdkTransportStopped()
         videoPlugin.onTransportStopped()
-        broker.send(
-            AnchorEvent(
-                target = AnchorTarget.Gui,
-                message = AnchorMessage.Json(
-                    """{"type":"connection_status","status":"disconnected","reason":"user_disconnect"}"""
-                )
-            )
-        )
     }
 
     /** Publish a live Android device-state change over the negotiated SDK capability. */

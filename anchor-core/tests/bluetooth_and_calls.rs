@@ -768,3 +768,57 @@ proptest! {
         });
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_route_applies_to_phones_that_connect_later_and_respects_manual_changes() {
+    let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02];
+    let phone = phone_bt_device(mac, "Phone", false);
+    let backend = Arc::new(MockBluetoothBackend::new(true, false, vec![phone]));
+    let (identity, _) = make_cert();
+    let peers = PeersHandle::start(EndpointConfig {
+        bind_address: "127.0.0.1:0".parse().unwrap(),
+        identity,
+        session_identity: SessionIdentity {
+            node_id: [0xD2; NODE_ID_BYTES],
+            display_name: "PC".into(),
+            device_kind: v2::DeviceKind::Desktop as i32,
+            endpoints: vec![],
+        },
+    })
+    .unwrap();
+    let peer = PeerId([0xE2; NODE_ID_BYTES]);
+    let bt = anchor_core::BluetoothHandle::start(peers, backend.clone());
+    let on_pc = || backend.inner.lock().unwrap().hfp_active;
+
+    bt.set_auto_route_audio(true).await;
+    bt.bind_peer(peer, mac).await;
+    assert!(!on_pc());
+
+    for _ in 0..2 {
+        bt.connect_device(mac).await.unwrap();
+        bt.refresh().await;
+        assert!(on_pc(), "a newly connected phone is routed to the PC");
+
+        bt.set_call_audio_route(peer, false).await.unwrap();
+        bt.refresh().await;
+        bt.refresh().await;
+        assert!(!on_pc(), "moving audio back to the phone sticks");
+
+        bt.disconnect_device(mac).await.unwrap();
+    }
+
+    bt.set_auto_route_audio(false).await;
+    bt.connect_device(mac).await.unwrap();
+    bt.refresh().await;
+    assert!(!on_pc(), "nothing is routed when it's off");
+
+    bt.disconnect_device(mac).await.unwrap();
+    bt.refresh().await;
+    {
+        let mut inner = backend.inner.lock().unwrap();
+        inner.devices[0].connected = true;
+        inner.hfp_active = true;
+    }
+    bt.set_auto_route_audio(false).await;
+    assert!(!on_pc(), "a phone Anchor hasn't noticed yet is included");
+}

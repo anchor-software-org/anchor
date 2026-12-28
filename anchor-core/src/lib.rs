@@ -48,13 +48,13 @@ pub use extensions::{
 pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferRecord};
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
-    AudioCodecChoice, AudioHandle, AudioState, CameraHandle, CameraState, CapabilityStatus,
+    AudioCodecChoice, AudioHandle, AudioState, CameraHandle, CameraState, CapabilityStatus, CliAccess,
     CommandError, CommandsHandle, CommandsState, DesktopSettings, EnvironmentCapabilities,
     LinkPriorityPolicy, MediaHandle, MediaState, MediaTarget, MediaTrack, NotificationItem,
     NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog, RunningCommand,
     SavedCommand, SessionKind, SmsAttachmentPreview, SmsChatMessage, SmsError, SmsHandle, SmsState,
     SmsThreadMessages, SmsThreadSummary, SyncedThemeEntry, SystemHandle, SystemState, ThemesHandle,
-    ThemesState, WindowControlsMode,
+    ThemesState, WindowControlsMode, no_setting,
 };
 pub use types::{DisplaySessionId, OperationId, OperationState, OutputId};
 

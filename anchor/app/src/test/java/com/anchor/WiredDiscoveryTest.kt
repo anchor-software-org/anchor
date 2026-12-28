@@ -77,6 +77,18 @@ class WiredDiscoveryTest {
         assertNull(WiredProbe.computeBroadcast(address, 33))
     }
 
+    @Test
+    fun onlyAddressesOnTheSameSubnetUseTheCable() {
+        val phone = WiredProbe.parseIpv4("10.20.105.163")!!
+        fun onCable(host: String) = WiredProbe.sameSubnet(phone, WiredProbe.parseIpv4(host)!!, 24)
+        assertTrue(onCable("10.20.105.240"))
+        assertFalse(onCable("10.20.106.240"))
+        assertFalse(onCable("192.168.1.10"))
+        for (notAnAddress in listOf("my-pc", "my.pc.local.net", "10.0.0", "10.0.0.256", "")) {
+            assertNull(WiredProbe.parseIpv4(notAnAddress))
+        }
+    }
+
     // --- Response parsing ---
 
     @Test
@@ -89,6 +101,18 @@ class WiredDiscoveryTest {
         assertEquals(5027, device.port)
         assertTrue(device.wired)
         assertTrue(device.certificateDer!!.contentEquals(byteArrayOf(1, 2, 3)))
+    }
+
+    @Test
+    fun parseResponseReadsTheLinkPreference() {
+        fun preferUsb(field: String): Boolean {
+            val reply = "${WiredDiscovery.PROBE_RESPONSE_PREFIX}{\"device_id\":\"a\",\"port\":5027$field}"
+                .toByteArray()
+            return WiredProbe.parseResponse(reply, reply.size, "192.168.42.10")!!.preferUsb
+        }
+        assertTrue(preferUsb(",\"prefer_usb\":true"))
+        assertFalse(preferUsb(",\"prefer_usb\":false"))
+        assertTrue("older desktops", preferUsb(""))
     }
 
     @Test

@@ -95,5 +95,6 @@ pub mod anchorapp {
 pub mod metrics;
 
 pub mod anchorwayland;
+pub mod control;
 pub mod platform;
 pub mod ui;

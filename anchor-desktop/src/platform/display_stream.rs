@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, CapabilityStatus, DisplayStreamEvent};
+use anchor_core::{AnchorCore, CapabilityStatus, DesktopSettings, DisplayStreamEvent};
 use anchor_sdk::{
     PeerId,
     video_frame::{self, FLAG_CODEC_CONFIG, FLAG_KEYFRAME, FRAME_KIND_SCREEN},
@@ -21,6 +21,7 @@ use anchor_sdk::{
 use tokio::runtime::Handle as TokioHandle;
 
 use crate::{
+    anchorapp::settings::{EncodingSettings, settings},
     anchorwayland::{
         capture_backend::CaptureBackend,
         vaapi_encoder::{VaapiDeviceCtx, VaapiEncoder},
@@ -70,6 +71,13 @@ fn h264_au_flags(au: &[u8]) -> u16 {
         i += start_len;
     }
     flags
+}
+
+fn encoding_settings(user: &DesktopSettings) -> EncodingSettings {
+    EncodingSettings {
+        rate_control: user.rate_control.clone(),
+        ..settings().encoding.clone()
+    }
 }
 
 /// Spawn the display stream worker listening solely to `DisplayHandle::subscribe_stream_events()`.
@@ -196,6 +204,7 @@ fn run_capture_and_stream(
     let mut cpu_fallback = false;
     let started = Instant::now();
     let sys_settings = system.state().settings;
+    let encoding = encoding_settings(&sys_settings);
     let target_fps = sys_settings.encode_fps.clamp(15, 120);
     let target_bitrate = (sys_settings.encode_bitrate_mbps.clamp(2, 60) as usize) * 1_000_000;
     let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
@@ -247,13 +256,14 @@ fn run_capture_and_stream(
 
         let fourcc = frame.format.to_drm_fourcc();
         if encoder.is_none() || enc_dims != (frame.width, frame.height) {
-            match VaapiEncoder::new(
+            match VaapiEncoder::new_with_settings(
                 vaapi_ctx.as_ref(),
                 frame.width,
                 frame.height,
                 target_bitrate,
                 target_fps,
                 fourcc,
+                &encoding,
             ) {
                 Ok(enc) => {
                     encoder = Some(enc);
@@ -469,4 +479,20 @@ fn run_capture_and_stream(
     display.update_metrics(peer, None);
     backend.shutdown();
     system.push_log(format!("stopped streaming {}", target_out.name));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_use_the_chosen_rate_control() {
+        for rate_control in ["VBR", "CBR"] {
+            let user = DesktopSettings {
+                rate_control: rate_control.into(),
+                ..Default::default()
+            };
+            assert_eq!(encoding_settings(&user).rate_control, rate_control);
+        }
+    }
 }

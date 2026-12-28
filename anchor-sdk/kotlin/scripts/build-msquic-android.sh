@@ -32,6 +32,12 @@ for required in \
   fi
 done
 
+for patch in "$native_root"/src/main/cpp/patches/*.patch; do
+  if ! git -C "$msquic_root" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$msquic_root" apply "$patch"
+  fi
+done
+
 export ANDROID_NDK_ROOT="$ndk_root"
 export ANDROID_NDK_HOME="$ndk_root"
 export PATH="$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"

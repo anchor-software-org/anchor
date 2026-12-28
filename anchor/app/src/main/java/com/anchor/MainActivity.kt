@@ -101,6 +101,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.anchor.data.ConnectionState
+import com.anchor.data.AutoConnect
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.PairedDeviceDisplay
 import com.anchor.presentation.MainViewModel
@@ -108,6 +109,7 @@ import com.anchor.ui.AnchorCheckbox
 import com.anchor.ui.AnchorDangerButton
 import com.anchor.ui.AnchorPrimaryButton
 import com.anchor.ui.AnchorQuietButton
+import com.anchor.ui.AnchorChoice
 import com.anchor.ui.AnchorSwitch
 import com.anchor.ui.AnchorTextButton
 import com.anchor.ui.Haptics
@@ -827,6 +829,7 @@ fun MainContent(viewModel: MainViewModel, onMenuClick: () -> Unit, onSideboat: (
     val availableDisplays by viewModel.videoPlugin.availableDisplays.collectAsState()
     val selectedDisplayIndex by viewModel.videoPlugin.selectedDisplayIndex.collectAsState()
     val deviceList by viewModel.deviceList.collectAsState()
+    val canTakeOver by viewModel.canTakeOver.collectAsState()
     val isConnected = connectionState.status == ConnectionStatus.CONNECTED
 
     Column(modifier = Modifier.fillMaxSize().background(NordDark0)) {
@@ -851,6 +854,7 @@ fun MainContent(viewModel: MainViewModel, onMenuClick: () -> Unit, onSideboat: (
         } else {
             DisconnectedMainPanel(
                 connectionState = connectionState,
+                canTakeOver = canTakeOver,
                 desktopIp = desktopIp,
                 devices = deviceList,
                 onDesktopIpChange = viewModel::setDesktopIp,
@@ -1062,6 +1066,7 @@ private fun openTetherSettings(context: Context) {
 @Composable
 private fun DisconnectedMainPanel(
     connectionState: com.anchor.data.ConnectionState,
+    canTakeOver: Boolean,
     desktopIp: String,
     devices: List<com.anchor.data.DeviceListEntry>,
     onDesktopIpChange: (String) -> Unit,
@@ -1070,8 +1075,9 @@ private fun DisconnectedMainPanel(
     onPairNearby: (com.anchor.data.DeviceListEntry) -> Unit,
 ) {
     var nearbyPairingTarget by remember { mutableStateOf<com.anchor.data.DeviceListEntry?>(null) }
-    val connecting = connectionState.status == ConnectionStatus.CONNECTING ||
-        connectionState.status == ConnectionStatus.PAIRING
+    // An automatic attempt doesn't get in the way of connecting by hand.
+    val connecting = !canTakeOver && (connectionState.status == ConnectionStatus.CONNECTING ||
+        connectionState.status == ConnectionStatus.PAIRING)
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1538,13 +1544,17 @@ fun AnchorTopBar(connectionState: com.anchor.data.ConnectionState, onMenuClick: 
                 Text(deviceName, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = NordLight2)
                 Text(statusText, fontSize = 12.sp, color = statusColor)
             }
-            if (connectionState.status == ConnectionStatus.CONNECTED) {
+            if (connectionState.status != ConnectionStatus.DISCONNECTED) {
                 AnchorQuietButton(
                     onClick = onDisconnect,
                     modifier = Modifier.height(32.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                 ) {
-                    Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.Normal)
+                    Text(
+                        if (connectionState.status == ConnectionStatus.CONNECTED) "Disconnect" else "Cancel",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Normal,
+                    )
                 }
             }
         }
@@ -2080,8 +2090,9 @@ fun SettingsScreen(
     val context = LocalContext.current
     val connectionState by viewModel.connectionState.collectAsState()
     val pairedDevices by viewModel.pairedDevices.collectAsState()
-    val autoReconnect by viewModel.autoReconnectEnabled.collectAsState()
+    val autoConnect by viewModel.autoConnect.collectAsState()
     val discoveryUsbActive by viewModel.usbTetherActive.collectAsState()
+    val connectedOverUsb by viewModel.connectedOverUsb.collectAsState()
     var liveUsbActive by remember { mutableStateOf(discoveryUsbActive) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -2170,7 +2181,7 @@ fun SettingsScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .anchorPanel(connected = usbTetherActive)
+                    .anchorPanel(connected = connectedOverUsb)
                     .padding(16.dp)
             ) {
                 Row(
@@ -2180,9 +2191,13 @@ fun SettingsScreen(
                 ) {
                     Text("USB Tethering", style = MaterialTheme.typography.titleMedium, color = NordLight2)
                     Text(
-                        if (usbTetherActive) "Active" else "Off",
+                        when {
+                            connectedOverUsb -> "In use"
+                            usbTetherActive -> "On, not in use"
+                            else -> "Off"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (usbTetherActive) AnchorGreen else NordMuted
+                        color = if (connectedOverUsb) AnchorGreen else NordMuted
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -2255,17 +2270,33 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // Auto-reconnect
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .anchorPanel()
-                    .padding(16.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(16.dp)
             ) {
-                Text("Auto-reconnect", color = NordLight2)
-                AnchorSwitch(checked = autoReconnect, onCheckedChange = { viewModel.setAutoReconnect(it) })
+                Text("Connect automatically", color = NordLight2)
+                AnchorChoice(
+                    options = listOf(
+                        AutoConnect.OFF to "Off",
+                        AutoConnect.RECONNECT to "Reconnect",
+                        AutoConnect.ON to "On",
+                    ),
+                    selected = autoConnect,
+                    onSelect = viewModel::setAutoConnect,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                Text(
+                    when (autoConnect) {
+                        AutoConnect.OFF -> "Connects only when you ask."
+                        AutoConnect.RECONNECT -> "If the connection drops, tries that desktop again for about two minutes."
+                        AutoConnect.ON -> "Connects to the last desktop you used when you open the app, when it appears, or if the connection drops."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = NordMuted,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             }
 
             Spacer(Modifier.height(12.dp))
@@ -3420,6 +3451,7 @@ private fun MainDisconnectedPreview() {
                     status = ConnectionStatus.DISCONNECTED,
                     error = "Desktop not reachable"
                 ),
+                canTakeOver = false,
                 desktopIp = "192.168.1.42",
                 devices = listOf(
                     com.anchor.data.DeviceListEntry(

@@ -308,7 +308,10 @@ class AnchorApplication : Application() {
                 when (status) {
                     "connected" -> {
                         _connectionState.value = ConnectionState(
-                            status = ConnectionStatus.CONNECTED, host = host, port = port
+                            status = ConnectionStatus.CONNECTED, host = host, port = port,
+                            deviceId = json["device_id"]?.jsonPrimitive?.content,
+                            path = com.anchor.data.LinkPath(host, usb = json["usb"]?.jsonPrimitive?.content == "true")
+                                .takeIf { json["dialed"]?.jsonPrimitive?.content != "false" },
                         )
                         AnchorConnectionService.start(this, host)
                         acquireWifiLock()
