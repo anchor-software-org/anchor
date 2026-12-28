@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod display;
 pub mod community;
 pub mod extensions;
+pub mod http;
 pub mod files;
 pub mod input;
 pub mod services;

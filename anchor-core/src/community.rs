@@ -476,22 +476,7 @@ pub(crate) fn installed_version(dir: &Path) -> Option<u32> {
 }
 
 fn download(url: &str, limit: u64) -> Result<Vec<u8>, Failure> {
-    let local = url.starts_with("http://127.0.0.1:");
-    let agent = ureq::Agent::config_builder()
-        .https_only(!local)
-        .tls_config(
-            // Share the SDK's provider: a second one would make rustls panic.
-            ureq::tls::TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(anchor_sdk::crypto::default_provider())
-                .build(),
-        )
-        .timeout_global(Some(Duration::from_secs(60)))
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .user_agent("Anchor")
-        .build()
-        .new_agent();
-    let mut response = agent.get(url).call()?;
-    Ok(response.body_mut().with_config().limit(limit).read_to_vec()?)
+    Ok(crate::http::get(url, limit, Duration::from_secs(60))?)
 }
 
 fn parse_list(bytes: &[u8]) -> Result<Vec<CommunityExtension>, Failure> {
