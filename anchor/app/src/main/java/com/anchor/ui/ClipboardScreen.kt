@@ -132,7 +132,7 @@ private fun ClipboardScreenContent(
                             onClick = onSendClipboard,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(42.dp),
+                                .heightIn(min = 42.dp),
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_send),

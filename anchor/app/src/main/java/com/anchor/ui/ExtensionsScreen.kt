@@ -18,10 +18,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anchor.R
@@ -94,7 +98,15 @@ fun ExtensionsScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text(topTitle, color = ActiveAnchorPalette.textPrimary, fontWeight = FontWeight.SemiBold) },
+                title = {
+                    Text(
+                        topTitle,
+                        color = ActiveAnchorPalette.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
@@ -191,7 +203,7 @@ private fun ExtensionPage(ext: ExtensionDescriptor, plugin: ExtensionsPlugin, mo
 }
 
 @Composable
-internal fun ExtensionCard(
+private fun ExtensionCard(
     ext: ExtensionDescriptor,
     pinned: Boolean,
     plugin: ExtensionsPlugin,
@@ -339,6 +351,42 @@ private fun toneColor(tone: UiTone): Color = when (tone) {
     else -> ActiveAnchorPalette.textPrimary
 }
 
+/** Text, badges and buttons that sit side by side until they don't fit. */
+private fun UiNode.isInline() = when (kindCase) {
+    UiNode.KindCase.TEXT, UiNode.KindCase.BADGE -> true
+    UiNode.KindCase.BUTTON -> button.size == UiSize.UI_SIZE_DEFAULT
+    else -> false
+}
+
+/** Columns of the same width. There are fewer of them if a word or number wouldn't fit. */
+@Composable
+private fun FittingGrid(
+    columns: Int,
+    gap: Dp,
+    alignment: Alignment.Vertical = Alignment.Top,
+    content: @Composable () -> Unit,
+) {
+    Layout(content, Modifier.fillMaxWidth()) { measurables, constraints ->
+        val space = gap.roundToPx()
+        val needed = measurables.maxOfOrNull { it.minIntrinsicWidth(Constraints.Infinity) } ?: 0
+        fun width(count: Int) = (constraints.maxWidth - space * (count - 1)) / count
+        var count = columns
+        while (count > 1 && width(count) < needed) count = (count + 1) / 2
+
+        val rows = measurables.map { it.measure(Constraints.fixedWidth(maxOf(0, width(count)))) }.chunked(count)
+        val heights = rows.map { row -> row.maxOf { it.height } }
+        layout(constraints.maxWidth, heights.sum() + space * maxOf(0, rows.size - 1)) {
+            var y = 0
+            rows.forEachIndexed { i, row ->
+                row.forEachIndexed { column, child ->
+                    child.place(column * (width(count) + space), y + alignment.align(child.height, heights[i]))
+                }
+                y += heights[i] + space
+            }
+        }
+    }
+}
+
 /** [fillWidth] makes a button as wide as the grid column it's in. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -360,38 +408,28 @@ internal fun RenderUiNode(
         }
         UiNode.KindCase.HSTACK -> {
             val h = node.hstack
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(h.gap.coerceIn(2, 24).dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                h.childrenList.forEach {
-                    Box(modifier = Modifier.weight(1f, fill = false)) {
-                        RenderUiNode(extId, it, plugin)
+            val gap = h.gap.coerceIn(2, 24).dp
+            if (h.childrenList.all { it.isInline() }) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    h.childrenList.forEach {
+                        Box(modifier = Modifier.align(Alignment.CenterVertically)) { RenderUiNode(extId, it, plugin) }
                     }
+                }
+            } else {
+                FittingGrid(h.childrenCount, gap, Alignment.CenterVertically) {
+                    h.childrenList.forEach { Box { RenderUiNode(extId, it, plugin) } }
                 }
             }
         }
         UiNode.KindCase.GRID -> {
             val g = node.grid
             val cols = if (g.columns in 1..4) g.columns else 2
-            val gap = g.gap.coerceIn(4, 20).dp
-            Column(verticalArrangement = Arrangement.spacedBy(gap)) {
-                g.childrenList.chunked(cols).forEach { rowItems ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(gap),
-                    ) {
-                        rowItems.forEach { child ->
-                            Box(modifier = Modifier.weight(1f)) {
-                                RenderUiNode(extId, child, plugin, fillWidth = true)
-                            }
-                        }
-                        repeat(cols - rowItems.size) {
-                            Spacer(modifier = Modifier.weight(1f))
-                        }
-                    }
-                }
+            FittingGrid(cols, g.gap.coerceIn(4, 20).dp) {
+                g.childrenList.forEach { Box { RenderUiNode(extId, it, plugin, fillWidth = true) } }
             }
         }
         UiNode.KindCase.CARD -> {
@@ -451,9 +489,9 @@ internal fun RenderUiNode(
             val p = node.progress
             val v = p.value.coerceIn(0f, 1f)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(p.label, color = NordLight2, fontSize = 12.sp)
-                    Text("${(v * 100).toInt()}%", color = ActiveAnchorPalette.textPrimary, fontSize = 12.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(p.label, color = NordLight2, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    Text("${(v * 100).toInt()}%", color = ActiveAnchorPalette.textPrimary, fontSize = 12.sp, softWrap = false)
                 }
                 LinearProgressIndicator(
                     progress = { v },
@@ -470,14 +508,19 @@ internal fun RenderUiNode(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(m.label, color = NordLight2, fontSize = 11.sp)
-                Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(m.value, color = toneColor(m.tone), fontWeight = FontWeight.SemiBold, fontSize = when (m.size) {
-                        UiSize.UI_SIZE_LARGE -> 28.sp
-                        UiSize.UI_SIZE_EXTRA_LARGE -> 48.sp
-                        else -> 18.sp
-                    })
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    FitText(
+                        m.value,
+                        color = toneColor(m.tone),
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = when (m.size) {
+                            UiSize.UI_SIZE_LARGE -> 28.sp
+                            UiSize.UI_SIZE_EXTRA_LARGE -> 48.sp
+                            else -> 18.sp
+                        },
+                    )
                     if (m.unit.isNotEmpty()) {
-                        Text(m.unit, color = NordLight2, fontSize = 12.sp)
+                        Text(m.unit, color = NordLight2, fontSize = 12.sp, modifier = Modifier.align(Alignment.Bottom))
                     }
                 }
             }
@@ -525,7 +568,7 @@ internal fun RenderUiNode(
                     )
                     Spacer(Modifier.width(8.dp))
                 }
-                Text(btn.label, fontSize = textSize, textAlign = TextAlign.Center)
+                Text(btn.label, fontSize = textSize, lineHeight = textSize * 1.3f, textAlign = TextAlign.Center)
             }
         }
         UiNode.KindCase.TOGGLE -> {
@@ -533,9 +576,14 @@ internal fun RenderUiNode(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(tog.label, color = ActiveAnchorPalette.textPrimary, fontSize = 14.sp)
+                Text(
+                    tog.label,
+                    color = ActiveAnchorPalette.textPrimary,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f),
+                )
                 Switch(
                     checked = tog.checked,
                     enabled = !tog.disabled,
@@ -559,13 +607,19 @@ internal fun RenderUiNode(
             val initial = if (sl.value.isFinite()) quantize(sl.value) else min
             var localValue by remember(sl.id, initial) { mutableFloatStateOf(initial) }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(sl.label, color = ActiveAnchorPalette.textPrimary, fontSize = 13.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        sl.label,
+                        color = ActiveAnchorPalette.textPrimary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
                     Text(
                         "${localValue.toInt()}${sl.unit}",
                         color = AnchorSky,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
+                        softWrap = false,
                     )
                 }
                 Slider(
@@ -620,10 +674,10 @@ internal fun RenderUiNode(
         UiNode.KindCase.TEXT_INPUT -> {
             val inp = node.textInput
             var draft by remember(inp.id, inp.value) { mutableStateOf(inp.value) }
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedTextField(
                     value = draft,
@@ -631,10 +685,11 @@ internal fun RenderUiNode(
                     enabled = !inp.disabled,
                     singleLine = true,
                     placeholder = { Text(inp.placeholder, color = NordLight2) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).widthIn(min = 160.dp),
                 )
                 Button(
                     onClick = { plugin.sendText(extId, inp.id, draft) },
+                    modifier = Modifier.align(Alignment.CenterVertically),
                     enabled = !inp.disabled,
                     shape = RectangleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = AnchorSky, contentColor = NordDark0),

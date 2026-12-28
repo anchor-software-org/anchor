@@ -558,9 +558,10 @@ fun ThemesScreen(
                                     .clickable { selectedSlot = slot }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Row(
+                                    modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
@@ -580,6 +581,7 @@ fun ThemesScreen(
                                     text = hex,
                                     color = if (parsed != null) NordLight0 else AnchorRed,
                                     fontSize = 12.sp,
+                                    softWrap = false,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
@@ -712,7 +714,8 @@ private fun RgbChannelSlider(
             color = NordLight0,
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.width(16.dp),
+            softWrap = false,
+            modifier = Modifier.widthIn(min = 16.dp),
         )
         Slider(
             value = value.toFloat(),
@@ -730,7 +733,8 @@ private fun RgbChannelSlider(
             color = NordLight0,
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
-            modifier = Modifier.width(30.dp),
+            softWrap = false,
+            modifier = Modifier.widthIn(min = 30.dp),
         )
     }
 }

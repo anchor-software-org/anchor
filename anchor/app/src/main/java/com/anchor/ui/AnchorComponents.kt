@@ -23,6 +23,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -32,7 +36,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anchor.ui.theme.AnchorGreen
@@ -199,6 +205,30 @@ fun AnchorSwitch(
     }
 }
 
+/** One line of text that gets smaller instead of breaking or being cut off. */
+@Composable
+fun FitText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null,
+    fontFamily: FontFamily? = null,
+) {
+    var scale by remember(text.length, fontSize) { mutableFloatStateOf(1f) }
+    Text(
+        text,
+        modifier = modifier,
+        color = color,
+        fontSize = fontSize * scale,
+        lineHeight = fontSize * scale * 1.2f,
+        fontWeight = fontWeight,
+        fontFamily = fontFamily,
+        softWrap = false,
+        onTextLayout = { if (it.didOverflowWidth && scale > 0.4f) scale *= 0.9f },
+    )
+}
+
 /** A row of options, one of which is selected. */
 @Composable
 fun <T> AnchorChoice(
@@ -220,12 +250,7 @@ fun <T> AnchorChoice(
                     .padding(horizontal = 4.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    label,
-                    fontSize = 12.5.sp,
-                    textAlign = TextAlign.Center,
-                    color = if (isSelected) NordDark0 else NordLight0,
-                )
+                FitText(label, color = if (isSelected) NordDark0 else NordLight0, fontSize = 12.5.sp)
             }
         }
     }

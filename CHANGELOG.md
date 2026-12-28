@@ -4,8 +4,10 @@
 
 **Fixed**
 
-- An extension's status no longer runs down the side of its card on the phone in
-  portrait.
+- Text on the phone no longer breaks in the middle of a word or runs down the side
+  of the screen, including in extensions and with large text.
+- Every screen can be chosen on the phone, even if their names are long.
+- Camera and notification access can be allowed with the phone held sideways.
 
 ## 2.2.0 — 2026-12-28
 
