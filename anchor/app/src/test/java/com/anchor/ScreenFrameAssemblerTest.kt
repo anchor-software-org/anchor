@@ -18,6 +18,21 @@ class ScreenFrameAssemblerTest {
     private fun send(seq: Long, idr: Boolean = false) = reader.add(packets(seq, idr).single(), 2, 1)
     private fun start() { assertEquals(0L, send(0, true).single().sequence) }
 
+    @Test fun anotherStreamOnTheSameFlowIsShownIfItsNumbersCarryOn() {
+        start()
+        assertEquals(1L, send(1).single().sequence)
+        assertEquals(2L, send(2, true).single().sequence)
+        assertEquals(3L, send(3).single().sequence)
+    }
+
+    /** Why the desktop must never number a new stream from the start again. */
+    @Test fun numbersThatStartAgainAreDropped() {
+        start()
+        assertEquals(1L, send(1).single().sequence)
+        assertTrue(send(0, true).isEmpty())
+        assertTrue(send(1).isEmpty())
+    }
+
     @Test fun predictiveStartupWaitsForIdr() {
         assertTrue(send(0).isEmpty())
         assertTrue(reader.takeKeyframeRequest())

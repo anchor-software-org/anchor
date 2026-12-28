@@ -1,7 +1,10 @@
 //! `DisplayHandle`: independent per-peer display extension and mirroring
 //! sessions (`OutputId -> PeerId`), replacing the legacy global streaming toggle.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, screen, v2};
 use prost::Message as _;
@@ -191,6 +194,58 @@ enum Cmd {
     },
 }
 
+/// Numbers a stream's frames.
+///
+/// Devices drop any frame numbered at or below the last one they showed on the
+/// same flow, so the count must carry on when a new stream replaces an old one.
+#[derive(Clone, Debug)]
+pub struct FrameNumbers {
+    flow: Arc<Mutex<FlowFrames>>,
+    stream: u64,
+}
+
+#[derive(Debug, Default)]
+struct FlowFrames {
+    current_stream: u64,
+    last_frame: u64,
+}
+
+impl FrameNumbers {
+    /// The next frame's number, or `None` once a newer stream has taken over.
+    pub fn next_frame(&self) -> Option<u64> {
+        let mut flow = self.flow.lock().unwrap();
+        if flow.current_stream != self.stream {
+            return None;
+        }
+        flow.last_frame += 1;
+        Some(flow.last_frame)
+    }
+}
+
+/// The datagram flow a device opened for screen frames.
+struct ScreenFlow {
+    id: u64,
+    frames: Arc<Mutex<FlowFrames>>,
+}
+
+impl ScreenFlow {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            frames: Arc::default(),
+        }
+    }
+
+    fn start_stream(&self) -> FrameNumbers {
+        let mut flow = self.frames.lock().unwrap();
+        flow.current_stream += 1;
+        FrameNumbers {
+            flow: self.frames.clone(),
+            stream: flow.current_stream,
+        }
+    }
+}
+
 /// Lifecycle commands emitted by `DisplayHandle` for the platform video
 /// capture/encode worker. `DisplayHandle` is the single source of truth for
 /// `org.anchor.screen` protocol state (`cap_session_id`, `flow_id`, start/stop,
@@ -204,6 +259,7 @@ pub enum DisplayStreamEvent {
         session: anchor_sdk::Session,
         cap_session_id: u64,
         flow_id: u64,
+        frames: FrameNumbers,
     },
     ForceKeyframe {
         peer: PeerId,
@@ -383,7 +439,7 @@ async fn run_display_actor(
     let ids = IdGen::new();
     let mut sessions: HashMap<DisplaySessionId, DisplaySession> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
-    let mut flow_ids: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
+    let mut flows: HashMap<(PeerId, SessionGen), ScreenFlow> = HashMap::new();
     let mut selected_outputs: HashMap<PeerId, String> = HashMap::new();
 
     let publish = |state: &mut DisplayState,
@@ -474,17 +530,36 @@ async fn run_display_actor(
                         width,
                         height,
                         refresh_mhz,
-                    } => match backend.create_virtual_output_scaled(*width, *height, *refresh_mhz, scale) {
-                        Ok(info) => {
-                            let id = info.id.clone();
-                            state.outputs.push(info);
-                            id
+                    } => {
+                        // Stopping a stream keeps its display, so use that one again.
+                        let kept = state.outputs.iter().find(|o| {
+                            o.is_virtual
+                                && (o.width, o.height) == (*width, *height)
+                                && refresh_mhz.is_none_or(|r| r == o.refresh_mhz)
+                                && !sessions.values().any(|s| s.peer != peer && s.output == o.id)
+                                && !state
+                                    .remote_screen_starts
+                                    .iter()
+                                    .any(|(p, name)| *p != peer && *name == o.name)
+                        });
+                        if let Some(kept) = kept {
+                            kept.id.clone()
+                        } else {
+                            match backend
+                                .create_virtual_output_scaled(*width, *height, *refresh_mhz, scale)
+                            {
+                                Ok(info) => {
+                                    let id = info.id.clone();
+                                    state.outputs.push(info);
+                                    id
+                                }
+                                Err(err) => {
+                                    let _ = reply.send(Err(DisplayError::UnknownOutput(err)));
+                                    continue;
+                                }
+                            }
                         }
-                        Err(err) => {
-                            let _ = reply.send(Err(DisplayError::UnknownOutput(err)));
-                            continue;
-                        }
-                    },
+                    }
                 };
 
                 // Open org.anchor.screen@1 over QUIC and send ScreenStart.
@@ -508,13 +583,14 @@ async fn run_display_actor(
                     let _ = session
                         .send_record(cid, screen::START_TYPE_URL, start_bytes)
                         .await;
-                    if let Some(&flow_id) = flow_ids.get(&(peer, session_gen)) {
+                    if let Some(flow) = flows.get(&(peer, session_gen)) {
                         let _ = stream_tx.send(DisplayStreamEvent::Start {
                             peer,
                             output_name: output_id.0.clone(),
                             session: session.clone(),
                             cap_session_id: cid,
-                            flow_id,
+                            flow_id: flow.id,
+                            frames: flow.start_stream(),
                         });
                     }
                     // Broadcast updated output list (if virtual output added) + Streaming status
@@ -590,10 +666,6 @@ async fn run_display_actor(
                             .await;
                     }
                     let _ = stream_tx.send(DisplayStreamEvent::Stop { peer: removed.peer });
-                    if matches!(removed.mode, DisplayMode::Extend { .. }) {
-                        let _ = backend.remove_virtual_output(&removed.output);
-                        state.outputs.retain(|o| o.id != removed.output);
-                    }
                     publish(&mut state, &sessions, &state_tx);
                     let _ = reply.send(Ok(()));
                 } else {
@@ -681,7 +753,7 @@ async fn run_display_actor(
             }
             Cmd::PeerDisconnected { peer, generation } => {
                 open_outbound.remove(&(peer, generation));
-                flow_ids.remove(&(peer, generation));
+                flows.remove(&(peer, generation));
                 selected_outputs.remove(&peer);
                 state.remote_screen_starts.remove(&peer);
                 let _ = stream_tx.send(DisplayStreamEvent::Stop { peer });
@@ -752,7 +824,9 @@ async fn run_display_actor(
                     payload_type_url,
                     ..
                 } if payload_type_url == screen::FRAME_TYPE_URL => {
-                    flow_ids.insert((peer, generation), flow_id);
+                    let flow = ScreenFlow::new(flow_id);
+                    let frames = flow.start_stream();
+                    flows.insert((peer, generation), flow);
                     // If a display session or remote start is already active for this peer,
                     // start streaming immediately on the newly opened datagram flow.
                     let desired_out = sessions
@@ -781,6 +855,7 @@ async fn run_display_actor(
                             session,
                             cap_session_id: cid,
                             flow_id,
+                            frames,
                         });
                     }
                 }
@@ -799,9 +874,9 @@ async fn run_display_actor(
                         };
                         state.remote_screen_starts.insert(peer, resolved.clone());
                         let _ = state_tx.send(state.clone());
-                        if let (Some(&cid), Some(&flow_id)) = (
+                        if let (Some(&cid), Some(flow)) = (
                             open_outbound.get(&(peer, generation)),
-                            flow_ids.get(&(peer, generation)),
+                            flows.get(&(peer, generation)),
                         ) && let Ok(Some((cur_gen, session))) =
                             peers.session_for(peer, LinkPreference::QuicOnly).await
                             && cur_gen == generation
@@ -811,7 +886,8 @@ async fn run_display_actor(
                                 output_name: resolved.clone(),
                                 session: session.clone(),
                                 cap_session_id: cid,
-                                flow_id,
+                                flow_id: flow.id,
+                                frames: flow.start_stream(),
                             });
                             send_screen_status_to_peer(
                                 &session,
@@ -870,9 +946,9 @@ async fn run_display_actor(
                                     s.peer == peer && s.state == DisplaySessionState::Live
                                 });
                             if is_active
-                                && let (Some(&cid), Some(&flow_id)) = (
+                                && let (Some(&cid), Some(flow)) = (
                                     open_outbound.get(&(peer, generation)),
-                                    flow_ids.get(&(peer, generation)),
+                                    flows.get(&(peer, generation)),
                                 )
                                 && let Ok(Some((cur_gen, session))) =
                                     peers.session_for(peer, LinkPreference::QuicOnly).await
@@ -883,7 +959,8 @@ async fn run_display_actor(
                                     output_name: resolved.clone(),
                                     session: session.clone(),
                                     cap_session_id: cid,
-                                    flow_id,
+                                    flow_id: flow.id,
+                                    frames: flow.start_stream(),
                                 });
                                 send_screen_status_to_peer(
                                     &session,
