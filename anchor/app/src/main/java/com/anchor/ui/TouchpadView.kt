@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -48,6 +49,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +57,7 @@ import com.anchor.R
 import com.anchor.core.MessageBroker
 import com.anchor.plugin.InputPlugin
 import com.anchor.ui.theme.AnchorMono
+import com.anchor.ui.theme.AnchorRed
 import com.anchor.ui.theme.AnchorSky
 import com.anchor.ui.theme.AnchorTheme
 import com.anchor.ui.theme.NordDark0
@@ -69,6 +72,8 @@ import com.anchor.ui.theme.NordMuted
 @Composable
 fun TouchpadSurface(
     inputPlugin: InputPlugin,
+    isConnected: Boolean = true,
+    isInputAvailable: Boolean = true,
     sensitivity: Float = 1.5f,
     onSensitivityChange: (Float) -> Unit = {},
     haptics: Haptics? = null,
@@ -83,6 +88,21 @@ fun TouchpadSurface(
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
     var superActive by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isConnected, isInputAvailable) {
+        if (!isConnected || !isInputAvailable) {
+            showKeyboard = false
+            keyboardController?.hide()
+        }
+    }
+
+    if (!isConnected || !isInputAvailable) {
+        TouchpadUnavailableState(
+            isConnected = isConnected,
+            modifier = modifier
+        )
+        return
+    }
 
     // Helper to get active modifiers and optionally clear them after use
     fun activeModifiers(): List<String> {
@@ -341,6 +361,63 @@ fun TouchpadSurface(
     }
 }
 
+@Composable
+private fun TouchpadUnavailableState(
+    isConnected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .background(NordDark0)
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 320.dp)
+                .background(NordDark1, RectangleShape)
+                .border(1.dp, NordDark2, RectangleShape)
+                .padding(horizontal = 20.dp, vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(NordDark0, RectangleShape)
+                    .border(1.dp, NordDark2, RectangleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_mouse_pointer),
+                    contentDescription = null,
+                    tint = if (isConnected) AnchorRed else NordMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = if (isConnected) "Remote Input Unavailable" else "Not Connected",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = NordLight2,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = if (isConnected) {
+                    "Remote input is not supported by this host compositor (requires wlr-virtual-pointer or XDG RemoteDesktop portal)."
+                } else {
+                    "Connect to a desktop to use remote input."
+                },
+                fontSize = 12.5.sp,
+                lineHeight = 18.sp,
+                color = NordMuted,
+                textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
 /** Sticky modifier key — toggles on/off, highlighted when active. */
 @Composable
 fun ModKey(label: String, active: Boolean, onClick: () -> Unit) {
@@ -389,6 +466,23 @@ private fun TouchpadSurfacePreview() {
     AnchorTheme(darkTheme = true) {
         TouchpadSurface(
             inputPlugin = inputPlugin,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(NordDark0)
+        )
+    }
+}
+
+@Preview(name = "Remote Input – Unavailable", showBackground = true, backgroundColor = 0xFF2E3440, widthDp = 412, heightDp = 915)
+@Composable
+private fun TouchpadUnavailablePreview() {
+    val inputPlugin = remember { InputPlugin(MessageBroker()) }
+
+    AnchorTheme(darkTheme = true) {
+        TouchpadSurface(
+            inputPlugin = inputPlugin,
+            isConnected = true,
+            isInputAvailable = false,
             modifier = Modifier
                 .fillMaxSize()
                 .background(NordDark0)
