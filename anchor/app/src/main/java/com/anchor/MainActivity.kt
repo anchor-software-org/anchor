@@ -16,6 +16,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -92,6 +95,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -112,6 +116,7 @@ import com.anchor.ui.AnchorQuietButton
 import com.anchor.ui.AnchorChoice
 import com.anchor.ui.AnchorSwitch
 import com.anchor.ui.AnchorTextButton
+import com.anchor.ui.FitText
 import com.anchor.ui.Haptics
 import com.anchor.ui.TouchpadSurface
 import com.anchor.ui.VideoSurface
@@ -939,6 +944,7 @@ private fun ConnectedMainPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StreamControls(
     streamStatus: String,
@@ -972,7 +978,7 @@ private fun StreamControls(
                 )
             }
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Text("Sideboat", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = NordLight2)
                 if (streamStatus != "idle") {
                     Text(
@@ -1029,7 +1035,10 @@ private fun StreamControls(
             Spacer(Modifier.height(10.dp))
             Text("Screen", fontSize = 11.sp, color = NordMuted)
             Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 availableDisplays.forEachIndexed { idx, d ->
                     val sel = idx == selectedDisplayIndex
                     Box(
@@ -1318,6 +1327,7 @@ private fun DeviceSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeviceRow(
     device: com.anchor.data.DeviceListEntry,
@@ -1340,34 +1350,42 @@ private fun DeviceRow(
             modifier = Modifier.size(18.dp)
         )
         Spacer(Modifier.width(12.dp))
-        Text(
-            device.name,
-            color = contentColor,
-            fontSize = 14.sp
-        )
-        if (!device.isPaired) {
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .background(NordDark0, RectangleShape)
-                    .border(1.dp, AnchorSky, RectangleShape)
-                    .padding(horizontal = 5.dp, vertical = 1.dp)
+        // The address goes below a name that doesn't leave room for it.
+        FlowRow(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
             ) {
-                Text("NEW", color = AnchorSky, fontSize = 9.sp, fontFamily = AnchorMono, letterSpacing = 0.5.sp)
+                Text(
+                    device.name,
+                    color = contentColor,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (!device.isPaired) {
+                    Box(
+                        modifier = Modifier
+                            .background(NordDark0, RectangleShape)
+                            .border(1.dp, AnchorSky, RectangleShape)
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text("NEW", color = AnchorSky, fontSize = 9.sp, fontFamily = AnchorMono, letterSpacing = 0.5.sp)
+                    }
+                }
             }
+            Text(
+                when {
+                    device.ip.isEmpty() -> "no address"
+                    device.wired -> "wired · ${device.ip}"
+                    else -> device.ip
+                },
+                color = NordMuted,
+                fontSize = 11.sp,
+                fontFamily = AnchorMono,
+                modifier = Modifier.align(Alignment.CenterVertically),
+            )
         }
-        Spacer(Modifier.weight(1f))
-        Spacer(Modifier.width(8.dp))
-        Text(
-            when {
-                device.ip.isEmpty() -> "no address"
-                device.wired -> "wired · ${device.ip}"
-                else -> device.ip
-            },
-            color = NordMuted,
-            fontSize = 11.sp,
-            fontFamily = AnchorMono
-        )
     }
 }
 
@@ -1376,17 +1394,18 @@ private fun StatCard(value: String, label: String, color: Color, modifier: Modif
     Column(
         modifier = modifier
             .anchorPanel()
-            .padding(vertical = 14.dp),
+            .padding(horizontal = 6.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(value, fontSize = 20.sp, fontFamily = AnchorMono, fontWeight = FontWeight.SemiBold, color = color)
+        FitText(value, color = color, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, fontFamily = AnchorMono)
         Spacer(Modifier.height(3.dp))
-        Text(label, fontSize = 11.sp, color = NordMuted)
+        FitText(label, color = NordMuted, fontSize = 11.sp)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SideboatScreen(
+internal fun SideboatScreen(
     viewModel: MainViewModel,
     onMenuClick: () -> Unit,
     onFullscreen: () -> Unit
@@ -1444,12 +1463,12 @@ private fun SideboatScreen(
                 }
             }
 
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(20.dp),
@@ -1544,13 +1563,21 @@ fun AnchorTopBar(connectionState: com.anchor.data.ConnectionState, onMenuClick: 
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(deviceName, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = NordLight2)
+                Text(
+                    deviceName,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = NordLight2,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(statusText, fontSize = 12.sp, color = statusColor)
             }
             if (connectionState.status != ConnectionStatus.DISCONNECTED) {
+                Spacer(Modifier.width(8.dp))
                 AnchorQuietButton(
                     onClick = onDisconnect,
-                    modifier = Modifier.height(32.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
                 ) {
                     Text(
@@ -2082,7 +2109,7 @@ fun SmsAccessScreen(onBack: () -> Unit = {}, onMenuClick: () -> Unit = {}) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: MainViewModel = viewModel(),
@@ -2160,10 +2187,9 @@ fun SettingsScreen(
                     .anchorPanel(connected = connectionState.status == ConnectionStatus.CONNECTED)
                     .padding(16.dp)
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Connection Status", style = MaterialTheme.typography.titleMedium, color = NordLight2)
                     Text(statusText, style = MaterialTheme.typography.bodyMedium, color = statusColor)
@@ -2187,10 +2213,9 @@ fun SettingsScreen(
                     .anchorPanel(connected = connectedOverUsb)
                     .padding(16.dp)
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("USB Tethering", style = MaterialTheme.typography.titleMedium, color = NordLight2)
                     Text(
@@ -2314,10 +2339,10 @@ fun SettingsScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Touch input on stream", color = NordLight2)
+                    Text("Touch input on stream", color = NordLight2, modifier = Modifier.weight(1f))
                     AnchorSwitch(checked = touchInput, onCheckedChange = { viewModel.setTouchInputOnStream(it) })
                 }
                 Text(
@@ -2340,14 +2365,15 @@ fun SettingsScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Touchpad sensitivity", color = NordLight2)
+                    Text("Touchpad sensitivity", color = NordLight2, modifier = Modifier.weight(1f))
                     Text(
                         String.format("%.1fx", sens),
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = AnchorMono,
+                        softWrap = false,
                         color = NordLight0
                     )
                 }
@@ -2381,10 +2407,10 @@ fun SettingsScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Haptic feedback", color = NordLight2)
+                    Text("Haptic feedback", color = NordLight2, modifier = Modifier.weight(1f))
                     AnchorSwitch(checked = haptics, onCheckedChange = { viewModel.setHapticsEnabled(it) })
                 }
                 Text(
@@ -2407,10 +2433,10 @@ fun SettingsScreen(
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Sideboat touchpad mode", color = NordLight2)
+                    Text("Sideboat touchpad mode", color = NordLight2, modifier = Modifier.weight(1f))
                     AnchorSwitch(checked = sideboatTouchpad, onCheckedChange = { viewModel.setSideboatTouchpadMode(it) })
                 }
                 Text(
@@ -2643,9 +2669,9 @@ fun NotificationsScreen(viewModel: MainViewModel = viewModel(), onBack: () -> Un
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun NotificationsScreenContent(
+internal fun NotificationsScreenContent(
     isConnected: Boolean,
     hasNotifPermission: Boolean,
     hasListenerAccess: Boolean = true,
@@ -2684,6 +2710,7 @@ private fun NotificationsScreenContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
+                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
@@ -2736,6 +2763,7 @@ private fun NotificationsScreenContent(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(padding)
+                        .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
@@ -2776,10 +2804,10 @@ private fun NotificationsScreenContent(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -2856,6 +2884,7 @@ private fun NotificationsScreenContent(
                                 ) {
                                     Box(
                                         modifier = Modifier
+                                            .weight(1f, fill = false)
                                             .background(NordDark0, RectangleShape)
                                             .border(1.dp, NordDark2, RectangleShape)
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -2872,6 +2901,7 @@ private fun NotificationsScreenContent(
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         timeFmt.format(java.util.Date(notif.timestampMs)),
+                                        softWrap = false,
                                         fontSize = 11.sp,
                                         fontFamily = AnchorMono,
                                         color = NordMuted
@@ -3158,6 +3188,7 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
+                    .verticalScroll(rememberScrollState())
                     .padding(32.dp)
                     .widthIn(max = 420.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -3299,6 +3330,9 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
             }
         }
 
+        // The controls would cover the button that allows the camera.
+        if (!cameraPermissionGranted) return@Box
+
         // ── Bottom controls overlay ───────────────────────────────────
         Column(
             modifier = Modifier
@@ -3398,10 +3432,17 @@ fun CameraScreen(viewModel: MainViewModel, onBack: () -> Unit, onMenuClick: () -
 fun SettingsRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, color = NordMuted)
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontFamily = AnchorMono, color = NordLight2)
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontFamily = AnchorMono,
+            color = NordLight2,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

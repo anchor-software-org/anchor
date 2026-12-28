@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**Fixed**
+
+- Text on the phone no longer breaks in the middle of a word or runs down the side
+  of the screen, including in extensions and with large text.
+- Every screen can be chosen on the phone, even if their names are long.
+- Camera and notification access can be allowed with the phone held sideways.
+
 ## 2.2.0 — 2026-12-28
 
 Works with 2.0 and 2.1 devices. USB, auto-connect and the new extension
