@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use anchor_core::{
     AnchorCore, CapabilityStatus, CoreConfig, DisplayMode, DisplaySessionState,
-    EnvironmentCapabilities, FileError, MediaTrack, OperationId, OperationState, SessionKind,
-    VirtualOutputBackend,
+    EnvironmentCapabilities, FileError, MediaTrack, OperationId, OperationState,
+    RemoteInputEvent, SessionKind, VirtualOutputBackend,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
@@ -284,19 +284,39 @@ async fn file_staging_publishes_only_after_sha256_integrity_check() {
     laptop.core.shutdown().await;
 }
 
+async fn expect_input(
+    events: &mut tokio::sync::broadcast::Receiver<RemoteInputEvent>,
+    hid_usage: u32,
+    button: i32,
+    pressed: bool,
+) {
+    let mut waiting = vec![
+        RemoteInputEvent::KeyHid { hid_usage, pressed },
+        RemoteInputEvent::PointerButton { button, pressed },
+    ];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !waiting.is_empty() {
+            let event = events.recv().await.unwrap();
+            waiting.retain(|expected| *expected != event);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never arrived: {waiting:?}"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unknown() {
     let laptop = Node::start(
         0x40,
         "Laptop",
         v2::DeviceKind::Desktop,
-        vec![clipboard::advertisement()],
+        vec![clipboard::advertisement(), input::advertisement()],
     );
     let phone = Node::start(
         0x41,
         "Phone",
         v2::DeviceKind::Phone,
-        vec![clipboard::advertisement()],
+        vec![clipboard::advertisement(), input::advertisement()],
     );
     laptop.pair_with(&phone).await;
     phone.pair_with(&laptop).await;
@@ -304,6 +324,7 @@ async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unkno
     wait_connected(&phone.core.peers, laptop.id).await;
 
     // Hold a key + mouse button, send an SMS, and start a remote command.
+    let mut phone_input = phone.core.input.subscribe_events();
     laptop.core.input.key_down(phone.id, session_gen, 42).await;
     laptop.core.input.button_down(phone.id, session_gen, 1).await;
     let mut input_rx = laptop.core.input.watch();
@@ -332,8 +353,13 @@ async fn disconnect_releases_held_input_and_marks_sms_and_commands_outcome_unkno
         .await
         .unwrap();
 
+    expect_input(&mut phone_input, 42, 1, true).await;
+
     // Disconnect before any ack arrives.
     laptop.core.peers.disconnect(phone.id).await.unwrap();
+
+    // The other device lets go of what was held there.
+    expect_input(&mut phone_input, 42, 1, false).await;
 
     // Input must auto-release held keys/buttons.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -686,22 +712,10 @@ async fn sms_commands_input_and_display_all_round_trip_over_real_quic() {
     );
 
     // 3. Input over real anchor/2 QUIC -> Phone receives InputKey + InputPointerButton.
+    let mut phone_input = phone.core.input.subscribe_events();
     laptop.core.input.key_down(phone.id, session_gen, 0x04).await;
     laptop.core.input.button_down(phone.id, session_gen, 1).await;
-    let mut in_rx = phone.core.input.watch();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let s = in_rx.borrow().clone();
-            if s.received_keys.contains(&(laptop.id, 0x04, true))
-                && s.received_buttons.contains(&(laptop.id, 1, true))
-            {
-                return;
-            }
-            in_rx.changed().await.unwrap();
-        }
-    })
-    .await
-    .expect("Input key + button should arrive over QUIC");
+    expect_input(&mut phone_input, 0x04, 1, true).await;
 
     // 4. Display ScreenStart / ScreenStop over real anchor/2 QUIC.
     let disp_id = laptop

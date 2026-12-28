@@ -1,11 +1,11 @@
 //! `InputHandle`: over-the-wire `org.anchor.input@1` key/pointer dispatch
 //! plus per-`(PeerId, SessionGen)` held-input tracking that auto-releases all
-//! held keys and buttons on disconnect.
+//! held keys and buttons on disconnect, in both directions.
 
 use std::collections::{HashMap, HashSet};
 
 use anchor_sdk::{
-    LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, input, v2,
+    LinkKind, LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, input, v2,
 };
 use prost::Message as _;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -14,8 +14,6 @@ use tokio::sync::{broadcast, mpsc, watch};
 pub struct InputState {
     pub held_keys_by_peer: HashMap<PeerId, Vec<u32>>,
     pub held_buttons_by_peer: HashMap<PeerId, Vec<u32>>,
-    pub received_keys: Vec<(PeerId, u32, bool)>,
-    pub received_buttons: Vec<(PeerId, i32, bool)>,
     pub total_auto_releases: u64,
 }
 
@@ -39,6 +37,10 @@ enum Cmd {
         button: u32,
     },
     PeerDisconnected {
+        peer: PeerId,
+        generation: SessionGen,
+    },
+    PeerConnected {
         peer: PeerId,
         generation: SessionGen,
     },
@@ -99,6 +101,13 @@ impl InputHandle {
                         let _ = ev_tx
                             .send(Cmd::PeerDisconnected { peer, generation })
                             .await;
+                    }
+                    Ok(PeerEvent::Connected {
+                        peer,
+                        generation,
+                        link,
+                    }) if link != LinkKind::Bluetooth => {
+                        let _ = ev_tx.send(Cmd::PeerConnected { peer, generation }).await;
                     }
                     Ok(PeerEvent::SessionEvent {
                         peer,
@@ -176,6 +185,44 @@ struct PeerHeld {
     buttons: HashSet<u32>,
 }
 
+/// What a peer is holding down on this device.
+struct PressedHere {
+    generation: SessionGen,
+    keys: HashSet<u32>,
+    buttons: HashSet<i32>,
+}
+
+impl PressedHere {
+    fn release(self, events_tx: &broadcast::Sender<RemoteInputEvent>) {
+        for hid_usage in self.keys {
+            let _ = events_tx.send(RemoteInputEvent::KeyHid {
+                hid_usage,
+                pressed: false,
+            });
+        }
+        for button in self.buttons {
+            let _ = events_tx.send(RemoteInputEvent::PointerButton {
+                button,
+                pressed: false,
+            });
+        }
+    }
+}
+
+fn pressed_by(
+    pressed_here: &mut HashMap<PeerId, PressedHere>,
+    peer: PeerId,
+    generation: SessionGen,
+) -> &mut PressedHere {
+    let entry = pressed_here.entry(peer).or_insert_with(|| PressedHere {
+        generation,
+        keys: HashSet::new(),
+        buttons: HashSet::new(),
+    });
+    entry.generation = generation;
+    entry
+}
+
 async fn run_input_actor(
     peers: PeersHandle,
     mut cmd_rx: mpsc::Receiver<Cmd>,
@@ -183,14 +230,11 @@ async fn run_input_actor(
     events_tx: broadcast::Sender<RemoteInputEvent>,
 ) {
     let mut held: HashMap<PeerId, PeerHeld> = HashMap::new();
+    let mut pressed_here: HashMap<PeerId, PressedHere> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
-    let mut received_keys: Vec<(PeerId, u32, bool)> = Vec::new();
-    let mut received_buttons: Vec<(PeerId, i32, bool)> = Vec::new();
     let mut total_auto_releases = 0u64;
 
     let publish = |held: &HashMap<PeerId, PeerHeld>,
-                   received_keys: &[(PeerId, u32, bool)],
-                   received_buttons: &[(PeerId, i32, bool)],
                    total_auto_releases: u64,
                    tx: &watch::Sender<InputState>| {
         let mut keys_map = HashMap::new();
@@ -210,8 +254,6 @@ async fn run_input_actor(
         let _ = tx.send(InputState {
             held_keys_by_peer: keys_map,
             held_buttons_by_peer: buttons_map,
-            received_keys: received_keys.to_vec(),
-            received_buttons: received_buttons.to_vec(),
             total_auto_releases,
         });
     };
@@ -231,13 +273,7 @@ async fn run_input_actor(
                 entry.generation = generation;
                 entry.keys.insert(keycode);
                 send_input_key(&peers, peer, generation, keycode, true, &mut open_outbound).await;
-                publish(
-                    &held,
-                    &received_keys,
-                    &received_buttons,
-                    total_auto_releases,
-                    &state_tx,
-                );
+                publish(&held, total_auto_releases, &state_tx);
             }
             Cmd::KeyUp { peer, keycode } => {
                 if let Some(entry) = held.get_mut(&peer) {
@@ -245,13 +281,7 @@ async fn run_input_actor(
                     let generation = entry.generation;
                     send_input_key(&peers, peer, generation, keycode, false, &mut open_outbound)
                         .await;
-                    publish(
-                        &held,
-                        &received_keys,
-                        &received_buttons,
-                        total_auto_releases,
-                        &state_tx,
-                    );
+                    publish(&held, total_auto_releases, &state_tx);
                 }
             }
             Cmd::ButtonDown {
@@ -275,13 +305,7 @@ async fn run_input_actor(
                     &mut open_outbound,
                 )
                 .await;
-                publish(
-                    &held,
-                    &received_keys,
-                    &received_buttons,
-                    total_auto_releases,
-                    &state_tx,
-                );
+                publish(&held, total_auto_releases, &state_tx);
             }
             Cmd::ButtonUp { peer, button } => {
                 if let Some(entry) = held.get_mut(&peer) {
@@ -296,30 +320,35 @@ async fn run_input_actor(
                         &mut open_outbound,
                     )
                     .await;
-                    publish(
-                        &held,
-                        &received_keys,
-                        &received_buttons,
-                        total_auto_releases,
-                        &state_tx,
-                    );
+                    publish(&held, total_auto_releases, &state_tx);
                 }
             }
             Cmd::PeerDisconnected { peer, generation } => {
                 open_outbound.remove(&(peer, generation));
+                if pressed_here
+                    .get(&peer)
+                    .is_some_and(|p| p.generation <= generation)
+                    && let Some(pressed) = pressed_here.remove(&peer)
+                {
+                    pressed.release(&events_tx);
+                }
                 if let Some(entry) = held.get(&peer)
                     && entry.generation == generation
                 {
                     let released = (entry.keys.len() + entry.buttons.len()) as u64;
                     held.remove(&peer);
                     total_auto_releases += released;
-                    publish(
-                        &held,
-                        &received_keys,
-                        &received_buttons,
-                        total_auto_releases,
-                        &state_tx,
-                    );
+                    publish(&held, total_auto_releases, &state_tx);
+                }
+            }
+            // A connection that is replaced doesn't report a disconnect.
+            Cmd::PeerConnected { peer, generation } => {
+                if pressed_here
+                    .get(&peer)
+                    .is_some_and(|p| p.generation < generation)
+                    && let Some(pressed) = pressed_here.remove(&peer)
+                {
+                    pressed.release(&events_tx);
                 }
             }
             Cmd::WireEvent {
@@ -355,18 +384,16 @@ async fn run_input_actor(
                     type_url, payload, ..
                 } if type_url == input::KEY_TYPE_URL => {
                     if let Ok(k) = input::decode_key(&payload) {
+                        let keys = &mut pressed_by(&mut pressed_here, peer, generation).keys;
+                        if k.pressed {
+                            keys.insert(k.hid_usage);
+                        } else {
+                            keys.remove(&k.hid_usage);
+                        }
                         let _ = events_tx.send(RemoteInputEvent::KeyHid {
                             hid_usage: k.hid_usage,
                             pressed: k.pressed,
                         });
-                        received_keys.push((peer, k.hid_usage, k.pressed));
-                        publish(
-                            &held,
-                            &received_keys,
-                            &received_buttons,
-                            total_auto_releases,
-                            &state_tx,
-                        );
                     }
                 }
                 SessionEvent::CapabilityRecord {
@@ -406,18 +433,16 @@ async fn run_input_actor(
                     type_url, payload, ..
                 } if type_url == input::POINTER_BUTTON_TYPE_URL => {
                     if let Ok(b) = input::decode_pointer_button(&payload) {
+                        let buttons = &mut pressed_by(&mut pressed_here, peer, generation).buttons;
+                        if b.pressed {
+                            buttons.insert(b.button);
+                        } else {
+                            buttons.remove(&b.button);
+                        }
                         let _ = events_tx.send(RemoteInputEvent::PointerButton {
                             button: b.button,
                             pressed: b.pressed,
                         });
-                        received_buttons.push((peer, b.button, b.pressed));
-                        publish(
-                            &held,
-                            &received_keys,
-                            &received_buttons,
-                            total_auto_releases,
-                            &state_tx,
-                        );
                     }
                 }
                 SessionEvent::CapabilityRecord {
