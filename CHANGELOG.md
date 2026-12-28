@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.0 — unreleased
+## 2.2.0 — 2026-12-28
 
 Works with 2.0 and 2.1 devices. USB, auto-connect and the new extension
 controls need 2.2 on both.
