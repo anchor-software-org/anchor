@@ -317,6 +317,31 @@ impl AnchorApp {
         )
     }
 
+    fn pinned_extensions(&self) -> Vec<anchor_core::ExtensionRecord> {
+        let state = self.core.extensions.watch();
+        let state = state.borrow();
+        state.extensions.iter().filter(|e| e.enabled && e.pinned).cloned().collect()
+    }
+
+    pub(super) fn scroll_to_open_tab(&mut self) {
+        if self.tabs_route == self.route {
+            return;
+        }
+        self.tabs_route = self.route.clone();
+        let tab = match &self.route {
+            Route::Global(view) => GlobalView::ALL.iter().position(|v| v == view),
+            Route::Extension(id) => self
+                .pinned_extensions()
+                .iter()
+                .position(|e| e.id == *id)
+                .map(|i| GlobalView::ALL.len() + i),
+            Route::Peer { .. } => None,
+        };
+        if let Some(tab) = tab {
+            self.tabs_scroll.scroll_to_item(tab);
+        }
+    }
+
     pub(super) fn render_topbar(
         &self,
         peers: &[PeerSnapshot],
@@ -347,9 +372,11 @@ impl AnchorApp {
             .border_color(theme::border())
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(16.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
@@ -357,6 +384,7 @@ impl AnchorApp {
                     .when(!has_csd, |el| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
@@ -372,6 +400,11 @@ impl AnchorApp {
                     })
                     .child(
                         div()
+                            .id("top-tabs")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tabs_scroll)
                             .h_full()
                             .flex()
                             .items_center()
@@ -384,6 +417,7 @@ impl AnchorApp {
                                 };
                                 div()
                                     .id(SharedString::from(format!("top-{}", view.label())))
+                                    .flex_shrink_0()
                                     .h_full()
                                     .px(px(10.0))
                                     .flex()
@@ -414,15 +448,7 @@ impl AnchorApp {
                                     })
                             }))
                             .children(
-                                self.core
-                                    .extensions
-                                    .watch()
-                                    .borrow()
-                                    .extensions
-                                    .iter()
-                                    .filter(|e| e.enabled && e.pinned)
-                                    .cloned()
-                                    .collect::<Vec<_>>()
+                                self.pinned_extensions()
                                     .into_iter()
                                     .map(|ext| {
                                         let active = self.route == Route::Extension(ext.id.clone());
@@ -434,6 +460,7 @@ impl AnchorApp {
                                         let ext_id = ext.id.clone();
                                         div()
                                             .id(SharedString::from(format!("top-ext-{}", ext.id)))
+                                            .flex_shrink_0()
                                             .h_full()
                                             .px(px(10.0))
                                             .flex()
@@ -466,6 +493,7 @@ impl AnchorApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
