@@ -29,6 +29,6 @@ pub use sms::{
 };
 pub use system::{
     CapabilityStatus, CliAccess, DesktopSettings, EnvironmentCapabilities, LinkPriorityPolicy, SessionKind,
-    SystemHandle, SystemState, WindowControlsMode,
+    SystemHandle, SystemState, WindowControlsMode, no_setting,
 };
 pub use themes::{RemoteThemeCatalog, SyncedThemeEntry, ThemesHandle, ThemesState};

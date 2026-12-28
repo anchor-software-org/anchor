@@ -39,6 +39,11 @@ pub enum Request {
         #[arg(long, short)]
         device: Option<String>,
     },
+    /// List settings, or show or change one
+    Settings {
+        #[command(subcommand)]
+        action: Option<SettingsAction>,
+    },
     /// Show the window
     Show,
     /// Hide the window
@@ -56,6 +61,15 @@ pub enum MediaAction {
     Previous,
 }
 
+#[derive(Clone, Debug, PartialEq, Subcommand, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsAction {
+    /// Show one setting
+    Get { name: String },
+    /// Change one setting
+    Set { name: String, value: String },
+}
+
 impl Request {
     /// The access a command needs. Every command must be listed here.
     pub fn access(&self) -> CliAccess {
@@ -64,6 +78,7 @@ impl Request {
             | Self::Devices
             | Self::Send { .. }
             | Self::Media { .. }
+            | Self::Settings { .. }
             | Self::Show
             | Self::Hide
             | Self::Quit => CliAccess::Basic,
@@ -86,7 +101,16 @@ mod tests {
                 device: Some("tab".into()),
             })
         );
-        for bad in ["anchor send", "anchor media louder", "anchor nope"] {
+        assert_eq!(
+            parse("anchor settings set encode_fps 30").unwrap(),
+            Some(Request::Settings {
+                action: Some(SettingsAction::Set {
+                    name: "encode_fps".into(),
+                    value: "30".into(),
+                }),
+            })
+        );
+        for bad in ["anchor settings set encode_fps", "anchor send", "anchor media louder", "anchor nope"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

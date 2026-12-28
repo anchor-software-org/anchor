@@ -170,6 +170,25 @@ fn main() -> ExitCode {
         eprintln!("[anchor] warning: can't listen for commands ({e}); continuing");
     }
 
+    // Follow the phone audio setting, however it is changed.
+    {
+        let bt = core.bluetooth.clone();
+        let mut settings = core.system.watch();
+        rt.spawn(async move {
+            let mut applied = false;
+            loop {
+                let wanted = settings.borrow_and_update().settings.bt_auto_route_audio;
+                if wanted != applied {
+                    bt.set_auto_route_audio(wanted).await;
+                    applied = wanted;
+                }
+                if settings.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
     // Load persisted Bluetooth peer bindings and auto-save on change, plus
     // periodically refresh BlueZ + PipeWire HFP/A2DP call audio state.
     {

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use anchor_core::{AnchorCore, MediaTrack, OperationState};
+use anchor_core::{AnchorCore, MediaTrack, OperationState, no_setting};
 use anchor_sdk::{
     PeerConnectionState, PeerId, PeerSnapshot, TrustState,
     v2::capabilities::media::MediaCommandKind,
@@ -8,8 +8,14 @@ use anchor_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Request, request::MediaAction};
+use super::{
+    Request,
+    request::{MediaAction, SettingsAction},
+};
 use crate::platform::AppCommand;
+
+/// Settings that give programs more access, so only the window changes them.
+const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
 
 /// What a command prints: `text` normally, `data` with `--json`.
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +54,7 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
             core.media.send_command(device.id, kind).await?;
             Ok(Reply::done(None))
         }
+        Request::Settings { action } => settings(core, action),
         Request::Show => Ok(Reply::done(Some(AppCommand::Show))),
         Request::Hide => Ok(Reply::done(Some(AppCommand::Hide))),
         Request::Quit => Ok(Reply::done(Some(AppCommand::Quit))),
@@ -103,6 +110,34 @@ fn devices(core: &AnchorCore) -> Reply {
             .collect(),
         then: None,
     }
+}
+
+fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, String> {
+    if let Some(SettingsAction::Set { name, value }) = &action {
+        if WINDOW_ONLY.contains(&name.as_str()) {
+            return Err(format!("{name} can only be changed in Anchor's settings"));
+        }
+        // Numbers and true/false are JSON; anything else is text.
+        let value = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+        core.system.set_setting(name, value)?;
+    }
+    let values = core.system.state().settings.values();
+    let plain = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_string);
+    let (text, data) = match action {
+        None => {
+            let width = values.keys().map(String::len).max().unwrap_or_default();
+            let lines: Vec<String> = values
+                .iter()
+                .map(|(name, value)| format!("{name:width$}  {}", plain(value)))
+                .collect();
+            (lines.join("\n"), Value::Object(values))
+        }
+        Some(SettingsAction::Get { name } | SettingsAction::Set { name, .. }) => {
+            let value = values.get(&name).ok_or_else(|| no_setting(&name))?;
+            (plain(value), value.clone())
+        }
+    };
+    Ok(Reply { text, data, then: None })
 }
 
 async fn send(

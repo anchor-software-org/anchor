@@ -23,7 +23,7 @@ mod tests {
     };
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::*;
+    use super::{request::SettingsAction, *};
     use crate::platform::AppCommand;
 
     fn node(byte: u8, name: &str, folder: &Path) -> (AnchorCore, TrustedPeer) {
@@ -107,6 +107,23 @@ mod tests {
         assert_eq!(ask(send(&file)).await.unwrap_err(), "No device is connected");
         assert!(ask(Request::Hide).await.unwrap().data.is_object());
         assert_eq!(window.recv().await, Some(AppCommand::Hide));
+
+        let settings = |action| ask(Request::Settings { action });
+        let set = |name: &str, value: &str| {
+            settings(Some(SettingsAction::Set {
+                name: name.into(),
+                value: value.into(),
+            }))
+        };
+        let all = settings(None).await.unwrap();
+        assert!(all.text.contains("usb_first") && all.data["encode_fps"].is_number());
+        assert_eq!(set("link_priority", "wifi_first").await.unwrap().text, "wifi_first");
+        assert_eq!(set("encode_fps", "30").await.unwrap().data, 30);
+        assert_eq!(pc.system.state().settings.encode_fps, 30);
+        assert!(set("encode_fps", "fast").await.is_err());
+        for name in ["cli_access", "community_extensions"] {
+            assert!(set(name, "true").await.unwrap_err().contains("only be changed in"));
+        }
 
         pc.peers.add_trusted_peer(tablet_trust.clone()).await.unwrap();
         tablet.peers.add_trusted_peer(pc_trust).await.unwrap();

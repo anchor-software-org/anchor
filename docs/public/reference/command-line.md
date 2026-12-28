@@ -10,6 +10,9 @@ This is off by default. Turn on **Command line** in Anchor's **Settings**. Any p
 | `anchor devices` | Lists paired devices |
 | `anchor send <files>` | Sends files to a device and waits until they are sent |
 | `anchor media play` | Controls what a device is playing: `play`, `pause`, `next` or `previous` |
+| `anchor settings` | Lists the settings and their values |
+| `anchor settings get <name>` | Shows one setting |
+| `anchor settings set <name> <value>` | Changes one setting |
 | `anchor show`, `anchor hide` | Shows or hides the window |
 | `anchor quit` | Quits Anchor |
 
@@ -20,6 +23,14 @@ anchor send photo.jpg --device tablet
 ```
 
 `anchor media` doesn't need `--device` if only one device is playing, or if none are and only one is paused. It fails if there is nothing playing or paused. On Android, Anchor needs notification access to see and control media.
+
+## Settings
+
+```sh
+anchor settings set link_priority wifi_first
+```
+
+Changes are saved and apply the same way as in the window; some only affect new streams. If a value isn't allowed, the error says what is. **Command line** and **Community extensions** can only be changed in the window.
 
 ## Scripts
 

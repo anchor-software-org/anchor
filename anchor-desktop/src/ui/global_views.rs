@@ -826,13 +826,8 @@ impl AnchorApp {
                                         Some(
                                             toggle_pill("set-bt-auto-audio", s.bt_auto_route_audio)
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                let next = !this.core.system.state().settings.bt_auto_route_audio;
                                                 this.core.system.update_settings(|st| {
-                                                    st.bt_auto_route_audio = next;
-                                                });
-                                                let bt = this.core.bluetooth.clone();
-                                                this.rt.spawn(async move {
-                                                    bt.set_auto_route_audio(next).await;
+                                                    st.bt_auto_route_audio = !st.bt_auto_route_audio;
                                                 });
                                             }))
                                             .into_any_element(),
