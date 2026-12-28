@@ -55,22 +55,24 @@ impl log::Log for SystemLogBridge {
 
 const APP_ID: &str = "io.anchor.desktop";
 
-/// Writes a file that only this user can read.
-fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+/// Writes a file and waits until it's on the disk, so losing power can't leave it empty.
+fn write_synced(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(mode)
         .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    io::Write::write_all(&mut file, contents.as_bytes())
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    io::Write::write_all(&mut file, contents.as_bytes())?;
+    file.sync_all()
 }
 
 fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32]) {
     let cert_path = config_dir.join("cert.pem");
     let key_path = config_dir.join("key.pem");
-    let (cert_pem, key_pem) = if cert_path.exists() && key_path.exists() {
+    let has_content = |path: &Path| fs::metadata(path).is_ok_and(|file| file.len() > 0);
+    let (cert_pem, key_pem) = if has_content(&cert_path) && has_content(&key_path) {
         // Older versions let other users read the key.
         if let Err(err) = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)) {
             eprintln!("[anchor] warning: couldn't make key.pem private: {err}");
@@ -89,8 +91,8 @@ fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32])
             .expect("generate self-signed cert");
         let cert_pem = generated.cert.pem();
         let key_pem = generated.signing_key.serialize_pem();
-        fs::write(&cert_path, &cert_pem).expect("write cert.pem");
-        write_private(&key_path, &key_pem).expect("write key.pem");
+        write_synced(&cert_path, &cert_pem, 0o644).expect("write cert.pem");
+        write_synced(&key_path, &key_pem, 0o600).expect("write key.pem");
         (cert_pem, key_pem)
     };
     let identity = EndpointIdentity::from_pem(cert_pem, key_pem);
@@ -606,5 +608,21 @@ mod tests {
         fs::remove_file(config.join("cert.pem")).unwrap();
         load_or_create_identity(&config);
         assert_eq!(mode(&key), 0o600);
+    }
+
+    #[test]
+    fn empty_identity_files_are_replaced() {
+        for empty in [&["cert.pem"][..], &["key.pem"], &["cert.pem", "key.pem"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().to_path_buf();
+            load_or_create_identity(&config);
+            for name in empty {
+                fs::write(config.join(name), "").unwrap();
+            }
+
+            let (_, replaced) = load_or_create_identity(&config);
+            let (_, loaded) = load_or_create_identity(&config);
+            assert_eq!(replaced, loaded);
+        }
     }
 }

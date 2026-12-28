@@ -41,6 +41,7 @@ controls need 2.2 on both.
   updates every second.
 - Keys and mouse buttons held from a phone are released on the PC when the phone
   disconnects.
+- Anchor starts again if its identity files were left empty by a power loss.
 
 **Security**
 
