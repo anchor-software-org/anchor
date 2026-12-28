@@ -48,7 +48,7 @@ pub use extensions::{
 pub use files::{FileError, FilesHandle, FilesState, TransferDirection, TransferRecord};
 pub use input::{InputHandle, InputState, RemoteInputEvent};
 pub use services::{
-    AudioCodecChoice, AudioHandle, AudioState, CameraHandle, CameraState, CapabilityStatus,
+    AudioCodecChoice, AudioHandle, AudioState, CameraHandle, CameraState, CapabilityStatus, CliAccess,
     CommandError, CommandsHandle, CommandsState, DesktopSettings, EnvironmentCapabilities,
     LinkPriorityPolicy, MediaHandle, MediaState, MediaTarget, MediaTrack, NotificationItem,
     NotificationsHandle, PendingSms, RemoteCommandRun, RemoteThemeCatalog, RunningCommand,

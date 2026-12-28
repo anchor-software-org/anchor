@@ -1,6 +1,6 @@
 //! Global workspace views: Devices, Clipboard, Transfers, Settings, and Logs.
 
-use anchor_core::LinkPriorityPolicy;
+use anchor_core::{CliAccess, LinkPriorityPolicy};
 use anchor_sdk::{PeerConnectionState, PeerId, TrustState};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -592,6 +592,22 @@ impl AnchorApp {
                                                         }))
                                                     }),
                                                 )
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
+                                        "Command line".into(),
+                                        "Let programs on this PC control Anchor with the anchor command".into(),
+                                        Some(
+                                            toggle_pill("set-cli", s.cli_access != CliAccess::Off)
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.core.system.update_settings(|st| {
+                                                        st.cli_access = match st.cli_access {
+                                                            CliAccess::Off => CliAccess::Basic,
+                                                            CliAccess::Basic => CliAccess::Off,
+                                                        };
+                                                    });
+                                                }))
                                                 .into_any_element(),
                                         ),
                                     ))

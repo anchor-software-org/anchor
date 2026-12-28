@@ -144,6 +144,16 @@ pub enum WindowControlsMode {
     Never,
 }
 
+/// Which `anchor <command>` requests a running Anchor accepts. Each level
+/// includes the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAccess {
+    #[default]
+    Off,
+    Basic,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
@@ -158,6 +168,7 @@ pub struct DesktopSettings {
     pub bt_auto_route_audio: bool,
     pub window_controls: WindowControlsMode,
     pub community_extensions: bool,
+    pub cli_access: CliAccess,
 }
 
 impl Default for DesktopSettings {
@@ -175,6 +186,7 @@ impl Default for DesktopSettings {
             bt_auto_route_audio: false,
             window_controls: WindowControlsMode::Auto,
             community_extensions: false,
+            cli_access: CliAccess::Off,
         }
     }
 }

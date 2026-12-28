@@ -1,0 +1,235 @@
+use std::path::PathBuf;
+
+use anchor_core::{AnchorCore, OperationState};
+use anchor_sdk::{
+    PeerConnectionState, PeerId, PeerSnapshot, TrustState,
+    v2::capabilities::media::MediaCommandKind,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{Request, request::MediaAction};
+use crate::platform::AppCommand;
+
+/// What a command prints: `text` normally, `data` with `--json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Reply {
+    pub text: String,
+    pub data: Value,
+    /// Sent to the window after the reply, so quitting can't cut it off.
+    #[serde(skip)]
+    pub then: Option<AppCommand>,
+}
+
+pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String> {
+    match request {
+        Request::Status => Ok(status(core)),
+        Request::Devices => Ok(devices(core)),
+        Request::Send { files, device } => send(core, files, device.as_deref()).await,
+        Request::Media { action, device } => {
+            let kind = match action {
+                MediaAction::Play => MediaCommandKind::Play,
+                MediaAction::Pause => MediaCommandKind::Pause,
+                MediaAction::Next => MediaCommandKind::Next,
+                MediaAction::Previous => MediaCommandKind::Previous,
+            };
+            let device = find_device(&core.peers.peers(), device.as_deref())?;
+            core.media.send_command(device.id, kind).await?;
+            Ok(Reply::default())
+        }
+        Request::Show => Ok(window(AppCommand::Show)),
+        Request::Hide => Ok(window(AppCommand::Hide)),
+        Request::Quit => Ok(window(AppCommand::Quit)),
+    }
+}
+
+fn window(command: AppCommand) -> Reply {
+    Reply {
+        then: Some(command),
+        ..Default::default()
+    }
+}
+
+fn status(core: &AnchorCore) -> Reply {
+    let version = env!("CARGO_PKG_VERSION");
+    let connected: Vec<String> = core
+        .peers
+        .peers()
+        .into_iter()
+        .filter(is_connected)
+        .map(|p| p.display_name)
+        .collect();
+    let devices = if connected.is_empty() {
+        "no devices connected".into()
+    } else {
+        format!("connected to {}", connected.join(", "))
+    };
+    Reply {
+        text: format!("Anchor {version}, {devices}"),
+        data: json!({ "version": version, "connected": connected }),
+        then: None,
+    }
+}
+
+fn devices(core: &AnchorCore) -> Reply {
+    let paired: Vec<PeerSnapshot> = core
+        .peers
+        .peers()
+        .into_iter()
+        .filter(|p| p.trust == TrustState::Trusted)
+        .collect();
+    let width = paired.iter().map(|p| p.display_name.chars().count()).max();
+    let lines: Vec<String> = paired
+        .iter()
+        .map(|p| {
+            let state = if is_connected(p) { "connected" } else { "offline" };
+            let width = width.unwrap_or_default();
+            format!("{}  {:width$}  {state}", &id_text(p.id)[..8], p.display_name)
+        })
+        .collect();
+    Reply {
+        text: if lines.is_empty() {
+            "No paired devices".into()
+        } else {
+            lines.join("\n")
+        },
+        data: paired
+            .iter()
+            .map(|p| json!({ "id": id_text(p.id), "name": p.display_name, "connected": is_connected(p) }))
+            .collect(),
+        then: None,
+    }
+}
+
+async fn send(
+    core: &AnchorCore,
+    files: Vec<PathBuf>,
+    device: Option<&str>,
+) -> Result<Reply, String> {
+    let device = find_device(&core.peers.peers(), device)?;
+    for file in &files {
+        let info = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        if !info.is_file() {
+            return Err(format!("{} is not a file", file.display()));
+        }
+    }
+    // Returns once every transfer has finished or failed.
+    let ids = core
+        .files
+        .send_files(device.id, files.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let transfers = core.files.state().transfers;
+    let failed: Vec<String> = ids
+        .iter()
+        .zip(&files)
+        .filter_map(|(id, file)| {
+            let reason = match &transfers.iter().find(|t| t.id == *id)?.state {
+                OperationState::Completed => return None,
+                OperationState::Failed { reason } => reason.as_str(),
+                _ => "not confirmed",
+            };
+            Some(format!("{}: {reason}", file.display()))
+        })
+        .collect();
+    if !failed.is_empty() {
+        return Err(format!("Not sent: {}", failed.join("; ")));
+    }
+    let what = match files.as_slice() {
+        [file] => file.file_name().unwrap_or_default().to_string_lossy().into(),
+        _ => format!("{} files", files.len()),
+    };
+    Ok(Reply {
+        text: format!("Sent {what} to {}", device.display_name),
+        data: json!({ "device": id_text(device.id), "files": files }),
+        then: None,
+    })
+}
+
+/// The connected device matching `wanted`, or the only one connected.
+fn find_device(peers: &[PeerSnapshot], wanted: Option<&str>) -> Result<PeerSnapshot, String> {
+    let connected: Vec<&PeerSnapshot> = peers.iter().filter(|p| is_connected(p)).collect();
+    let found = match wanted.map(str::to_lowercase) {
+        None => connected,
+        Some(wanted) => {
+            let (exact, partial): (Vec<_>, Vec<_>) = connected
+                .into_iter()
+                .filter(|p| {
+                    p.display_name.to_lowercase().contains(&wanted)
+                        || id_text(p.id).starts_with(&wanted)
+                })
+                .partition(|p| p.display_name.to_lowercase() == wanted);
+            if exact.is_empty() { partial } else { exact }
+        }
+    };
+    match (found.as_slice(), wanted) {
+        ([device], _) => Ok((*device).clone()),
+        ([], None) => Err("No device is connected".into()),
+        ([], Some(wanted)) => Err(format!("No connected device matches \"{wanted}\"")),
+        (several, _) => {
+            let names: Vec<String> = several
+                .iter()
+                .map(|p| format!("{} ({})", p.display_name, &id_text(p.id)[..8]))
+                .collect();
+            Err(format!("Choose a device with --device: {}", names.join(", ")))
+        }
+    }
+}
+
+fn is_connected(peer: &PeerSnapshot) -> bool {
+    peer.trust == TrustState::Trusted
+        && matches!(peer.connection, PeerConnectionState::Connected { .. })
+}
+
+fn id_text(id: PeerId) -> String {
+    id.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use anchor_sdk::{LinkKind, SessionGen};
+
+    use super::*;
+
+    fn peer(byte: u8, name: &str, connected: bool) -> PeerSnapshot {
+        PeerSnapshot {
+            id: PeerId([byte; 32]),
+            display_name: name.into(),
+            device_kind: 0,
+            trust: TrustState::Trusted,
+            connection: if connected {
+                PeerConnectionState::Connected {
+                    generation: SessionGen(1),
+                    active_link: LinkKind::LanWifi,
+                }
+            } else {
+                PeerConnectionState::Offline
+            },
+            active_links: Vec::new(),
+            addresses: Vec::new(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn devices_are_found_by_name_or_id() {
+        let peers = [
+            peer(1, "Tab", true),
+            peer(2, "Tab E", true),
+            peer(3, "Phone", false),
+        ];
+        let find = |wanted| find_device(&peers, wanted).map(|p| p.id.0[0]);
+
+        assert_eq!(find(Some("tab")), Ok(1), "an exact name wins");
+        assert_eq!(find(Some("tab e")), Ok(2));
+        assert_eq!(find(Some("0202")), Ok(2));
+        assert!(find(Some("phone")).unwrap_err().contains("No connected device"));
+        assert!(find(None).unwrap_err().contains("Tab E (02020202)"));
+        assert_eq!(find_device(&peers[1..], None).unwrap().id.0[0], 2);
+        assert!(find_device(&peers[2..], None).is_err());
+
+        let mut stranger = peer(4, "Stranger", true);
+        stranger.trust = TrustState::Untrusted;
+        assert!(find_device(&[stranger], None).is_err());
+    }
+}
