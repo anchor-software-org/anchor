@@ -1,5 +1,54 @@
 # Changelog
 
+## 2.2.0 — 2026-12-28
+
+Works with 2.0 and 2.1 devices. USB, auto-connect and the new extension
+controls need 2.2 on both.
+
+**Connections**
+
+- Connecting over a USB cable works. Turn on USB tethering on the phone. Pulling
+  the cable moves the phone to Wi-Fi, and it goes back to USB when tethering
+  returns.
+- Auto-connect on the phone has three choices: Off, Reconnect and On.
+- Disconnect holds until you connect again, even if the app is reopened.
+- Phones find the PC on the local network again, and PCs that go offline leave
+  the list.
+
+**Extensions**
+
+- Browse, install and update community extensions from Anchor Desktop. Off until
+  you turn it on. You can also install one from a folder.
+- Open an extension on the whole phone screen, or from Ctrl+K on the PC.
+- Extensions can use bigger buttons and numbers, and vibrate the phone.
+
+**Desktop**
+
+- Control Anchor from a terminal with `anchor <command>`. Off until you turn on
+  **Command line** in Settings.
+- Settings are saved in `~/.config/anchor/v2/settings.json`. Camera auto-load
+  starts off until you turn it on again.
+- Link preference, rate control, Wi-Fi discovery and USB discovery now take
+  effect. Removed the split-GPU setting, which did nothing.
+- The top bar stays usable in narrow windows.
+
+**Fixed**
+
+- The picture no longer freezes on the phone when a stream is switched or
+  restarted.
+- Ctrl, Shift, Alt and Super sent from a phone work in shortcuts on Wayland.
+- Media from the PC shows its cover on the phone, and the playback position
+  updates every second.
+- Keys and mouse buttons held from a phone are released on the PC when the phone
+  disconnects.
+- Anchor starts again if its identity files were left empty by a power loss.
+
+**Security**
+
+- Anchor no longer keeps special keys and shortcuts sent from a phone in memory.
+  Typed text was never kept.
+- Only your user account can read the PC's private key.
+
 ## 2.1.1 — 2026-12-26
 
 Linux desktop only. Works with Android 2.1.0 and 2.0.0.

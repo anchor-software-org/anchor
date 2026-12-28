@@ -1,0 +1,7 @@
+Update Anchor Desktop to 2.2 as well for the new features. 2.0 and 2.1 desktops can still connect.
+
+• Connect over a USB cable with USB tethering, and move to Wi-Fi when it's unplugged.
+• Choose when Anchor connects by itself: Off, Reconnect or On.
+• Disconnect stays disconnected.
+• Your PC is found on the local network again.
+• Extensions can fill the screen, with bigger buttons and vibration.

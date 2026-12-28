@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Anchor v2 native GPUI desktop application"
