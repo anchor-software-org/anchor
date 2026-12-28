@@ -936,14 +936,10 @@ class CameraPlugin(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
                 )
-                if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 // Ensure input buffers are large enough for NV12 frames
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, encoderWidth * encoderHeight * 3 / 2)
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 // Realtime scheduling hint plus the operating rate matching the
                 // stream fps — some vendor encoders tighten their internal
                 // pipeline when both are set. Codecs that ignore them are

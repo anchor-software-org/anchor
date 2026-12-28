@@ -147,7 +147,7 @@ class DataStore:
                 total_us=float(record.get("total_us", 0)),
             )
         elif t == "frame_trace":
-            # Per-frame nanosecond trace from TraceRing::to_json_log()
+            # Older desktop logs include per-frame timings in microseconds.
             cap = float(record.get("cap_us", 0))
             enc = float(record.get("enc_us", 0))
             desktop = float(record.get("desktop_us", 0))

@@ -109,13 +109,6 @@ struct MainTabView: View {
         }
         .background(p.bg.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .sheet(isPresented: Binding(
-            get: { if case .requested = viewModel.pairingState { return true }; return false },
-            set: { if !$0 { viewModel.respondToPairing(accepted: false) } }
-        )) {
-            PairingDialogView(viewModel: viewModel)
-                .environmentObject(themeStore)
-        }
         .sheet(isPresented: $showMoreSheet) {
             CompactMoreSheet(
                 currentScreen: currentScreen,

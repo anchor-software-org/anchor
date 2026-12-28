@@ -19,10 +19,6 @@ pub fn ui_scale() -> f32 {
     UI_SCALE_PCT.load(Ordering::Relaxed) as f32 / 100.0
 }
 
-pub fn ui_scale_pct() -> u32 {
-    UI_SCALE_PCT.load(Ordering::Relaxed)
-}
-
 pub fn adjust_ui_scale(delta_pct: i32) -> u32 {
     let cur = UI_SCALE_PCT.load(Ordering::Relaxed) as i32;
     let next = (cur + delta_pct).clamp(75, 200) as u32;

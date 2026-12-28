@@ -100,10 +100,6 @@ jobs:
       - name: Install BLAS/LAPACK for linking
         run: sudo apt-get install -y libblas3 liblapack3
 
-      # Single source of truth: this script is also what `build-image` runs
-      # locally inside the Ubuntu 22.04 builder container. It builds the
-      # frontend + release binary, assembles AppDir, and packages with a
-      # pinned, sha256-verified appimagetool.
       - name: Build and package AppImage
         env:
           ARCH: ${{ matrix.arch }}

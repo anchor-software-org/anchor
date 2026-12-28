@@ -1,12 +1,4 @@
-//! Measures the per-input-event message cost in Anchor's broker path.
-//!
-//! `json` replicates the current pipeline exactly: prost decode (done,
-//! outside this bench) -> `serde_json::json!{...}` -> `.to_string()` ->
-//! `AnchorMessage::Json(String)` -> mpsc channel -> `serde_json::from_str::<Value>`
-//! -> `payload.get(...)` field extraction -> backend call.
-//!
-//! `typed` is the candidate pipeline: construct `AnchorMessage::Input(InputPluginMsg)`
-//! with decoded fields -> same channel -> match -> backend call.
+//! Compares JSON and typed messages on an in-process channel.
 //!
 //! Reported numbers are per-event wall time for: produce (message construction),
 //! consume (parse/dispatch on the plugin side), and roundtrip
@@ -16,10 +8,8 @@ use std::hint::black_box;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-// ---- replicated production types ------------------------------------------
-
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Generic mirrors the real enum but has no sender here.
+#[allow(dead_code)]
 enum AnchorMessage {
     Generic(String),
     Json(String),

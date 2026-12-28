@@ -1,6 +1,6 @@
 # Video transport benchmark
 
-This tool measures Anchor's UDP fragmentation and reassembly on the local
+This tool measures the retired UDP fragmentation and reassembly on the local
 machine. It sends deterministic byte buffers from one UDP socket to another
 over `127.0.0.1`.
 

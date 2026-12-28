@@ -2,7 +2,6 @@ import Foundation
 import Combine
 import UIKit
 
-/// Main view model — mirrors Android's MainViewModel.
 /// Orchestrates plugins, connection state, pairing, and UI state.
 @MainActor
 class MainViewModel: ObservableObject {
@@ -10,7 +9,6 @@ class MainViewModel: ObservableObject {
         var logs: String = "Preview ready\n"
         var desktopIp: String = "192.168.1.42"
         var connectionState = ConnectionState()
-        var pairingState: PairingState = .idle
         var pairedDevices: [PairedDeviceDisplay] = []
         var latencyMs: Int = 0
         var touchInputOnStream: Bool = true
@@ -48,7 +46,6 @@ class MainViewModel: ObservableObject {
     // UI State
     @Published var logs: String = "Ready to connect\n"
     @Published var connectionState = ConnectionState()
-    @Published var pairingState: PairingState = .idle
     @Published var pairedDevices: [PairedDeviceDisplay] = []
     @Published var latencyMs: Int = 0
 
@@ -116,7 +113,6 @@ class MainViewModel: ObservableObject {
             autoSyncClipboard = state.autoSyncClipboard
             logs = state.logs
             connectionState = state.connectionState
-            pairingState = state.pairingState
             pairedDevices = state.pairedDevices
             latencyMs = state.latencyMs
             previewState = state
@@ -163,7 +159,7 @@ class MainViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] event in
                 switch event.target {
-                case .gui, .broadcast:
+                case .gui:
                     self?.handleGuiEvent(event)
                 default:
                     break
@@ -179,7 +175,7 @@ class MainViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Mirror Android behavior: try the last known desktop on startup.
+        // Try the last known desktop on startup.
         startupAutoConnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             self?.ensureAutoConnect()
@@ -199,57 +195,9 @@ class MainViewModel: ObservableObject {
     // MARK: - Event handling
 
     private func handleGuiEvent(_ event: AnchorEvent) {
-        switch event.message {
-        case .json(let payload):
-            if payload.contains("\"type\":\"pairing_request\"") {
-                parsePairingRequest(payload)
-            } else {
-                parseJsonMessage(payload)
-                logs += "\(payload)\n"
-            }
-        case .generic(let text):
-            logs += "\(text)\n"
-        case .binary:
-            break
-        case .clipboard:
-            break
-        case .media:
-            break
-        case .notification:
-            break
-        case .commands:
-            break
-        case .files:
-            break
-        }
-    }
-
-    private func parsePairingRequest(_ payload: String) {
-        guard let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-
-        pairingState = .requested(
-            deviceId: json["device_id"] as? String ?? "unknown",
-            deviceName: json["device_name"] as? String ?? "Unknown",
-            deviceType: json["device_type"] as? String ?? "unknown",
-            fingerprint: json["fingerprint"] as? String ?? "N/A",
-            certificatePem: (json["certificate_pem"] as? String ?? "").replacingOccurrences(of: "\\n", with: "\n")
-        )
-    }
-
-    func respondToPairing(accepted: Bool) {
-        guard !isPreviewMode else {
-            pairingState = accepted ? .accepted : .rejected
-            return
-        }
-        pairingState = accepted ? .accepted : .rejected
-        networkPlugin.respondToPairing(accepted: accepted)
-
-        Task {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            pairingState = .idle
-            if accepted { refreshPairedDevices() }
-        }
+        guard case .json(let payload) = event.message else { return }
+        parseJsonMessage(payload)
+        logs += "\(payload)\n"
     }
 
     func unpairDevice(_ deviceId: String) {
@@ -343,12 +291,6 @@ class MainViewModel: ObservableObject {
 
     func connectToDesktop() {
         connectToIp(desktopIp)
-    }
-
-    func connectToDevice(_ device: PairedDeviceDisplay) {
-        guard let ip = device.lastKnownIp, !ip.isEmpty else { return }
-        desktopIp = ip
-        connectToIp(ip)
     }
 
     func connectToIp(_ ip: String, port: Int = 5027,
@@ -491,7 +433,6 @@ extension MainViewModel {
         logs: String = "Preview ready\n",
         desktopIp: String = "192.168.1.42",
         connectionState: ConnectionState = ConnectionState(),
-        pairingState: PairingState = .idle,
         pairedDevices: [PairedDeviceDisplay] = [],
         latencyMs: Int = 0,
         touchInputOnStream: Bool = true,
@@ -505,7 +446,6 @@ extension MainViewModel {
                 logs: logs,
                 desktopIp: desktopIp,
                 connectionState: connectionState,
-                pairingState: pairingState,
                 pairedDevices: pairedDevices,
                 latencyMs: latencyMs,
                 touchInputOnStream: touchInputOnStream,
@@ -522,7 +462,7 @@ extension MainViewModel {
     ) -> MainViewModel {
         preview(
             desktopIp: "192.168.1.42",
-            connectionState: ConnectionState(status: .connected, host: "192.168.1.42", port: 5025),
+            connectionState: ConnectionState(status: .connected, host: "192.168.1.42", port: 5027),
             pairedDevices: samplePairedDevices(connected: true),
             latencyMs: 18,
             touchInputOnStream: true,
@@ -543,22 +483,6 @@ extension MainViewModel {
             pairedDevices: samplePairedDevices(connected: false),
             touchInputOnStream: true,
             touchpadSensitivity: 1.6
-        )
-    }
-
-    static func previewPairingRequest() -> MainViewModel {
-        preview(
-            desktopIp: "192.168.1.42",
-            connectionState: ConnectionState(status: .connecting, host: "192.168.1.42", port: 5025),
-            pairingState: .requested(
-                deviceId: "desktop-preview",
-                deviceName: "Studio Mac",
-                deviceType: "desktop",
-                fingerprint: "7E:4A:2B:91:11:AE:4C:27:7B:0D:00:88:12:6F:93:AF",
-                certificatePem: "preview"
-            ),
-            pairedDevices: samplePairedDevices(connected: false),
-            latencyMs: 12
         )
     }
 

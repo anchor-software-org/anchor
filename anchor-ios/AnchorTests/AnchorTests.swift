@@ -161,15 +161,6 @@ final class AnchorTests: XCTestCase {
         XCTAssertNil(state.error)
     }
 
-    func testPairingStateIdle() {
-        let state: PairingState = .idle
-        if case .idle = state {
-            // pass
-        } else {
-            XCTFail("Expected idle state")
-        }
-    }
-
     func testStreamDimensionsFallBackToSelectedOutputWhenStatusIsZeroSized() {
         let outputs = [
             VideoPlugin.StreamOutput(id: "0", name: "Laptop", width: 1920, height: 1080),

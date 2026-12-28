@@ -34,8 +34,6 @@ enum StreamCtrl {
     ForceIdr,
 }
 
-/// Detect whether an Annex-B H.264 access unit contains an IDR slice (NAL type 5)
-/// or SPS/PPS (NAL types 7/8).
 /// Compute the target micro-pacing spread for `n` datagrams, capped at `max_spread`
 /// so Wi-Fi AP queues aren't hit by 200 µs microbursts while never starving the
 /// next 16.6 ms capture/encode cycle.
@@ -48,6 +46,8 @@ fn pacing_spread_for_datagrams(n: usize, max_spread: Duration) -> Duration {
     }
 }
 
+/// Detect whether an Annex-B H.264 access unit contains an IDR slice (NAL type 5)
+/// or SPS/PPS (NAL types 7/8).
 fn h264_au_flags(au: &[u8]) -> u16 {
     let mut flags = 0u16;
     let mut i = 0;

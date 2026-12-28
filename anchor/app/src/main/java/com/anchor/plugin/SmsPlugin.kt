@@ -531,7 +531,7 @@ class SmsPlugin(
 
     @Suppress("DEPRECATION")
     private fun getSmsManager(subId: Long?): android.telephony.SmsManager {
-        return if (subId != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1) {
+        return if (subId != null) {
             android.telephony.SmsManager.getSmsManagerForSubscriptionId(subId.toInt())
         } else {
             android.telephony.SmsManager.getDefault()

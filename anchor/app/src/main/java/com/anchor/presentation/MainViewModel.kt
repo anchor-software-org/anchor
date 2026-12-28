@@ -587,13 +587,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val context = getApplication<Application>().applicationContext
         val channelId = "anchor_test"
 
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            val channel = android.app.NotificationChannel(
-                channelId, "Anchor Test", android.app.NotificationManager.IMPORTANCE_DEFAULT
-            )
-            val nm = context.getSystemService(android.app.NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
-        }
+        val channel = android.app.NotificationChannel(
+            channelId, "Anchor Test", android.app.NotificationManager.IMPORTANCE_DEFAULT
+        )
+        context.getSystemService(android.app.NotificationManager::class.java)
+            .createNotificationChannel(channel)
 
         val notification = androidx.core.app.NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_anchor)

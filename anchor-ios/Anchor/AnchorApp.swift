@@ -35,7 +35,6 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func applicationDidEnterBackground(_ application: UIApplication) {
-        // Request background time to keep the TCP connection alive
         backgroundTaskId = application.beginBackgroundTask(withName: "anchor.keepalive") {
             // Cleanup when time expires
             application.endBackgroundTask(self.backgroundTaskId)

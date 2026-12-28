@@ -1,6 +1,6 @@
 # Clipboard benchmark
 
-This standalone Rust program measures the CPU work used to build an Anchor
+This standalone Rust program measures the CPU work used to build a legacy JSON
 clipboard packet:
 
 1. Hash the content with SHA-256.

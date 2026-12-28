@@ -351,7 +351,7 @@ class CallsPlugin(
     @SuppressLint("MissingPermission")
     private fun endCall() {
         var ended = false
-        if (hasAnswerCallPermission() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (hasAnswerCallPermission()) {
             val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
             ended = runCatching {
                 @Suppress("DEPRECATION")

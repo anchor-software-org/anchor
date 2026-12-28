@@ -5,7 +5,7 @@
 //! or `ANCHOR_METRICS_LOG=/path/to/file.jsonl`.
 //!
 //! Every emitted line is a flat JSON object with a `ts_ms` Unix timestamp and a
-//! `"t"` layer discriminator (`"frame"`, `"timing"`, `"trace"`, `"transport"`),
+//! "t" field identifying the event type ("stream" or "encode"),
 //! ready for direct `jq` analysis.
 
 use std::fs::{self, OpenOptions};
@@ -101,16 +101,4 @@ pub fn emit(mut value: serde_json::Value) {
             .or_insert_with(|| serde_json::Value::from(now_unix_ms()));
     }
     let _ = tx.try_send(value.to_string());
-}
-
-/// Emit a pre-formatted JSON line (e.g., from `FrameTrace::to_json_log()`). Non-blocking.
-pub fn emit_raw(json_line: &str) {
-    let Some(tx) = sink() else {
-        return;
-    };
-    let trimmed = json_line.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let _ = tx.try_send(trimmed.to_string());
 }

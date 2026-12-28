@@ -7,7 +7,6 @@ The implementation is in `anchor-desktop/src/anchorwayland/`:
 
 - `screencopy.rs` implements the Wayland backend.
 - `capture_backend.rs` defines the backend and frame types.
-- `wayland_plugin.rs` runs capture, encoding, and stream state.
 - `vaapi_encoder.rs` imports frames and encodes H.264.
 - `wayland_objects.rs` handles Wayland protocol state and buffer allocation.
 
@@ -23,10 +22,10 @@ Reusable DMA-BUF (normal path) or wl_shm buffer (fallback)
 VaapiEncoder
         │ H.264 access units
         ▼
-FrameBroadcaster → connected Android devices
+ANFR datagrams → QUIC session → receiving device
 ```
 
-When the Wayland plugin starts, it creates a `WaylandScreencopyBackend`. The backend
+The display stream worker uses a `WaylandScreencopyBackend`. The backend
 requires:
 
 - a Wayland session;
@@ -118,10 +117,9 @@ measure transport, phone decoding, or display latency.
 
 ## Stream and control behavior
 
-`wayland_plugin.rs` limits encoding to the configured FPS. It publishes complete H.264
-access units to `FrameBroadcaster`; the broadcaster handles delivery to connected
-devices. The capture loop also handles start, stop, output selection, keyframe requests,
-device resynchronization, and preview visibility.
+The worker in `anchor-desktop/src/platform/display_stream.rs` limits encoding to
+the configured FPS and sends H.264 access units as ANFR datagrams over QUIC.
+`anchor-core/src/display.rs` manages output selection and stream lifecycle.
 
 When a decoder needs recovery, a keyframe request marks the next frame as an IDR without
 recreating the encoder. The encoder is recreated when capture dimensions or the selected
@@ -155,4 +153,3 @@ sent in stream information.
 - [Networking](networking.md) — device connections and transport behavior.
 - [Protocol transport contract](../protocol/transport-contract.md) — SDK and wire-level
   protocol rules.
-- `anchor-desktop/src/anchorwayland/frame_trace.rs` — capture and encode timing traces.

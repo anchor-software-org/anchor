@@ -10,8 +10,6 @@ use gpui::{
 use super::icons;
 use super::theme::{self, spx as px};
 
-// ── Quiet, flat primitives (Taskias grammar, Anchor colors) ─────────────────
-
 /// Collapse newlines/tabs and truncate to at most `max_chars` Unicode scalar values
 /// with a trailing `…`, preventing arbitrarily long peer/media/clipboard text from
 /// expanding GPUI flex containers past the viewport width.

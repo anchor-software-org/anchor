@@ -1,7 +1,6 @@
 import Foundation
 import CryptoKit
 
-/// Persistent trust store — mirrors Android's TrustedStore.
 /// Stores paired device entries as JSON files in the app's Documents directory.
 class TrustedStore {
 

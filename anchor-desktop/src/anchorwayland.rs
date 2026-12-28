@@ -1,5 +1,4 @@
 pub mod capture_backend;
-pub mod frame_trace;
 pub mod input;
 pub mod screencopy;
 pub mod vaapi_encoder;

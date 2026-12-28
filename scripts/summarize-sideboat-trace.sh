@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Summarize one explicitly captured desktop log and one phone log. The script
-# never reads the global append-only anchor.log: callers must provide fresh
-# files created for a single experiment.
+# Summarize one desktop log and one phone log from the same Sideboat run.
 
 desktop_log="${1:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"
 phone_log="${2:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"

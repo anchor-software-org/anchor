@@ -1,4 +1,4 @@
-//! Measures Anchor's UDP frame fragmentation and reassembly protocol on a
+//! Measures the retired 12-byte UDP fragmentation format on a
 //! loopback connection. This is intentionally separate from capture and
 //! encoding: input consists of deterministic encoded-frame-sized byte buffers.
 
@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Keep these in lockstep with src/anchorapp/device/video_server.rs.
 const HEADER_SIZE: usize = 12;
 const SEND_PACKET_SIZE: usize = 1200;
 const SEND_PAYLOAD_SIZE: usize = SEND_PACKET_SIZE - HEADER_SIZE;

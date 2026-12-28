@@ -10,39 +10,7 @@ extension Color {
             blue: Double(hex & 0xFF) / 255.0
         )
     }
-
-    // Dynamic Anchor Nord Slate tokens backed by ThemeStore.shared
-    @MainActor static var anchorBg: Color { ThemeStore.shared.palette.bg }
-    @MainActor static var anchorSurface: Color { ThemeStore.shared.palette.surface }
-    @MainActor static var anchorBorder: Color { ThemeStore.shared.palette.border }
-    @MainActor static var anchorSurfaceHigh: Color { ThemeStore.shared.palette.surfaceHigh }
-    @MainActor static var anchorAccent: Color { ThemeStore.shared.palette.accent }
-    @MainActor static var anchorAccentHover: Color { ThemeStore.shared.palette.accentHover }
-    @MainActor static var anchorConnected: Color { ThemeStore.shared.palette.connected }
-    @MainActor static var anchorDanger: Color { ThemeStore.shared.palette.danger }
-    @MainActor static var anchorWarning: Color { ThemeStore.shared.palette.warning }
-    @MainActor static var anchorTextPrimary: Color { ThemeStore.shared.palette.textPrimary }
-    @MainActor static var anchorTextSecondary: Color { ThemeStore.shared.palette.textSecondary }
-    @MainActor static var anchorTextMuted: Color { ThemeStore.shared.palette.textMuted }
-    @MainActor static var anchorTextFaint: Color { ThemeStore.shared.palette.textFaint }
-
-    // Legacy static aliases mapped to Anchor Nord Slate defaults
-    static let anchorBlue40 = Color(hex: 0x5B9BEA)
-    static let deepOcean = Color(hex: 0x3B4252)
-    static let seaGreen40 = Color(hex: 0xA3BE8C)
-    static let coralRed40 = Color(hex: 0xBF616A)
-    static let charcoalBlack = Color(hex: 0x2E3440)
-    static let darkGray = Color(hex: 0x3B4252)
-    static let mediumGray = Color(hex: 0x9AA5B8)
-    static let offWhite = Color(hex: 0xECEFF4)
-    static let anchorGray = Color(hex: 0xD8DEE9)
-    static let anchorSea = Color(hex: 0x5B9BEA)
-    static let anchorGreen = Color(hex: 0xA3BE8C)
-    static let anchorRed = Color(hex: 0xBF616A)
-    static let anchorYellow = Color(hex: 0xEBCB8B)
 }
-
-// MARK: - Sharp 0pt Anchor UI Primitives (Taskias Nord Slate Grammar)
 
 /// Sharp 0pt container with flat surface fill and crisp 1pt border.
 /// Uses a 1pt `connected` green border when `isConnected == true` (no glowing dots).
