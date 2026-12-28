@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Summarize archived Sideboat logs with matching run markers.
-# files created for a single experiment.
+
+# Summarize one desktop log and one phone log from the same Sideboat run.
 
 desktop_log="${1:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"
 phone_log="${2:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"
