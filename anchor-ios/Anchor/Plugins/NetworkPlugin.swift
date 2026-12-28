@@ -1,9 +1,7 @@
 import Foundation
-import Network
 import Security
 import Combine
 import CryptoKit
-import QuartzCore
 import UIKit
 import AnchorSDK
 import SwiftProtobuf
@@ -190,17 +188,7 @@ private final class SideboatIngressDiagnostics {
     }
 }
 
-/// Dual-channel TCP client plugin — mirrors Android's NetworkPlugin / Rust's DeviceManager.
-///
-/// Port 5025: JSON control channel (bidirectional plugin messages)
-/// Port 5026: H264 video channel (desktop -> iOS)
-///
-/// Wire format on both channels: [4-byte LE length][payload]
-/// Transport: TLS with mutual certificate authentication.
 final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
-    private static let udpPacketGapWarnNs: UInt64 = 40_000_000
-    private static let udpStatsIntervalNs: UInt64 = 1_000_000_000
-
     let pluginId = "network"
 
     private let broker: MessageBroker
@@ -214,28 +202,8 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
     private var batteryPercent: UInt32 = 0
     private var batteryCharging = false
 
-    // JSON channel (port 5025)
-    private var jsonConnection: NWConnection?
-    // H264 channel (port 5026)
-    private var h264Connection: NWConnection?
-
     private var cancellables = Set<AnyCancellable>()
     private var isRunning = false
-    private var reassembler: UdpFrameReassembler?
-    private var udpConnectionReady = false
-    private var udpReadySent = false
-    private var lastUdpPacketRecvNs: UInt64 = 0
-    private var udpPacketsThisWindow: Int = 0
-    private var udpStatsWindowStartNs: UInt64 = 0
-
-    // Pairing response — ViewModel sends accept/reject via this continuation
-    private var pairingContinuation: CheckedContinuation<Bool, Never>?
-
-    // Captured during TLS verify block (NWConnection doesn't expose peer certs after handshake)
-    private var peerCertificateData: Data?
-
-    // Protocol v1 QUIC connection. The legacy fields below remain temporarily
-    // for feature-by-feature migration, but connect() no longer opens them.
     private var quicTransport: (any AnchorNetworkQuicTransport)?
     private var quicSession: AnchorSession?
     private var quicTask: Task<Void, Never>?
@@ -323,13 +291,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         isRunning = false
         cancellables.removeAll()
         closeAll()
-    }
-
-    // MARK: - Pairing response from ViewModel
-
-    func respondToPairing(accepted: Bool) {
-        pairingContinuation?.resume(returning: accepted)
-        pairingContinuation = nil
     }
 
     // MARK: - Connect
@@ -1180,352 +1141,42 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
             "-----END CERTIFICATE-----\n"
     }
 
-    // Retained only while feature messages are moved to typed capability
-    // records. No production call site opens this legacy transport anymore.
-    private func connectLegacy(ip: String, port: Int = 5025) {
-        guard jsonConnection == nil else { return }
-        udpConnectionReady = false
-        udpReadySent = false
-
-        broker.send(AnchorEvent(
-            target: .gui,
-            message: .json(#"{"type":"connection_status","status":"connecting","host":"\#(ip)","port":\#(port)}"#)
-        ))
-
-        let tlsParams = createTLSParameters()
-
-        // JSON channel
-        let jsonEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(ip),
-            port: NWEndpoint.Port(integerLiteral: UInt16(port))
-        )
-        let jsonConn = NWConnection(to: jsonEndpoint, using: tlsParams)
-        self.jsonConnection = jsonConn
-
-        jsonConn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            switch state {
-            case .ready:
-                Task { await self.onJsonReady(ip: ip, port: port) }
-            case .failed(let err):
-                self.broker.send(AnchorEvent(
-                    target: .gui,
-                    message: .json(#"{"type":"connection_status","status":"disconnected","error":"\#(err.localizedDescription)"}"#)
-                ))
-                self.closeAll()
-            case .cancelled:
-                break
-            default:
-                break
-            }
-        }
-        jsonConn.start(queue: DispatchQueue(label: "anchor.json"))
-
-        // H264 channel — UDP (no TLS, direct datagram)
-        let h264Endpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(ip),
-            port: NWEndpoint.Port(integerLiteral: UInt16(port + 1))
-        )
-        let udpParams = NWParameters.udp
-        udpParams.requiredLocalEndpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host("0.0.0.0"),
-            port: NWEndpoint.Port(integerLiteral: UInt16(port + 1))
-        )
-        let h264Conn = NWConnection(to: h264Endpoint, using: udpParams)
-        self.h264Connection = h264Conn
-
-        h264Conn.stateUpdateHandler = { [weak self] state in
-            if case .ready = state {
-                NSLog("[anchor] H264 UDP: connection ready")
-                self?.udpConnectionReady = true
-                self?.sendUdpVideoReadyIfPossible(port: port + 1)
-                self?.readUdpH264Loop()
-            }
-        }
-        h264Conn.start(queue: DispatchQueue(label: "anchor.h264"))
-    }
-
-    // MARK: - JSON channel ready — identity exchange + pairing
-
-    private func onJsonReady(ip: String, port: Int) async {
-        guard let conn = jsonConnection else { return }
-
-        // Build identity packet (matches Android exactly)
-        let identityJson: [String: Any] = [
-            "type": "identity",
-            "device_id": deviceId,
-            "device_name": deviceName,
-            "device_type": "ios",
-            "capabilities": ["sms", "video", "clipboard"],
-            "protocol_version": 1,
-            "video_transport": "udp"
-        ]
-
-        guard let identityData = try? JSONSerialization.data(withJSONObject: identityJson) else { return }
-
-        // Send identity
-        writeLengthPrefixed(conn, data: identityData)
-        NSLog("[anchor] Sent identity: \(deviceName) (\(deviceId))")
-
-        // Read desktop identity
-        guard let desktopData = await readLengthPrefixedAsync(conn),
-              let desktopJson = try? JSONSerialization.jsonObject(with: desktopData) as? [String: Any] else {
-            NSLog("[anchor] Failed to read desktop identity")
-            closeAll()
-            return
-        }
-
-        let desktopId = desktopJson["device_id"] as? String ?? "unknown"
-        let desktopName = desktopJson["device_name"] as? String ?? "unknown"
-        NSLog("[anchor] Desktop identity: \(desktopName) (\(desktopId))")
-
-        // Pairing check
-        if trustedStore.isTrusted(desktopId) {
-            NSLog("[anchor] Auto-connected to trusted desktop: \(desktopName)")
-            trustedStore.updateLastSeen(desktopId)
-        } else {
-            // Compute fingerprint from desktop's TLS peer certificate
-            let fingerprint = extractPeerFingerprint(conn) ?? "N/A"
-            NSLog("[anchor] Unknown desktop, requesting pairing (fp: \(fingerprint))")
-
-            // Send pairing request to UI
-            broker.send(AnchorEvent(
-                target: .gui,
-                message: .json(#"{"type":"pairing_request","device_id":"\#(desktopId)","device_name":"\#(desktopName)","device_type":"desktop","fingerprint":"\#(fingerprint)"}"#)
-            ))
-
-            // Wait for user response (60s timeout)
-            let accepted: Bool = await withCheckedContinuation { continuation in
-                self.pairingContinuation = continuation
-
-                // Timeout after 60 seconds
-                DispatchQueue.global().asyncAfter(deadline: .now() + 60) { @Sendable [weak self] in
-                    self?.pairingContinuation?.resume(returning: false)
-                    self?.pairingContinuation = nil
-                }
-            }
-
-            if !accepted {
-                NSLog("[anchor] Pairing rejected for \(desktopName)")
-                disconnect()
-                return
-            }
-
-            // Extract PEM from peer cert
-            let certPem = extractPeerCertPEM(conn) ?? ""
-            trustedStore.addDevice(desktopId, name: desktopName, certificatePem: certPem)
-            NSLog("[anchor] Paired with desktop: \(desktopName) (\(desktopId))")
-        }
-
-        // Notify connected
-        broker.send(AnchorEvent(
-            target: .gui,
-            message: .json(#"{"type":"connection_status","status":"connected","host":"\#(ip)","port":\#(port)}"#)
-        ))
-
-        sendUdpVideoReadyIfPossible(port: port + 1)
-
-        // Start JSON read loop
-        readJsonLoop()
-
-        // Start periodic latency ping
-        startLatencyPing()
-    }
-
-    // MARK: - Read loops
-
-    private func readJsonLoop() {
-        guard let conn = jsonConnection else { return }
-
-        readLengthPrefixed(conn) { [weak self] data in
-            guard let self = self, let data = data else {
-                self?.broker.send(AnchorEvent(
-                    target: .gui,
-                    message: .json(#"{"type":"connection_status","status":"disconnected","reason":"closed_by_desktop"}"#)
-                ))
-                self?.closeAll()
-                return
-            }
-
-            if let text = String(data: data, encoding: .utf8) {
-                self.routeIncomingMessage(text)
-            }
-
-            // Continue reading
-            self.readJsonLoop()
-        }
-    }
-
-    private func sendUdpVideoReadyIfPossible(port: Int) {
-        guard udpConnectionReady else {
-            NSLog("[anchor] H264 UDP: deferring udp_video_ready until UDP is ready")
-            return
-        }
-        guard !udpReadySent else { return }
-        guard let conn = jsonConnection, conn.state == .ready else {
-            NSLog("[anchor] H264 UDP: deferring udp_video_ready until JSON is ready")
-            return
-        }
-        let readyMsg = "{\"type\":\"udp_video_ready\",\"port\":\(port)}"
-        udpReadySent = true
-        writeLengthPrefixed(conn, data: Data(readyMsg.utf8))
-        NSLog("[anchor] H264 UDP: sent udp_video_ready (port \(port))")
-    }
-
-    private func readUdpH264Loop() {
-        guard let conn = h264Connection else { return }
-        lastUdpPacketRecvNs = 0
-        udpPacketsThisWindow = 0
-        udpStatsWindowStartNs = 0
-
-        let ra = UdpFrameReassembler(
-            onFrameComplete: { [weak self] frameId, data in
-                self?.videoPlugin.feedFrame(data, frameId: frameId)
-            },
-            onFrameLost: { [weak self] in
-                NSLog("[anchor] [udp] Frame loss detected, requesting keyframe")
-                self?.broker.send(AnchorEvent(
-                    target: .device,
-                    message: .json("{\"plugin_id\":\"wayland\",\"command\":\"request_keyframe\"}")
-                ))
-            }
-        )
-        self.reassembler = ra
-
-        readNextDatagram(conn, reassembler: ra)
-    }
-
-    private func readNextDatagram(_ conn: NWConnection, reassembler: UdpFrameReassembler) {
-        conn.receiveMessage { [weak self] data, _, _, error in
-            guard let self = self, let data = data, error == nil else {
-                NSLog("[anchor] H264 UDP channel closed: \(error?.localizedDescription ?? "nil")")
-                return
-            }
-            let nowNs = DispatchTime.now().uptimeNanoseconds
-            if self.lastUdpPacketRecvNs != 0 {
-                let gapNs = nowNs - self.lastUdpPacketRecvNs
-                if gapNs >= Self.udpPacketGapWarnNs {
-                    NSLog(
-                        "[anchor] [udp] packet_gap_ms=%.1f len=%d %@",
-                        Double(gapNs) / 1_000_000.0,
-                        data.count,
-                        reassembler.stats()
-                    )
-                }
-            }
-            self.lastUdpPacketRecvNs = nowNs
-
-            if self.udpStatsWindowStartNs == 0 {
-                self.udpStatsWindowStartNs = nowNs
-            }
-            self.udpPacketsThisWindow += 1
-            if nowNs - self.udpStatsWindowStartNs >= Self.udpStatsIntervalNs {
-                NSLog(
-                    "[anchor] [udp] packets_per_s=%d %@",
-                    self.udpPacketsThisWindow,
-                    reassembler.stats()
-                )
-                self.udpPacketsThisWindow = 0
-                self.udpStatsWindowStartNs = nowNs
-            }
-            reassembler.onPacket(data)
-            self.readNextDatagram(conn, reassembler: reassembler)
-        }
-    }
-
-    // MARK: - Message routing (incoming JSON)
-
-    private func routeIncomingMessage(_ text: String) {
-        guard let data = text.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            broker.send(AnchorEvent(target: .gui, message: .generic("Parse error: \(text)")))
-            return
-        }
-
-        let msgType = json["type"] as? String
-        let pluginId = json["plugin_id"] as? String
-
-        if msgType == "pong" {
-            // Latency measurement response
-            if let sentAt = json["sent_at"] as? Double {
-                let now = CACurrentMediaTime() * 1000
-                let rtt = now - sentAt
-                // Ignore pongs from the desktop's own pings (wrong clock domain)
-                guard rtt >= 0 && rtt < 30000 else { return }
-                NSLog("[anchor] Network RTT: %.1fms", rtt)
-                DispatchQueue.main.async {
-                    self.broker.send(AnchorEvent(target: .gui, message: .json(
-                        "{\"type\":\"latency_update\",\"rtt_ms\":\(rtt)}"
-                    )))
-                }
-            }
-            return
-        } else if msgType == "stream_info" {
-            videoPlugin.handleStreamInfo(text)
-        } else if let pluginId = pluginId {
-            broker.send(AnchorEvent(target: .service(pluginId), message: .json(text)))
-        } else {
-            broker.send(AnchorEvent(target: .gui, message: .json(text)))
-        }
-    }
-
     // MARK: - Outbound (Device target -> desktop)
 
     private func handleOutbound(_ event: AnchorEvent) {
-        if quicConnected, case .files(.send(let url)) = event.message {
+        guard quicConnected else { return }
+        if case .files(.send(let url)) = event.message {
             v1OutboundQueue.enqueue { [weak self] in
                 await self?.sendV1File(url)
             }
             return
         }
-        if quicConnected, case .media(.command(let command)) = event.message {
+        if case .media(.command(let command)) = event.message {
             v1OutboundQueue.enqueue { [weak self] in
                 do { try await self?.sendV1Media(command) }
                 catch { NSLog("[anchor] v1 media send failed: \(error)") }
             }
             return
         }
-        if quicConnected, case .clipboard(let message) = event.message {
+        if case .clipboard(let message) = event.message {
             v1OutboundQueue.enqueue { [weak self] in
                 do { try await self?.sendV1Clipboard(message) }
                 catch { NSLog("[anchor] v1 clipboard send failed: \(error)") }
             }
             return
         }
-        if quicConnected, case .commands(let message) = event.message {
+        if case .commands(let message) = event.message {
             v1OutboundQueue.enqueue { [weak self] in
                 do { try await self?.sendV1Command(message) }
                 catch { NSLog("[anchor] v1 command send failed: \(error)") }
             }
             return
         }
-        if quicConnected, case .json(let payload) = event.message {
+        if case .json(let payload) = event.message {
             v1OutboundQueue.enqueue { [weak self] in
                 do { try await self?.sendV1Payload(payload) }
                 catch { NSLog("[anchor] v1 feature send failed: \(error)") }
             }
-            return
-        }
-        guard let conn = jsonConnection else { return }
-        switch event.message {
-        case .json(let payload):
-            writeLengthPrefixed(conn, data: Data(payload.utf8))
-        case .generic(let text):
-            writeLengthPrefixed(conn, data: Data(text.utf8))
-        case .binary:
-            break
-        case .clipboard:
-            // Typed clipboard records are Protocol v1-only.
-            break
-        case .media:
-            break
-        case .notification:
-            // Desktop → iPad only. Notification records are never sent upstream.
-            break
-        case .commands:
-            break
-        case .files:
-            break
         }
     }
 
@@ -1906,27 +1557,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
 
     // MARK: - Latency measurement
 
-    private var pingTimer: DispatchSourceTimer?
-
-    private func startLatencyPing() {
-        pingTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
-        timer.schedule(deadline: .now() + 1, repeating: 2.0)
-        timer.setEventHandler { [weak self] in
-            guard let self = self, let conn = self.jsonConnection else { return }
-            let now = CACurrentMediaTime() * 1000 // ms
-            let ping = "{\"type\":\"ping\",\"sent_at\":\(now)}"
-            self.writeLengthPrefixed(conn, data: Data(ping.utf8))
-        }
-        timer.resume()
-        pingTimer = timer
-    }
-
-    private func stopLatencyPing() {
-        pingTimer?.cancel()
-        pingTimer = nil
-    }
-
     private func startV1Latency(session: AnchorSession) {
         v1LatencyTask?.cancel()
         v1LatencyTask = Task { [weak self] in
@@ -1978,7 +1608,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
     // MARK: - Disconnect
 
     func disconnect() {
-        stopLatencyPing()
         closeAll()
         broker.send(AnchorEvent(
             target: .gui,
@@ -2007,7 +1636,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
                 target: .service("files"), message: .files(.availability(false))
             ))
         }
-        stopLatencyPing()
         stopV1Latency()
         v1OutboundQueue.cancelPending()
         quicConnected = false
@@ -2028,110 +1656,6 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         nextRequestId = 1
         nextCapabilitySessionId = 1
         nextDatagramFlowId = 1
-        udpConnectionReady = false
-        udpReadySent = false
-        jsonConnection?.cancel()
-        jsonConnection = nil
-        h264Connection?.cancel()
-        h264Connection = nil
-    }
-
-    // MARK: - Wire protocol: [4-byte LE length][payload]
-
-    private func writeLengthPrefixed(_ connection: NWConnection, data: Data) {
-        var length = UInt32(data.count).littleEndian
-        var header = Data(bytes: &length, count: 4)
-        header.append(data)
-        connection.send(content: header, completion: .contentProcessed { error in
-            if let error = error {
-                NSLog("[anchor] Write error: \(error)")
-            }
-        })
-    }
-
-    private func readLengthPrefixed(_ connection: NWConnection, completion: @escaping (Data?) -> Void) {
-        // Read 4-byte header
-        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { headerData, _, _, error in
-            guard let headerData = headerData, headerData.count == 4, error == nil else {
-                completion(nil)
-                return
-            }
-
-            let length = headerData.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian }
-            guard length > 0, length < 16_000_000 else {
-                completion(nil)
-                return
-            }
-
-            // Read payload
-            self.readExact(connection, remaining: Int(length), accumulated: Data()) { payload in
-                completion(payload)
-            }
-        }
-    }
-
-    /// Read exactly `remaining` bytes, accumulating partial reads.
-    private func readExact(_ connection: NWConnection, remaining: Int, accumulated: Data, completion: @escaping (Data?) -> Void) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, _, error in
-            guard let data = data, error == nil else {
-                completion(nil)
-                return
-            }
-            var acc = accumulated
-            acc.append(data)
-            let left = remaining - data.count
-            if left <= 0 {
-                completion(acc)
-            } else {
-                self.readExact(connection, remaining: left, accumulated: acc, completion: completion)
-            }
-        }
-    }
-
-    /// Async wrapper for readLengthPrefixed
-    private func readLengthPrefixedAsync(_ connection: NWConnection) async -> Data? {
-        await withCheckedContinuation { continuation in
-            readLengthPrefixed(connection) { data in
-                continuation.resume(returning: data)
-            }
-        }
-    }
-
-    // MARK: - TLS
-
-    private func createTLSParameters() -> NWParameters {
-        let tlsOptions = NWProtocolTLS.Options()
-        let secOptions = tlsOptions.securityProtocolOptions
-
-        // Set our client identity
-        if let identity = ensureIdentity() {
-            if let secIdentity = sec_identity_create(identity) {
-                sec_protocol_options_set_local_identity(secOptions, secIdentity)
-            }
-        }
-
-        // Trust all server certs (pairing handles verification)
-        // Capture peer certificate during handshake for fingerprint/PEM extraction
-        sec_protocol_options_set_verify_block(secOptions, { [weak self] _, trust, completionHandler in
-            let peerTrust = sec_trust_copy_ref(trust).takeRetainedValue()
-            if let certs = SecTrustCopyCertificateChain(peerTrust) as? [SecCertificate],
-               let cert = certs.first {
-                self?.peerCertificateData = SecCertificateCopyData(cert) as Data
-            }
-            completionHandler(true)
-        }, DispatchQueue.global())
-
-        // Set min TLS version
-        sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
-
-        // Low-latency TCP options
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true           // disable Nagle's algorithm
-        tcpOptions.enableFastOpen = true    // TCP Fast Open for reconnects
-
-        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-
-        return params
     }
 
     // MARK: - Identity (Keychain)
@@ -2513,18 +2037,5 @@ final class NetworkPlugin: Plugin, ObservableObject, @unchecked Sendable {
         }
 
         return derSequence(algId + derBitString(pubKeyBits))
-    }
-
-    // MARK: - Peer certificate extraction (uses data captured in TLS verify block)
-
-    private func extractPeerFingerprint(_ connection: NWConnection) -> String? {
-        guard let der = peerCertificateData else { return nil }
-        return TrustedStore.fingerprint(der)
-    }
-
-    private func extractPeerCertPEM(_ connection: NWConnection) -> String? {
-        guard let der = peerCertificateData else { return nil }
-        let base64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
-        return "-----BEGIN CERTIFICATE-----\n\(base64)\n-----END CERTIFICATE-----"
     }
 }

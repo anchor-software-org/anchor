@@ -1,20 +1,5 @@
 import Foundation
 
-/// Pairing state machine — mirrors Android's PairingState sealed class.
-enum PairingState {
-    case idle
-    case requested(
-        deviceId: String,
-        deviceName: String,
-        deviceType: String,
-        fingerprint: String,
-        certificatePem: String
-    )
-    case accepted
-    case rejected
-}
-
-/// Display model for paired devices — mirrors Android's PairedDeviceDisplay.
 struct PairedDeviceDisplay: Identifiable {
     let deviceId: String
     let deviceName: String

@@ -5,8 +5,6 @@ import CryptoKit
 import ImageIO
 import AnchorSDK
 
-/// Clipboard sync plugin — mirrors Rust's ClipboardPlugin.
-///
 /// Watches UIPasteboard for changes and sends them to the desktop.
 /// Receives clipboard content from the desktop and applies it locally.
 final class ClipboardPlugin: Plugin, ObservableObject {
