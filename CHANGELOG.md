@@ -8,6 +8,8 @@
   of the screen, including in extensions and with large text.
 - Every screen can be chosen on the phone, even if their names are long.
 - Camera and notification access can be allowed with the phone held sideways.
+- The AppImage only adds Anchor to the app menu when its window is opened, and the
+  entry now matches the window, so the right icon shows.
 
 ## 2.2.0 — 2026-12-28
 

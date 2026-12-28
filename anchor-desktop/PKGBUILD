@@ -26,13 +26,13 @@ package() {
 
 	# Create .desktop file for application launchers
 	install -dm755 "$pkgdir/usr/share/applications"
-	cat > "$pkgdir/usr/share/applications/com.anchor.desktop.desktop" <<'EOF'
+	cat > "$pkgdir/usr/share/applications/io.anchor.desktop.desktop" <<'EOF'
 [Desktop Entry]
 Name=Anchor
 Comment=Wayland monitor extension and other functionality
 Exec=anchor-desktop
 Icon=anchor-desktop
-StartupWMClass=com.anchor.desktop
+StartupWMClass=io.anchor.desktop
 Terminal=false
 Type=Application
 Categories=Utility;

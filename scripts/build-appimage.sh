@@ -182,7 +182,7 @@ Name=Anchor
 Comment=Phone companion - screen mirroring, SMS, notifications, media control
 Exec=anchor
 Icon=anchor
-StartupWMClass=com.anchor.desktop
+StartupWMClass=io.anchor.desktop
 Categories=Utility;
 Terminal=false
 EOF
@@ -212,16 +212,35 @@ set -euo pipefail
 APPDIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 
 # AppImages are normally launched directly from a file, so GNOME never sees
-# the embedded desktop entry. Register it in the user's XDG directories on
-# first launch so the Wayland app ID can be matched to Anchor's icon.
-if [[ -n "${APPIMAGE:-}" ]]; then
-    XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-    DESKTOP_DIR="$XDG_DATA_HOME/applications"
-    ICON_DIR="$XDG_DATA_HOME/icons/hicolor/256x256/apps"
-    mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
-    awk -v appimage="$APPIMAGE" '$0 == "Exec=anchor" { print "Exec=\"" appimage "\""; next } { print }' \
-        "$APPDIR/usr/share/applications/anchor.desktop" > "$DESKTOP_DIR/com.anchor.desktop.desktop"
-    cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/anchor.png" "$ICON_DIR/anchor.png"
+# the embedded desktop entry. Add it to the user's app menu so the Wayland app
+# ID can be matched to Anchor's icon. Entries without our marker are left alone.
+add_to_app_menu() {
+    local data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    local source="$APPDIR/usr/share/applications/anchor.desktop"
+    local icon="icons/hicolor/256x256/apps/anchor.png"
+    local entry="$data/applications/io.anchor.desktop.desktop"
+    local old_entry="$data/applications/com.anchor.desktop.desktop"
+    local marker="X-Anchor-AppImage=true"
+
+    # Up to 2.2.0 the entry had the wrong app ID. Remove it if it's unchanged.
+    if [[ -f "$old_entry" ]] && cmp -s \
+        <(sed '/^Exec=/d; s/^StartupWMClass=.*/StartupWMClass=com.anchor.desktop/' "$source") \
+        <(sed '/^Exec=/d' "$old_entry"); then
+        rm -f "$old_entry"
+    fi
+
+    if [[ -e "$entry" ]] && ! grep -qxF "$marker" "$entry"; then
+        return
+    fi
+    mkdir -p "$data/applications" "$data/${icon%/*}" &&
+        cp "$APPDIR/usr/share/$icon" "$data/$icon" &&
+        awk -v appimage="$APPIMAGE" -v marker="$marker" \
+            '$0 == "Exec=anchor" { print "Exec=\"" appimage "\""; next } { print } END { print marker }' \
+            "$source" > "$entry"
+}
+# With arguments, Anchor runs a command instead of opening its window.
+if [[ -n "${APPIMAGE:-}" && $# -eq 0 ]]; then
+    add_to_app_menu || echo "[anchor] warning: couldn't add Anchor to the app menu" >&2
 fi
 
 export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
