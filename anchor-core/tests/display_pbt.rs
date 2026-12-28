@@ -6,17 +6,21 @@
 //! `PhoneRequestKeyframe`, `DesktopExtend`, `DesktopStopAll`), the phone's
 //! observed `ScreenStatus` wire state ALWAYS matches the desktop's true
 //! streaming state, and virtual outputs are never leaked.
+//!
+//! After every transition that streams, real frames are also sent over the
+//! connection, to check the phone would show them.
 
 use std::time::Duration;
 
 use anchor_core::{
     AnchorCore, CoreConfig, DisplayMode, DisplayStreamEvent, EnvironmentCapabilities,
-    OutputBackend, OutputId, OutputInfo,
+    FrameNumbers, OutputBackend, OutputId, OutputInfo,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
-    PeerEvent, PeerId, PeersHandle, SHA256_BYTES, SessionEvent, SessionIdentity, TrustedPeer,
-    screen, v2,
+    PeerEvent, PeerId, PeersHandle, SHA256_BYTES, Session, SessionEvent, SessionIdentity,
+    TrustedPeer, screen, v2,
+    video_frame::{FLAG_KEYFRAME, FRAME_KIND_SCREEN, FrameHeader, fragment_frame_with_parity},
 };
 use prost::Message as _;
 use proptest::prelude::*;
@@ -88,7 +92,11 @@ enum DisplayOp {
     PhoneSelectOutput(usize),
     PhoneRequestKeyframe,
     DesktopExtend,
+    DesktopMirror(usize),
+    /// "Stream" on a virtual display that isn't streaming.
+    DesktopStreamVirtual,
     DesktopStopAll,
+    DesktopRemoveVirtual,
 }
 
 fn arb_display_op() -> impl Strategy<Value = DisplayOp> {
@@ -98,8 +106,96 @@ fn arb_display_op() -> impl Strategy<Value = DisplayOp> {
         2 => (0usize..2).prop_map(DisplayOp::PhoneSelectOutput),
         2 => Just(DisplayOp::PhoneRequestKeyframe),
         2 => Just(DisplayOp::DesktopExtend),
+        2 => (0usize..2).prop_map(DisplayOp::DesktopMirror),
+        2 => Just(DisplayOp::DesktopStreamVirtual),
         2 => Just(DisplayOp::DesktopStopAll),
+        1 => Just(DisplayOp::DesktopRemoveVirtual),
     ]
+}
+
+const OUTPUTS: [&str; 2] = ["HDMI-A-1", "DP-1"];
+
+/// The phone's side of a screen flow. Like the Android and iOS apps, it drops
+/// any frame numbered at or below the last one it showed.
+struct PhoneScreen {
+    session: Session,
+    capability_id: u64,
+    flow_id: u64,
+    last_shown: u64,
+    stream: Option<FrameNumbers>,
+}
+
+impl PhoneScreen {
+    /// Send frames as the capture worker does and check that the phone shows
+    /// them all, and that they come from `expected_output`.
+    async fn expect_picture(&mut self, start: DisplayStreamEvent, expected_output: &str) {
+        let DisplayStreamEvent::Start {
+            output_name,
+            session,
+            cap_session_id,
+            flow_id,
+            frames,
+            ..
+        } = start
+        else {
+            panic!("not a stream start");
+        };
+        assert_eq!(output_name, expected_output);
+        if let Some(old) = self.stream.replace(frames.clone()) {
+            assert_eq!(old.next_frame(), None, "the old stream must stop sending");
+        }
+        for frame in 0..3 {
+            let flags = if frame == 0 { FLAG_KEYFRAME } else { 0 };
+            let number = frames.next_frame().expect("the new stream can send");
+            let packets = fragment_frame_with_parity(
+                FRAME_KIND_SCREEN,
+                flags,
+                cap_session_id,
+                flow_id,
+                number,
+                frame,
+                1,
+                output_name.as_bytes(),
+            )
+            .unwrap();
+            session.send_datagrams(&packets).unwrap();
+        }
+        for _ in 0..3 {
+            let picture = tokio::time::timeout(Duration::from_secs(2), self.next_picture())
+                .await
+                .unwrap_or_else(|_| panic!("the phone is frozen after switching to {expected_output}"));
+            assert_eq!(picture, expected_output.as_bytes());
+        }
+    }
+
+    async fn next_picture(&mut self) -> Vec<u8> {
+        loop {
+            let datagram = self.session.recv_datagram_for_flow(self.flow_id).await.unwrap();
+            let (header, payload) = FrameHeader::decode(&datagram).unwrap();
+            if header.kind != FRAME_KIND_SCREEN || header.sequence <= self.last_shown {
+                continue;
+            }
+            assert_eq!(header.capability_session_id, self.capability_id);
+            self.last_shown = header.sequence;
+            return payload.to_vec();
+        }
+    }
+}
+
+/// The next stream start, skipping any stops before it.
+async fn next_start(
+    events: &mut tokio::sync::broadcast::Receiver<DisplayStreamEvent>,
+) -> DisplayStreamEvent {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event, DisplayStreamEvent::Start { .. }) {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("the desktop must start a stream")
 }
 
 fn make_identity(byte: u8) -> (EndpointIdentity, [u8; SHA256_BYTES], [u8; NODE_ID_BYTES]) {
@@ -277,6 +373,15 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
 
     let mut phone_state = v2::capabilities::screen::ScreenState::Stopped;
     let mut model_streaming = false;
+    // The output the phone picked, used when it starts a stream itself.
+    let mut selected = OUTPUTS[0].to_string();
+    let mut phone_screen = PhoneScreen {
+        session: phone_session.clone(),
+        capability_id: cap_id,
+        flow_id,
+        last_shown: 0,
+        stream: None,
+    };
 
     for op in ops {
         match op {
@@ -291,20 +396,8 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
                     .send_record(cap_id, screen::START_TYPE_URL, bytes)
                     .await
                     .unwrap();
-                let ev = tokio::time::timeout(Duration::from_secs(2), async {
-                    loop {
-                        if let Ok(DisplayStreamEvent::Start {
-                            peer, output_name, ..
-                        }) = stream_events.recv().await
-                            && peer == p_id
-                        {
-                            return output_name;
-                        }
-                    }
-                })
-                .await
-                .expect("PhoneStart must always emit DisplayStreamEvent::Start");
-                assert!(!ev.is_empty());
+                let start = next_start(&mut stream_events).await;
+                phone_screen.expect_picture(start, &selected).await;
                 phone_state = await_phone_status(
                     &mut phone_events,
                     v2::capabilities::screen::ScreenState::Streaming,
@@ -348,22 +441,10 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
                     .send_record(cap_id, screen::SELECT_OUTPUT_TYPE_URL, bytes)
                     .await
                     .unwrap();
+                selected = OUTPUTS[idx].to_string();
                 if model_streaming {
-                    let expected = if idx == 0 { "HDMI-A-1" } else { "DP-1" };
-                    let out = tokio::time::timeout(Duration::from_secs(2), async {
-                        loop {
-                            if let Ok(DisplayStreamEvent::Start {
-                                peer, output_name, ..
-                            }) = stream_events.recv().await
-                                && peer == p_id
-                            {
-                                return output_name;
-                            }
-                        }
-                    })
-                    .await
-                    .expect("PhoneSelectOutput while streaming must retarget stream");
-                    assert_eq!(out, expected);
+                    let start = next_start(&mut stream_events).await;
+                    phone_screen.expect_picture(start, OUTPUTS[idx]).await;
                     phone_state = await_phone_status(
                         &mut phone_events,
                         v2::capabilities::screen::ScreenState::Streaming,
@@ -405,20 +486,17 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
                     )
                     .await
                     .expect("DesktopExtend must succeed while connected");
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    loop {
-                        if let Ok(DisplayStreamEvent::Start {
-                            peer, output_name, ..
-                        }) = stream_events.recv().await
-                            && peer == p_id
-                            && output_name.starts_with("HEADLESS-")
-                        {
-                            return;
-                        }
-                    }
-                })
-                .await
-                .expect("DesktopExtend must start streaming on virtual HEADLESS output");
+                let virtual_output = desktop
+                    .display
+                    .state()
+                    .sessions
+                    .iter()
+                    .find(|s| s.peer == p_id)
+                    .map(|s| s.output.0.clone())
+                    .unwrap();
+                assert!(virtual_output.starts_with("HEADLESS-"));
+                let start = next_start(&mut stream_events).await;
+                phone_screen.expect_picture(start, &virtual_output).await;
                 phone_state = await_phone_status(
                     &mut phone_events,
                     v2::capabilities::screen::ScreenState::Streaming,
@@ -426,7 +504,66 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
                 .await;
                 model_streaming = true;
             }
+            DisplayOp::DesktopMirror(idx) => {
+                let output = OutputId(OUTPUTS[idx].into());
+                desktop
+                    .display
+                    .start_session(p_id, DisplayMode::Mirror { output })
+                    .await
+                    .unwrap();
+                let start = next_start(&mut stream_events).await;
+                phone_screen.expect_picture(start, OUTPUTS[idx]).await;
+                phone_state = await_phone_status(
+                    &mut phone_events,
+                    v2::capabilities::screen::ScreenState::Streaming,
+                )
+                .await;
+                model_streaming = true;
+            }
+            DisplayOp::DesktopStreamVirtual => {
+                let state = desktop.display.state();
+                let idle = state
+                    .outputs
+                    .iter()
+                    .find(|o| o.is_virtual && state.sessions.iter().all(|s| s.output != o.id));
+                if let Some(output) = idle {
+                    let mode = DisplayMode::Mirror {
+                        output: output.id.clone(),
+                    };
+                    desktop.display.start_session(p_id, mode).await.unwrap();
+                    let start = next_start(&mut stream_events).await;
+                    phone_screen.expect_picture(start, &output.name).await;
+                    phone_state = await_phone_status(
+                        &mut phone_events,
+                        v2::capabilities::screen::ScreenState::Streaming,
+                    )
+                    .await;
+                    model_streaming = true;
+                }
+            }
+            DisplayOp::DesktopRemoveVirtual => {
+                let state = desktop.display.state();
+                if let Some(output) = state.outputs.iter().find(|o| o.is_virtual) {
+                    let was_live = state.sessions.iter().any(|s| s.output == output.id);
+                    desktop
+                        .display
+                        .remove_virtual_output(output.id.clone())
+                        .await
+                        .unwrap();
+                    if was_live {
+                        phone_state = await_phone_status(
+                            &mut phone_events,
+                            v2::capabilities::screen::ScreenState::Stopped,
+                        )
+                        .await;
+                        model_streaming = false;
+                    }
+                }
+                let state = desktop.display.state();
+                assert!(state.outputs.iter().all(|o| !o.is_virtual));
+            }
             DisplayOp::DesktopStopAll => {
+                let outputs = desktop.display.state().outputs;
                 let ids: Vec<_> = desktop
                     .display
                     .state()
@@ -442,6 +579,11 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
                     )
                     .await;
                 }
+                assert_eq!(
+                    desktop.display.state().outputs,
+                    outputs,
+                    "stopping a stream must keep its display"
+                );
                 if desktop.display.state().remote_screen_starts.is_empty() {
                     model_streaming = false;
                 }
@@ -458,9 +600,14 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
             phone_state, expected_phone_state,
             "phone streaming state diverged from PC state"
         );
+        let outputs = desktop.display.state().outputs;
+        assert!(
+            outputs.iter().filter(|o| o.is_virtual).count() <= 1,
+            "one phone must never pile up virtual outputs"
+        );
     }
 
-    // Final cleanup: PhoneStop must leave zero active sessions and zero virtual outputs.
+    // Final cleanup: PhoneStop must leave no sessions, and Remove no virtual outputs.
     let stop_bytes = v2::capabilities::screen::ScreenStop {}.encode_to_vec();
     phone_session
         .send_record(cap_id, screen::STOP_TYPE_URL, stop_bytes)
@@ -471,12 +618,17 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
         v2::capabilities::screen::ScreenState::Stopped,
     )
     .await;
+    for output in desktop.display.state().outputs {
+        if output.is_virtual {
+            desktop.display.remove_virtual_output(output.id).await.unwrap();
+        }
+    }
     let final_state = desktop.display.state();
     assert!(final_state.sessions.is_empty());
     assert!(final_state.remote_screen_starts.is_empty());
     assert!(
         final_state.outputs.iter().all(|o| !o.is_virtual),
-        "all virtual outputs created by Extend must be unplugged after stop"
+        "all virtual outputs must be unplugged after Remove"
     );
 
     phone.shutdown().await;
@@ -496,5 +648,37 @@ proptest! {
             .build()
             .unwrap();
         rt.block_on(run_display_sequence(ops));
+    }
+}
+
+/// The ways a person switches or restarts a stream without reconnecting.
+mod keeps_showing_the_picture {
+    use super::{DisplayOp::*, run_display_sequence};
+
+    macro_rules! paths {
+        ($($name:ident: $($op:expr),+;)+) => {$(
+            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $name() {
+                run_display_sequence(vec![$($op),+]).await;
+            }
+        )+};
+    }
+
+    paths! {
+        mirror_then_extend: DesktopMirror(0), DesktopExtend;
+        extend_then_mirror: DesktopExtend, DesktopMirror(0);
+        extend_twice: DesktopExtend, DesktopExtend;
+        mirror_one_screen_then_another: DesktopMirror(0), DesktopMirror(1);
+        extend_stop_extend: DesktopExtend, DesktopStopAll, DesktopExtend;
+        extend_stop_stream: DesktopExtend, DesktopStopAll, DesktopStreamVirtual;
+        extend_remove_extend: DesktopExtend, DesktopRemoveVirtual, DesktopExtend;
+        extend_stop_remove_mirror: DesktopExtend, DesktopStopAll, DesktopRemoveVirtual, DesktopMirror(0);
+        mirror_stop_mirror: DesktopMirror(0), DesktopStopAll, DesktopMirror(0);
+        phone_starts_then_pc_extends: PhoneStart, DesktopExtend;
+        phone_starts_stops_starts: PhoneStart, PhoneStop, PhoneStart;
+        phone_picks_another_screen: PhoneStart, PhoneSelectOutput(1), PhoneSelectOutput(0);
+        phone_picks_a_screen_while_extended: DesktopExtend, PhoneSelectOutput(1);
+        phone_stops_pc_stream_then_pc_extends: DesktopMirror(0), PhoneStop, DesktopExtend;
+        keyframe_requested_between_switches: DesktopMirror(0), PhoneRequestKeyframe, DesktopExtend, PhoneRequestKeyframe, DesktopMirror(1);
     }
 }

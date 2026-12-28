@@ -88,6 +88,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                     session,
                     cap_session_id,
                     flow_id,
+                    frames,
                 } => {
                     if let Some(prev) = workers.remove(&peer) {
                         let _ = prev.send(StreamCtrl::Stop);
@@ -122,6 +123,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                                 session,
                                 cap_session_id,
                                 flow_id,
+                                frames,
                                 output_name,
                                 factory,
                                 ctrl_rx,
@@ -153,6 +155,7 @@ fn run_capture_and_stream(
     session: anchor_sdk::Session,
     cap_session_id: u64,
     flow_id: u64,
+    frames: anchor_core::FrameNumbers,
     output_name: String,
     capture_factory: CaptureFactory,
     ctrl_rx: mpsc::Receiver<StreamCtrl>,
@@ -191,7 +194,6 @@ fn run_capture_and_stream(
     let mut encoder: Option<VaapiEncoder> = None;
     let mut enc_dims = (0u32, 0u32);
     let mut cpu_fallback = false;
-    let mut seq = 0u64;
     let started = Instant::now();
     let sys_settings = system.state().settings;
     let target_fps = sys_settings.encode_fps.clamp(15, 120);
@@ -311,7 +313,9 @@ fn run_capture_and_stream(
         if let Some(au) = encoded_au
             && !au.is_empty()
         {
-            seq = seq.wrapping_add(1);
+            let Some(seq) = frames.next_frame() else {
+                break;
+            };
             let flags = h264_au_flags(&au);
             let is_idr = (flags & video_frame::FLAG_KEYFRAME) != 0;
             let pts_us = started.elapsed().as_micros() as u64;
