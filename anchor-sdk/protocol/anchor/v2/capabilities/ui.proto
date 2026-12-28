@@ -28,6 +28,23 @@ enum UiEmphasis {
   UI_EMPHASIS_MONO = 4;
 }
 
+// How much room a button or number takes. Each app picks sizes that suit its screen.
+enum UiSize {
+  UI_SIZE_DEFAULT = 0;
+  UI_SIZE_LARGE = 1;
+  // For the one thing people use or read without looking closely.
+  UI_SIZE_EXTRA_LARGE = 2;
+}
+
+// How the phone vibrates. Nothing vibrates unless the extension asks for it.
+enum UiHaptic {
+  UI_HAPTIC_NONE = 0;
+  UI_HAPTIC_TICK = 1;
+  UI_HAPTIC_CLICK = 2;
+  UI_HAPTIC_HEAVY = 3;
+  UI_HAPTIC_DOUBLE = 4;
+}
+
 enum ExtensionStatus {
   EXTENSION_STATUS_STOPPED = 0;
   EXTENSION_STATUS_RUNNING = 1;
@@ -81,6 +98,7 @@ message UiMetric {
   string value = 2;
   string unit = 3;
   UiTone tone = 4;
+  UiSize size = 5;
 }
 
 message UiDivider {}
@@ -91,6 +109,9 @@ message UiButton {
   string icon_name = 3;
   UiTone tone = 4;
   bool disabled = 5;
+  UiSize size = 6;
+  // Felt as soon as the button is pressed.
+  UiHaptic haptic = 7;
 }
 
 message UiToggle {
@@ -188,6 +209,8 @@ message UiTreeUpdate {
   string error = 3;
   UiTree ui_tree = 4;
   UiToast toast = 5;
+  // Played once, if the extension is on the phone's screen.
+  UiHaptic haptic = 6;
 }
 
 // Sent peer -> desktop when the user interacts with a control in an extension UI.

@@ -57,6 +57,8 @@ pub type UiProgress = v2::capabilities::ui::UiProgress;
 pub type UiMetric = v2::capabilities::ui::UiMetric;
 pub type UiDivider = v2::capabilities::ui::UiDivider;
 pub type UiButton = v2::capabilities::ui::UiButton;
+pub type UiSize = v2::capabilities::ui::UiSize;
+pub type UiHaptic = v2::capabilities::ui::UiHaptic;
 pub type UiToggle = v2::capabilities::ui::UiToggle;
 pub type UiSlider = v2::capabilities::ui::UiSlider;
 pub type UiSelectOption = v2::capabilities::ui::UiSelectOption;
@@ -198,6 +200,7 @@ mod tests {
             error: String::new(),
             ui_tree: Some(tree),
             toast: None,
+            haptic: UiHaptic::Tick as i32,
         };
         let bytes = encode_tree_update(&update);
         assert_eq!(decode_tree_update(&bytes).unwrap(), update);

@@ -24,8 +24,16 @@ class Haptics(context: Context, var enabled: Boolean = true) {
 
     private val clickEffect: VibrationEffect? =
         vibrator?.let { VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK) }
+    private val heavyEffect: VibrationEffect? =
+        vibrator?.let { VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK) }
+    private val doubleEffect: VibrationEffect? =
+        vibrator?.let { VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK) }
     private val tickEffect: VibrationEffect? =
         vibrator?.let { VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK) }
+
+    fun heavy() = play(heavyEffect)
+
+    fun double() = play(doubleEffect)
 
     /** Crisp tap — for a mouse click or button press. */
     fun click() = play(clickEffect)

@@ -3,7 +3,7 @@
 
 use anchor_core::{COMMUNITY_FOLDER, CommunityExtension, CommunityState, ExtensionRecord};
 use anchor_sdk::ui::{
-    ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiTone,
+    ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiSize, UiTone,
 };
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -844,7 +844,11 @@ impl AnchorApp {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(16.0))
+                                .text_size(px(match m.size() {
+                                    UiSize::Default => 16.0,
+                                    UiSize::Large => 24.0,
+                                    UiSize::ExtraLarge => 40.0,
+                                }))
                                 .text_color(tone_color(m.tone))
                                 .child(m.value.clone()),
                         )
@@ -882,7 +886,27 @@ impl AnchorApp {
                     }
                     b
                 };
+                let (height, text_size) = match btn.size() {
+                    UiSize::Default => (30.0, 12.0),
+                    UiSize::Large => (44.0, 14.0),
+                    UiSize::ExtraLarge => (88.0, 18.0),
+                };
+                let icon_color = match tone {
+                    UiTone::Primary => theme::ink(),
+                    UiTone::Default | UiTone::Muted => theme::splash_ring(),
+                    _ => tone_color(btn.tone),
+                };
                 button
+                    .h(px(height))
+                    .text_size(px(text_size))
+                    .when(!btn.icon_name.is_empty(), |el| {
+                        // The label is already in the button, so reverse the row to put the icon first.
+                        el.flex_row_reverse().gap(px(6.0)).child(icons::icon_el(
+                            icons::extension_svg_path(&btn.icon_name),
+                            text_size + 2.0,
+                            icon_color,
+                        ))
+                    })
                     .when(!disabled, |el| {
                         el.on_click(cx.listener(move |this, _, _, _| {
                             this.core.extensions.send_event(UiEvent {

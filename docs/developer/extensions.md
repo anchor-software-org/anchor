@@ -58,6 +58,7 @@ Open **Extensions**, click **Install from folder**, and choose the folder that h
 **Extension -> Anchor (`stdout`, one JSON object per line):**
 - Render UI: `{"type":"ui","tree":{ ... }}`
 - Toast message: `{"type":"toast","tone":"danger","message":"Device unreachable"}`
+- Vibrate the phone: `{"type":"haptic","effect":"heavy"}`. It only plays while the extension is on the phone's screen.
 
 **Anchor -> Extension (`stdin`, one JSON object per line):**
 - Startup: `{"type":"init","extension_id":"com.example.blelight"}`
@@ -71,8 +72,10 @@ Open **Extensions**, click **Install from folder**, and choose the folder that h
 ### Supported `UiNode` types
 
 - **Layouts:** `vstack` (`gap`, `children`), `hstack` (`gap`, `children`), `grid` (`columns`, `gap`, `children`), `card` (`title`, `subtitle`, `children`)
-- **Display:** `text` (`text`, `emphasis`: `title|subtitle|body|caption|mono`, `tone`), `badge` (`text`, `tone`), `progress` (`label`, `value` `0.0..1.0`, `tone`), `metric` (`label`, `value`, `unit`, `tone`), `divider`
-- **Controls:** `button` (`id`, `label`, `icon`, `tone`, `disabled`), `toggle` (`id`, `label`, `checked`, `disabled`), `slider` (`id`, `label`, `min`, `max`, `step`, `value`, `unit`, `optimistic`, `disabled`), `select` (`id`, `label`, `options`, `selected`, `disabled`), `text_input` (`id`, `label`, `placeholder`, `value`, `submit_label`, `disabled`)
+- **Display:** `text` (`text`, `emphasis`: `title|subtitle|body|caption|mono`, `tone`), `badge` (`text`, `tone`), `progress` (`label`, `value` `0.0..1.0`, `tone`), `metric` (`label`, `value`, `unit`, `tone`, `size`), `divider`
+- **Controls:** `button` (`id`, `label`, `icon`, `tone`, `disabled`, `size`: `default|large|extra_large`, `haptic`), `toggle` (`id`, `label`, `checked`, `disabled`), `slider` (`id`, `label`, `min`, `max`, `step`, `value`, `unit`, `optimistic`, `disabled`), `select` (`id`, `label`, `options`, `selected`, `disabled`), `text_input` (`id`, `label`, `placeholder`, `value`, `submit_label`, `disabled`)
+- **Size:** `default`, `large` or `extra_large`, for buttons and metrics. On the phone, `large` and `extra_large` buttons fill the width they're given and are much taller. Use `extra_large` for the one button people press without looking, or the one number they read at a glance. Older versions of Anchor ignore `size`.
+- **Haptics:** `tick`, `click`, `heavy` or `double`. Give a button a `haptic` to feel it on press; buttons don't vibrate otherwise. People can turn all vibration off in the phone's settings.
 - **Semantic tones:** `default`, `primary`, `success`, `warning`, `danger`, `muted` (mapped to the user's active Anchor theme on both Desktop and Android).
 
 ---
