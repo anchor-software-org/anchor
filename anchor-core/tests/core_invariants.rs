@@ -548,6 +548,9 @@ async fn notifications_and_media_round_trip_over_real_quic() {
                 artist: "M83".into(),
                 album: "Hurry Up".into(),
                 playing: true,
+                position_ms: 42_000,
+                duration_ms: 243_000,
+                updated_at: None,
                 artwork_jpeg: Vec::new(),
             },
         )
@@ -578,7 +581,13 @@ async fn notifications_and_media_round_trip_over_real_quic() {
                 .borrow()
                 .remote_by_peer
                 .get(&phone.id)
-                .is_some_and(|t| t.title == "Midnight City" && t.playing)
+                .is_some_and(|t| {
+                    t.title == "Midnight City"
+                        && t.playing
+                        && t.position_ms == 42_000
+                        && t.duration_ms == 243_000
+                        && t.updated_at.is_some()
+                })
             {
                 return;
             }
