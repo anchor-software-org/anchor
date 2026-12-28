@@ -1,11 +1,9 @@
-//! Lightweight JSON persistence for trusted `anchor/2` peers on disk
-//! (`~/.config/anchor/v2/trusted_peers.json`).
+//! Trusted peers are stored in `trusted_peers.txt`, one peer per line.
 
 use std::{fs, path::Path};
 
 use anchor_sdk::{NODE_ID_BYTES, PeerId, SHA256_BYTES, TrustedPeer};
 
-/// Persist trusted peers as a minimal hex-encoded line format (zero extra crate deps).
 /// Format per line: `<node_id_hex>|<cert_fp_hex>|<device_kind>|<server_name>|<display_name>`
 pub fn load_trusted_peers(path: &Path) -> Vec<TrustedPeer> {
     let Ok(content) = fs::read_to_string(path) else {

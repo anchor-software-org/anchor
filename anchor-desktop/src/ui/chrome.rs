@@ -108,7 +108,6 @@ impl AnchorApp {
         cx.notify();
     }
 
-    /// Taskias-style compact 36px topbar with clean 2px bottom active indicator.
     fn should_show_csd(&self, window: &gpui::Window) -> bool {
         match self.core.system.state().settings.window_controls {
             anchor_core::WindowControlsMode::Always => true,
@@ -520,7 +519,6 @@ impl AnchorApp {
             )
     }
 
-    /// Quiet, borderless peer sidebar (matching Taskias's 190px sidebar rhythm).
     pub(super) fn render_sidebar(&self, peers: &[PeerSnapshot], cx: &mut Context<Self>) -> impl IntoElement {
         let listen_addr = self.core.peers.local_addr().to_string();
 

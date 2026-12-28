@@ -40,7 +40,7 @@ fi
 
 CACHE_BASE="${ANCHOR_APPIMAGE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/anchor/appimage-builder}"
 CACHE_ROOT="$CACHE_BASE/$TARGET_ARCH"
-mkdir -p "$CACHE_ROOT"/{cargo,frontend-node-modules,home,pnpm,state}
+mkdir -p "$CACHE_ROOT"/{cargo,home,state}
 
 IMAGE="anchor-appimage-builder:ubuntu-22.04-$TARGET_ARCH"
 
@@ -61,11 +61,9 @@ RUN_ARGS=(
     --env CARGO_HOME=/cache/cargo
     --env CARGO_TARGET_DIR="/workspace/anchor-desktop/target/appimage-ubuntu-22.04-$TARGET_ARCH"
     --env DEVENV_STATE=/cache/state
-    --env PNPM_STORE_DIR=/cache/pnpm
     --env CI=true
     --volume "$PROJECT_DIR:/workspace"
     --volume "$CACHE_ROOT:/cache"
-    --volume "$CACHE_ROOT/frontend-node-modules:/workspace/anchor-desktop/frontend/node_modules"
     --workdir /workspace
 )
 

@@ -193,11 +193,6 @@ enum VirtualOrientation {
     Landscape,
 }
 
-/// Anchor v2 GPUI root view:
-/// - Taskias UI grammar: flat lists with 1px row dividers, no outlines on sub-boxes,
-///   no unnecessary bolding, quiet borderless secondary actions, 0px sharp corners, 36px topbar.
-/// - Taskias Nord slate palette (`#2e3440`, `#3b4252`, `#434c5e`) + Anchor sky (`#5b9bea`) + green (`#a3be8c`).
-/// - Zed-style `Ctrl+K` command palette.
 pub struct AnchorApp {
     core: AnchorCore,
     rt: TokioHandle,

@@ -2,14 +2,13 @@
 set -euo pipefail
 
 # Build an AppImage for Anchor.
-# Requires: cargo, pnpm, curl, and imagemagick (for icon resize)
+# Requires: cargo, curl, and imagemagick (for icon resize)
 #
 # Output: anchor-desktop/target/appimage/Anchor-<architecture>.AppImage
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 DESKTOP_DIR="$PROJECT_DIR/anchor-desktop"
-FRONTEND_DIR="$DESKTOP_DIR/frontend"
 APPIMAGE_DIR="$DESKTOP_DIR/target/appimage"
 APPDIR="$APPIMAGE_DIR/AppDir"
 ASSETS_DIR="$PROJECT_DIR/assets"
@@ -207,10 +206,6 @@ fi
 ln -sf usr/share/applications/anchor.desktop "$APPDIR/anchor.desktop"
 ln -sf usr/share/icons/hicolor/256x256/apps/anchor.png "$APPDIR/anchor.png"
 
-# Tauri dynamically links against GTK/WebKit. Copying that stack into an
-# AppImage produces a hybrid process when extensions resolve host libraries;
-# on current Arch this crashes in ld.so before Anchor starts. Keep the AppDir
-# intentionally small and use the host's coherent GTK/WebKit and GPU stack.
 cat > "$APPDIR/AppRun" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
