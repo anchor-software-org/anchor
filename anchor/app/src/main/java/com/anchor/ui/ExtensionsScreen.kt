@@ -346,6 +346,7 @@ private fun toneColor(tone: UiTone): Color = when (tone) {
 }
 
 /** [fillWidth] makes a button as wide as the grid column it's in. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun RenderUiNode(
     extId: String,
