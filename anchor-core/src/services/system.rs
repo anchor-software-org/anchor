@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 /// Display server session detected on the host.
@@ -144,6 +145,18 @@ pub enum WindowControlsMode {
     Never,
 }
 
+/// Which `anchor <command>` requests a running Anchor accepts. Each level
+/// includes the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAccess {
+    #[default]
+    Off,
+    Basic,
+}
+
+/// `anchor settings` can change every field here. Add those that give programs
+/// more access to `WINDOW_ONLY` in anchor-desktop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub link_priority: LinkPriorityPolicy,
@@ -158,6 +171,7 @@ pub struct DesktopSettings {
     pub bt_auto_route_audio: bool,
     pub window_controls: WindowControlsMode,
     pub community_extensions: bool,
+    pub cli_access: CliAccess,
 }
 
 impl Default for DesktopSettings {
@@ -175,34 +189,54 @@ impl Default for DesktopSettings {
             bt_auto_route_audio: false,
             window_controls: WindowControlsMode::Auto,
             community_extensions: false,
+            cli_access: CliAccess::Off,
         }
     }
 }
 
 impl DesktopSettings {
-    fn from_json(text: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
-        let saved: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)?;
-        let mut merged = serde_json::to_value(Self::default())?;
-        let mut ignored = Vec::new();
-        for (name, value) in saved {
-            let mut candidate = merged.clone();
-            let known = candidate.get(&name).is_some();
-            candidate[&name] = value;
-            let valid = serde_json::from_value::<Self>(candidate.clone())
-                .is_ok_and(|settings| settings.in_range());
-            if known && valid {
-                merged = candidate;
-            } else {
-                ignored.push(name);
-            }
+    /// Every setting by its name in settings.json. New fields need no extra code.
+    pub fn values(&self) -> Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(values)) => values,
+            _ => unreachable!("settings are a JSON object"),
         }
-        Ok((serde_json::from_value(merged)?, ignored))
     }
 
-    fn in_range(&self) -> bool {
-        (15..=120).contains(&self.encode_fps)
-            && (2..=60).contains(&self.encode_bitrate_mbps)
-            && matches!(self.rate_control.as_str(), "VBR" | "CBR")
+    /// These settings with one changed, or why it can't be.
+    fn with(&self, name: &str, value: Value) -> Result<Self, String> {
+        let mut values = self.values();
+        *values.get_mut(name).ok_or_else(|| no_setting(name))? = value;
+        let changed: Self =
+            serde_json::from_value(Value::Object(values)).map_err(|e| format!("{name}: {e}"))?;
+        changed.check()?;
+        Ok(changed)
+    }
+
+    fn from_json(text: &str) -> Result<(Self, Vec<String>), serde_json::Error> {
+        let saved: Map<String, Value> = serde_json::from_str(text)?;
+        let mut settings = Self::default();
+        let mut ignored = Vec::new();
+        for (name, value) in saved {
+            match settings.with(&name, value) {
+                Ok(changed) => settings = changed,
+                Err(_) => ignored.push(name),
+            }
+        }
+        Ok((settings, ignored))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if !(15..=120).contains(&self.encode_fps) {
+            return Err("encode_fps must be from 15 to 120".into());
+        }
+        if !(2..=60).contains(&self.encode_bitrate_mbps) {
+            return Err("encode_bitrate_mbps must be from 2 to 60".into());
+        }
+        if !matches!(self.rate_control.as_str(), "VBR" | "CBR") {
+            return Err("rate_control must be VBR or CBR".into());
+        }
+        Ok(())
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
@@ -213,6 +247,10 @@ impl DesktopSettings {
         fs::write(&temp, serde_json::to_string_pretty(self)? + "\n")?;
         fs::rename(&temp, path)
     }
+}
+
+pub fn no_setting(name: &str) -> String {
+    format!("There is no setting called \"{name}\"")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -254,6 +292,19 @@ impl SystemHandle {
         {
             self.push_log(format!("settings: cannot save {}: {err}", path.display()));
         }
+    }
+
+    /// Save and apply one setting by its name in settings.json. Nothing changes
+    /// if it can't be saved.
+    pub fn set_setting(&self, name: &str, value: Value) -> Result<(), String> {
+        let path = self.settings_path.lock().unwrap();
+        let changed = self.state().settings.with(name, value)?;
+        let path = path.as_deref().ok_or("Settings can't be saved. See Anchor's log.")?;
+        changed
+            .save(path)
+            .map_err(|err| format!("Cannot save {}: {err}", path.display()))?;
+        self.state_tx.send_modify(|s| s.settings = changed);
+        Ok(())
     }
 
     pub fn load_settings(&self, path: PathBuf) {
@@ -390,6 +441,41 @@ mod tests {
         };
         assert_eq!(handle.state().settings, expected);
         assert!(handle.state().logs.is_empty());
+    }
+
+    #[test]
+    fn every_setting_can_be_read_and_changed_by_name() {
+        let (dir, handle) = load("{}");
+        for (name, value) in DesktopSettings::default().values() {
+            assert!(!value.is_array() && !value.is_object() && !value.is_null(), "{name}");
+            let other = match &value {
+                Value::Bool(on) => Value::Bool(!on),
+                Value::Number(n) => (n.as_u64().unwrap() + 1).into(),
+                same => same.clone(),
+            };
+            handle.set_setting(&name, other.clone()).unwrap();
+            assert_eq!(handle.state().settings.values()[&name], other, "{name}");
+        }
+        let saved = fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert_eq!(DesktopSettings::from_json(&saved).unwrap().0, handle.state().settings);
+
+        let before = handle.state().settings;
+        let set = |name, value| handle.set_setting(name, value).unwrap_err();
+        assert!(set("nope", true.into()).contains("no setting called \"nope\""));
+        assert!(set("encode_fps", 500.into()).contains("15 to 120"));
+        assert!(set("link_priority", "bluetooth".into()).contains("wifi_first"));
+        assert_eq!(handle.state().settings, before);
+
+        // A failed save is an error every time, and changes nothing.
+        let folder = dir.path().join("gone");
+        *handle.settings_path.lock().unwrap() = Some(folder.join("settings.json"));
+        fs::write(&folder, "").unwrap();
+        for _ in 0..2 {
+            assert!(set("encode_fps", 30.into()).contains("Cannot save"));
+        }
+        *handle.settings_path.lock().unwrap() = None;
+        assert!(set("encode_fps", 30.into()).contains("can't be saved"));
+        assert_eq!(handle.state().settings, before);
     }
 
     #[test]

@@ -116,6 +116,7 @@ for SDK setup, checks, production builds, and the complete command reference.
 - [Extend the display](docs/public/tutorials/extend-display.md)
 - [Use a phone as a webcam](docs/public/tutorials/phone-as-webcam.md)
 - [Feature comparison](docs/public/reference/feature-comparison.md)
+- [Command line](docs/public/reference/command-line.md)
 - [Contributing](CONTRIBUTING.md)
 - [SDK and protocol](anchor-sdk/README.md)
 

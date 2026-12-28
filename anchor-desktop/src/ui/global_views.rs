@@ -1,6 +1,6 @@
 //! Global workspace views: Devices, Clipboard, Transfers, Settings, and Logs.
 
-use anchor_core::LinkPriorityPolicy;
+use anchor_core::{CliAccess, LinkPriorityPolicy};
 use anchor_sdk::{PeerConnectionState, PeerId, TrustState};
 use gpui::{
     Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -596,6 +596,22 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
+                                        "Command line".into(),
+                                        "Let programs on this PC control Anchor with the anchor command".into(),
+                                        Some(
+                                            toggle_pill("set-cli", s.cli_access != CliAccess::Off)
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.core.system.update_settings(|st| {
+                                                        st.cli_access = match st.cli_access {
+                                                            CliAccess::Off => CliAccess::Basic,
+                                                            CliAccess::Basic => CliAccess::Off,
+                                                        };
+                                                    });
+                                                }))
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Node identity".into(),
                                         id_short,
                                         None,
@@ -810,13 +826,8 @@ impl AnchorApp {
                                         Some(
                                             toggle_pill("set-bt-auto-audio", s.bt_auto_route_audio)
                                             .on_click(cx.listener(|this, _, _, _| {
-                                                let next = !this.core.system.state().settings.bt_auto_route_audio;
                                                 this.core.system.update_settings(|st| {
-                                                    st.bt_auto_route_audio = next;
-                                                });
-                                                let bt = this.core.bluetooth.clone();
-                                                this.rt.spawn(async move {
-                                                    bt.set_auto_route_audio(next).await;
+                                                    st.bt_auto_route_audio = !st.bt_auto_route_audio;
                                                 });
                                             }))
                                             .into_any_element(),

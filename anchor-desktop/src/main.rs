@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
+    process::ExitCode,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,6 +10,7 @@ use std::{
 
 use anchor_core::{AnchorCore, CoreConfig};
 use anchor_sdk::{EndpointConfig, EndpointIdentity, SessionIdentity, TrustedPeer, v2};
+use clap::Parser;
 use gpui::{
     AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -16,6 +18,7 @@ use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
 
 use anchor::{
+    control::{self, Cli},
     platform::{
         AppCommand, audio as pw_audio, camera as v4l_camera,
         capabilities::{PlatformPlan, WindowControl},
@@ -74,16 +77,21 @@ fn load_or_create_identity(config_dir: &PathBuf) -> (EndpointIdentity, [u8; 32])
     (identity, node_id)
 }
 
-fn main() {
-    // Enforce single-instance desktop activation BEFORE binding UDP 5027.
+fn main() -> ExitCode {
+    let cli = Cli::parse();
     let socket_path = single_instance::default_socket_path();
+    if let Some(request) = cli.request {
+        return control::client::run(&socket_path, request, cli.json);
+    }
+
+    // Enforce single-instance desktop activation BEFORE binding UDP 5027.
     let mut instance_guard = match single_instance::acquire_or_activate(socket_path.clone()) {
         Ok(SingleInstanceOutcome::ActivatedExisting) => {
             eprintln!(
                 "[anchor] activated existing instance via {}",
                 socket_path.display()
             );
-            return;
+            return ExitCode::SUCCESS;
         }
         Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
         Err(err) => {
@@ -99,10 +107,6 @@ fn main() {
     let rt_handle = rt.handle().clone();
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<AppCommand>();
-    if let Some(guard) = instance_guard.as_mut() {
-        guard.start_listener(cmd_tx.clone());
-    }
-
     let config_dir = dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("anchor")
@@ -160,6 +164,30 @@ fn main() {
         .expect("start AnchorCore")
     };
     core.system.load_settings(config_dir.join("settings.json"));
+    if let Some(listener) = instance_guard.as_mut().and_then(|g| g.take_listener())
+        && let Err(e) = control::server::spawn(listener, core.clone(), cmd_tx.clone(), &rt_handle)
+    {
+        eprintln!("[anchor] warning: can't listen for commands ({e}); continuing");
+    }
+
+    // Follow the phone audio setting, however it is changed.
+    {
+        let bt = core.bluetooth.clone();
+        let mut settings = core.system.watch();
+        rt.spawn(async move {
+            let mut applied = false;
+            loop {
+                let wanted = settings.borrow_and_update().settings.bt_auto_route_audio;
+                if wanted != applied {
+                    bt.set_auto_route_audio(wanted).await;
+                    applied = wanted;
+                }
+                if settings.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
 
     // Load persisted Bluetooth peer bindings and auto-save on change, plus
     // periodically refresh BlueZ + PipeWire HFP/A2DP call audio state.
@@ -463,6 +491,7 @@ fn main() {
         }
     });
     drop(instance_guard);
+    ExitCode::SUCCESS
 }
 
 fn hide_main_window(window: &mut gpui::Window, hidden: &AtomicBool, ctl: WindowControl) {
