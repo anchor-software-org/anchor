@@ -87,9 +87,9 @@ Use these commands inside that shell:
 
 | Command | What it does |
 | --- | --- |
-| `dev` | Runs `cargo tauri dev`. |
-| `check-all` | Runs `cargo check` and the frontend type check. |
-| `build-image` | Builds the portable AppImage through the Ubuntu 22.04 container builder. |
+| `dev` | Builds and runs the desktop app. |
+| `check-all` | Runs the SDK, core and desktop tests. |
+| `ci appimage` | Builds the portable AppImage through the Ubuntu 22.04 container builder. |
 
 Run Rust tests and formatting directly when needed:
 
@@ -98,7 +98,7 @@ cargo fmt --check
 cargo test
 ```
 
-`build-image` uses Docker by default. Set `CONTAINER_ENGINE` to a compatible
+`ci appimage` uses Docker by default. Set `CONTAINER_ENGINE` to a compatible
 engine if needed. It writes the AppImage under
 `anchor-desktop/target/appimage/`.
 

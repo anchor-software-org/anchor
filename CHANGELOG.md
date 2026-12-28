@@ -8,8 +8,17 @@
   of the screen, including in extensions and with large text.
 - Every screen can be chosen on the phone, even if their names are long.
 - Camera and notification access can be allowed with the phone held sideways.
-- The AppImage only adds Anchor to the app menu when its window is opened, and the
-  entry now matches the window, so the right icon shows.
+- Starting the AppImage no longer changes the app menu, where it could leave an
+  entry that didn't work.
+- Anchor's window shows the right icon when it's installed.
+
+**Installing on Linux**
+
+- Run the AppImage with `install` to add Anchor to the app menu and get the
+  `anchor` command. Run it again from a newer AppImage to update, or
+  `anchor uninstall` to remove it.
+- The Arch package builds from the released version, supports ARM64, and names its
+  command `anchor` instead of `anchor-desktop`.
 
 ## 2.2.0 — 2026-12-28
 

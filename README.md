@@ -81,17 +81,18 @@ See the full **[Gallery](docs/public/gallery.md)** for Media controls, Notificat
 
 ## Install and develop
 
-For packages and compositor requirements
+On Linux, download the AppImage from the
+[downloads page](https://anchor-software.org/downloads) and run it with `install`.
+On Android, get Anchor from
+[F-Droid](https://f-droid.org/packages/com.anchor.software/). For Arch Linux,
+updating and other details, see the
 [installation guide](docs/public/getting-started/installation.md).
 
 Development commands run inside one of two [devenv](https://devenv.sh/)
 environments. Enter the environment for the part of Anchor you are working on.
 
 To build and install the Android debug app:
-For development 
-[docs/developer/development-environment.md](docs/developer/development-environment.md)
 
-Quick start
 ```bash
 devenv shell
 android-install
