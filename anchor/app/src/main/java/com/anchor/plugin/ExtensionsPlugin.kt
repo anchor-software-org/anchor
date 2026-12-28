@@ -4,8 +4,11 @@ import android.util.Log
 import com.anchor.core.Plugin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.anchor.sdk.AnchorCapability
@@ -13,6 +16,7 @@ import org.anchor.sdk.AnchorSessionEvent
 import org.anchor.sdk.UiProtocol
 import org.anchor.sdk.v2.capabilities.ui.ExtensionControlAction
 import org.anchor.sdk.v2.capabilities.ui.ExtensionDescriptor
+import org.anchor.sdk.v2.capabilities.ui.UiHaptic
 import org.anchor.sdk.v2.capabilities.ui.UiToast
 
 private const val TAG = "anchor.extensions"
@@ -41,6 +45,10 @@ class ExtensionsPlugin(private val context: android.content.Context) : Plugin {
 
     private val _lastToast = MutableStateFlow<UiToast?>(null)
     val lastToast: StateFlow<UiToast?> = _lastToast.asStateFlow()
+
+    private val _haptics = MutableSharedFlow<Pair<String, UiHaptic>>(extraBufferCapacity = 1)
+    /** An extension's ID and how it wants the phone to vibrate. */
+    val haptics: SharedFlow<Pair<String, UiHaptic>> = _haptics.asSharedFlow()
 
     override fun start(scope: CoroutineScope) {
         this.scope = scope
@@ -98,6 +106,9 @@ class ExtensionsPlugin(private val context: android.content.Context) : Plugin {
                 }
                 if (update.hasToast() && update.toast.message.isNotEmpty()) {
                     _lastToast.value = update.toast
+                }
+                if (update.haptic != UiHaptic.UI_HAPTIC_NONE) {
+                    _haptics.tryEmit(update.extensionId to update.haptic)
                 }
                 _extensions.value = _extensions.value.map { ext ->
                     if (ext.id != update.extensionId) {

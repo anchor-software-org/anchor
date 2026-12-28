@@ -14,11 +14,11 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.anchor.plugin.ExtensionsPlugin
 import com.anchor.ui.RenderUiNode
 import org.anchor.sdk.v2.capabilities.ui.UiButton
-import org.anchor.sdk.v2.capabilities.ui.UiButtonSize
 import org.anchor.sdk.v2.capabilities.ui.UiGrid
 import org.anchor.sdk.v2.capabilities.ui.UiNode
 import org.anchor.sdk.v2.capabilities.ui.UiSelect
 import org.anchor.sdk.v2.capabilities.ui.UiSelectOption
+import org.anchor.sdk.v2.capabilities.ui.UiSize
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,7 +36,7 @@ class ExtensionUiTest {
         }
     }
 
-    private fun button(label: String, size: UiButtonSize = UiButtonSize.UI_BUTTON_SIZE_DEFAULT) =
+    private fun button(label: String, size: UiSize = UiSize.UI_SIZE_DEFAULT) =
         UiNode.newBuilder()
             .setButton(UiButton.newBuilder().setId(label).setLabel(label).setIconName("next").setSize(size))
             .build()
@@ -53,13 +53,13 @@ class ExtensionUiTest {
 
     @Test
     fun largeButtonsFillTheWidth() {
-        show(button("Previous", UiButtonSize.UI_BUTTON_SIZE_LARGE))
+        show(button("Previous", UiSize.UI_SIZE_LARGE))
         compose.onNodeWithText("Previous").assertWidthIsEqualTo(308.dp).assertHeightIsAtLeast(80.dp)
     }
 
     @Test
     fun extraLargeButtonsAreTheTallest() {
-        show(button("Next", UiButtonSize.UI_BUTTON_SIZE_EXTRA_LARGE))
+        show(button("Next", UiSize.UI_SIZE_EXTRA_LARGE))
         compose.onNodeWithText("Next").assertWidthIsEqualTo(308.dp).assertHeightIsAtLeast(200.dp)
     }
 

@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -27,12 +29,24 @@ import com.anchor.plugin.ExtensionsPlugin
 import com.anchor.ui.theme.*
 import org.anchor.sdk.v2.capabilities.ui.*
 
+private val LocalHaptics = staticCompositionLocalOf<Haptics?> { null }
+
+private fun Haptics.play(haptic: UiHaptic) = when (haptic) {
+    UiHaptic.UI_HAPTIC_TICK -> tick()
+    UiHaptic.UI_HAPTIC_CLICK -> click()
+    UiHaptic.UI_HAPTIC_HEAVY -> heavy()
+    UiHaptic.UI_HAPTIC_DOUBLE -> double()
+    else -> Unit
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExtensionsScreen(
     extensionsPlugin: ExtensionsPlugin,
     isConnected: Boolean,
     focusedExtensionId: String? = null,
+    hapticsEnabled: Boolean,
+    onOpen: (String) -> Unit,
     onBack: () -> Unit,
     onMenuClick: () -> Unit,
 ) {
@@ -53,6 +67,13 @@ fun ExtensionsScreen(
             visibleExtensions.firstOrNull()?.name ?: "Extension"
         } else {
             "Extensions"
+        }
+    }
+
+    val haptics = rememberHaptics(hapticsEnabled)
+    LaunchedEffect(focusedExtensionId) {
+        extensionsPlugin.haptics.collect { (id, haptic) ->
+            if (focusedExtensionId == null || focusedExtensionId == id) haptics.play(haptic)
         }
     }
 
@@ -118,24 +139,64 @@ fun ExtensionsScreen(
             return@Scaffold
         }
 
+        if (focusedExtensionId != null) {
+            CompositionLocalProvider(LocalHaptics provides haptics) {
+                ExtensionPage(visibleExtensions.first(), extensionsPlugin, Modifier.padding(padding))
+            }
+            return@Scaffold
+        }
+
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             items(visibleExtensions, key = { it.id }) { ext ->
-                ExtensionCard(
-                    ext = ext,
-                    pinned = pinnedIds.contains(ext.id),
-                    plugin = extensionsPlugin,
-                )
+                CompositionLocalProvider(LocalHaptics provides haptics) {
+                    ExtensionCard(
+                        ext = ext,
+                        pinned = pinnedIds.contains(ext.id),
+                        plugin = extensionsPlugin,
+                        onOpen = { onOpen(ext.id) },
+                    )
+                }
             }
         }
     }
 }
 
+/** One extension with the whole screen to itself. */
 @Composable
-private fun ExtensionCard(ext: ExtensionDescriptor, pinned: Boolean, plugin: ExtensionsPlugin) {
+private fun ExtensionPage(ext: ExtensionDescriptor, plugin: ExtensionsPlugin, modifier: Modifier) {
+    Column(
+        modifier = modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        if (ext.status != ExtensionStatus.EXTENSION_STATUS_RUNNING) {
+            Text(
+                ext.error.ifEmpty { "${ext.name} isn't running." },
+                color = ActiveAnchorPalette.danger,
+                fontSize = 14.sp,
+            )
+            Button(
+                onClick = { plugin.restartExtension(ext.id) },
+                shape = RectangleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = AnchorSky, contentColor = NordDark0),
+            ) { Text("Restart") }
+        }
+        if (ext.hasUiTree() && ext.uiTree.hasRoot()) {
+            RenderUiNode(extId = ext.id, node = ext.uiTree.root, plugin = plugin)
+        }
+    }
+}
+
+@Composable
+private fun ExtensionCard(
+    ext: ExtensionDescriptor,
+    pinned: Boolean,
+    plugin: ExtensionsPlugin,
+    onOpen: () -> Unit,
+) {
     val (statusLabel, statusColor) = when (ext.status) {
         ExtensionStatus.EXTENSION_STATUS_RUNNING -> "Running" to ActiveAnchorPalette.connected
         ExtensionStatus.EXTENSION_STATUS_ERROR -> "Error" to ActiveAnchorPalette.danger
@@ -181,6 +242,7 @@ private fun ExtensionCard(ext: ExtensionDescriptor, pinned: Boolean, plugin: Ext
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onOpen) { Text("Open", color = AnchorSky, fontSize = 12.sp) }
                 TextButton(onClick = { plugin.togglePinned(ext.id) }) {
                     Text(
                         if (pinned) "Unpin" else "Pin",
@@ -414,7 +476,11 @@ internal fun RenderUiNode(
             ) {
                 Text(m.label, color = NordLight2, fontSize = 11.sp)
                 Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(m.value, color = toneColor(m.tone), fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
+                    Text(m.value, color = toneColor(m.tone), fontWeight = FontWeight.SemiBold, fontSize = when (m.size) {
+                        UiSize.UI_SIZE_LARGE -> 28.sp
+                        UiSize.UI_SIZE_EXTRA_LARGE -> 48.sp
+                        else -> 18.sp
+                    })
                     if (m.unit.isNotEmpty()) {
                         Text(m.unit, color = NordLight2, fontSize = 12.sp)
                     }
@@ -437,13 +503,17 @@ internal fun RenderUiNode(
                 toneColor(btn.tone)
             }
             val (height, textSize) = when (btn.size) {
-                UiButtonSize.UI_BUTTON_SIZE_LARGE -> 80.dp to 18.sp
-                UiButtonSize.UI_BUTTON_SIZE_EXTRA_LARGE -> 200.dp to 28.sp
+                UiSize.UI_SIZE_LARGE -> 80.dp to 18.sp
+                UiSize.UI_SIZE_EXTRA_LARGE -> 200.dp to 28.sp
                 else -> 48.dp to 14.sp
             }
             val fill = fillWidth || height > 48.dp
+            val haptics = LocalHaptics.current
             Button(
-                onClick = { plugin.sendClick(extId, btn.id) },
+                onClick = {
+                    haptics?.play(btn.haptic)
+                    plugin.sendClick(extId, btn.id)
+                },
                 modifier = Modifier
                     .then(if (fill) Modifier.fillMaxWidth() else Modifier)
                     .heightIn(min = height),

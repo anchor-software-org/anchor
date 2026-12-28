@@ -26,9 +26,9 @@ use anchor_sdk::{
     LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent,
     ui::{
         self, ExtensionCatalog, ExtensionControlAction, ExtensionDescriptor, ExtensionStatus,
-        MAX_ICON_PNG_BYTES, UiBadge, UiButton, UiButtonSize, UiCard, UiDivider, UiEmphasis, UiEvent,
-        UiEventPayload, UiGrid, UiHStack, UiMetric, UiNode, UiNodeKind, UiProgress, UiSelect,
-        UiSelectOption, UiSlider, UiText, UiTextInput, UiToast, UiToggle, UiTone, UiTree,
+        MAX_ICON_PNG_BYTES, UiBadge, UiButton, UiCard, UiDivider, UiEmphasis, UiEvent,
+        UiEventPayload, UiGrid, UiHStack, UiHaptic, UiMetric, UiNode, UiNodeKind, UiProgress, UiSelect,
+        UiSelectOption, UiSize, UiSlider, UiText, UiTextInput, UiToast, UiToggle, UiTone, UiTree,
         UiTreeUpdate, UiVStack, validate_ui_tree,
     },
 };
@@ -129,6 +129,7 @@ enum HostCmd {
 enum ChildMsg {
     UiTree { id: String, run_id: u64, tree: UiTree },
     Toast { id: String, run_id: u64, toast: UiToast },
+    Haptic { id: String, run_id: u64, haptic: UiHaptic },
     StderrLine { id: String, run_id: u64, line: String },
     ProtocolError { id: String, run_id: u64, message: String },
     Exited { id: String, run_id: u64, status: String },
@@ -441,7 +442,7 @@ async fn run_extensions_actor(
                             spawn_child(ext, &child_tx, &system);
                             let rec = ext.record.clone();
                             publish_state(&extensions_dir, &managed, &state_tx);
-                            broadcast_tree_update(&peers, &ui_sessions, &rec, None).await;
+                            broadcast_tree_update(&peers, &ui_sessions, &rec, None, UiHaptic::None).await;
                         }
                     }
                     HostCmd::SendEvent(event) => {
@@ -476,7 +477,7 @@ async fn run_extensions_actor(
                             ext.record.ui_tree = Some(tree);
                             let rec = ext.record.clone();
                             publish_state(&extensions_dir, &managed, &state_tx);
-                            broadcast_tree_update(&peers, &ui_sessions, &rec, None).await;
+                            broadcast_tree_update(&peers, &ui_sessions, &rec, None, UiHaptic::None).await;
                         }
                     }
                     ChildMsg::Toast { id, run_id, toast } => {
@@ -486,7 +487,14 @@ async fn run_extensions_actor(
                             ext.record.last_toast = Some(toast.clone());
                             let rec = ext.record.clone();
                             publish_state(&extensions_dir, &managed, &state_tx);
-                            broadcast_tree_update(&peers, &ui_sessions, &rec, Some(toast)).await;
+                            broadcast_tree_update(&peers, &ui_sessions, &rec, Some(toast), UiHaptic::None).await;
+                        }
+                    }
+                    ChildMsg::Haptic { id, run_id, haptic } => {
+                        if let Some(ext) = managed.get(&id)
+                            && ext.run_id == run_id
+                        {
+                            broadcast_tree_update(&peers, &ui_sessions, &ext.record, None, haptic).await;
                         }
                     }
                     ChildMsg::StderrLine { id, run_id, line } => {
@@ -571,7 +579,7 @@ async fn run_extensions_actor(
                             }
                             let rec = ext.record.clone();
                             publish_state(&extensions_dir, &managed, &state_tx);
-                            broadcast_tree_update(&peers, &ui_sessions, &rec, None).await;
+                            broadcast_tree_update(&peers, &ui_sessions, &rec, None, UiHaptic::None).await;
                         }
                     }
                     ChildMsg::RetryTimer { id, run_id } => {
@@ -583,7 +591,7 @@ async fn run_extensions_actor(
                             spawn_child(ext, &child_tx, &system);
                             let rec = ext.record.clone();
                             publish_state(&extensions_dir, &managed, &state_tx);
-                            broadcast_tree_update(&peers, &ui_sessions, &rec, None).await;
+                            broadcast_tree_update(&peers, &ui_sessions, &rec, None, UiHaptic::None).await;
                         }
                     }
                 }
@@ -669,7 +677,7 @@ async fn run_extensions_actor(
                                         spawn_child(ext, &child_tx, &system);
                                         let rec = ext.record.clone();
                                         publish_state(&extensions_dir, &managed, &state_tx);
-                                        broadcast_tree_update(&peers, &ui_sessions, &rec, None).await;
+                                        broadcast_tree_update(&peers, &ui_sessions, &rec, None, UiHaptic::None).await;
                                     }
                                 }
                                 Err(_) => {}
@@ -922,6 +930,13 @@ fn spawn_child(
                             toast,
                         });
                     }
+                    Ok(ParsedStdout::Haptic(haptic)) => {
+                        let _ = tx.try_send(ChildMsg::Haptic {
+                            id: ext_id.clone(),
+                            run_id,
+                            haptic,
+                        });
+                    }
                     Ok(ParsedStdout::Ignore) => {}
                     Err(err) => {
                         let _ = tx.try_send(ChildMsg::ProtocolError {
@@ -1028,6 +1043,7 @@ async fn send_catalog_and_trees(
                 error: ext.record.error.clone(),
                 ui_tree: ext.record.ui_tree.clone(),
                 toast: None,
+                haptic: UiHaptic::None as i32,
             };
             let _ = session
                 .send_record(cap_id, ui::TREE_UPDATE_TYPE_URL, ui::encode_tree_update(&update))
@@ -1056,6 +1072,7 @@ async fn broadcast_tree_update(
     ui_sessions: &HashMap<PeerId, u64>,
     record: &ExtensionRecord,
     toast: Option<UiToast>,
+    haptic: UiHaptic,
 ) {
     if ui_sessions.is_empty() || !record.enabled {
         return;
@@ -1066,6 +1083,7 @@ async fn broadcast_tree_update(
         error: record.error.clone(),
         ui_tree: record.ui_tree.clone(),
         toast,
+        haptic: haptic as i32,
     };
     let payload = ui::encode_tree_update(&update);
     for (&peer, &cap_id) in ui_sessions {
@@ -1112,6 +1130,7 @@ fn format_event_json(event: &UiEvent) -> String {
 enum ParsedStdout {
     Ui(UiTree),
     Toast(UiToast),
+    Haptic(UiHaptic),
     Ignore,
 }
 
@@ -1141,6 +1160,7 @@ fn parse_extension_stdout(line: &str) -> Result<ParsedStdout, String> {
             let tone = parse_tone(val.get("tone").and_then(|v| v.as_str())) as i32;
             Ok(ParsedStdout::Toast(UiToast { tone, message }))
         }
+        "haptic" => Ok(ParsedStdout::Haptic(parse_haptic(val.get("effect").and_then(|v| v.as_str())))),
         "pong" | "log" => Ok(ParsedStdout::Ignore),
         other => Err(format!("unknown extension message type '{other}'")),
     }
@@ -1167,11 +1187,21 @@ fn parse_emphasis(s: Option<&str>) -> UiEmphasis {
     }
 }
 
-fn parse_button_size(s: Option<&str>) -> UiButtonSize {
+fn parse_size(s: Option<&str>) -> UiSize {
     match s.unwrap_or("default").to_ascii_lowercase().as_str() {
-        "large" => UiButtonSize::Large,
-        "extra_large" => UiButtonSize::ExtraLarge,
-        _ => UiButtonSize::Default,
+        "large" => UiSize::Large,
+        "extra_large" => UiSize::ExtraLarge,
+        _ => UiSize::Default,
+    }
+}
+
+fn parse_haptic(s: Option<&str>) -> UiHaptic {
+    match s.unwrap_or("none").to_ascii_lowercase().as_str() {
+        "tick" => UiHaptic::Tick,
+        "click" => UiHaptic::Click,
+        "heavy" => UiHaptic::Heavy,
+        "double" => UiHaptic::Double,
+        _ => UiHaptic::None,
     }
 }
 
@@ -1233,6 +1263,7 @@ fn parse_ui_node(v: &serde_json::Value) -> Result<UiNode, String> {
             value: s("value"),
             unit: s("unit"),
             tone,
+            size: parse_size(v.get("size").and_then(|x| x.as_str())) as i32,
         }),
         "divider" => UiNodeKind::Divider(UiDivider {}),
         "button" => UiNodeKind::Button(UiButton {
@@ -1241,7 +1272,8 @@ fn parse_ui_node(v: &serde_json::Value) -> Result<UiNode, String> {
             icon_name: s("icon"),
             tone,
             disabled: b("disabled"),
-            size: parse_button_size(v.get("size").and_then(|x| x.as_str())) as i32,
+            size: parse_size(v.get("size").and_then(|x| x.as_str())) as i32,
+            haptic: parse_haptic(v.get("haptic").and_then(|x| x.as_str())) as i32,
         }),
         "toggle" | "switch" => UiNodeKind::Toggle(UiToggle {
             id: s("id"),
@@ -1346,18 +1378,34 @@ mod tests {
     }
 
     #[test]
-    fn buttons_take_a_size_and_an_icon() {
+    fn buttons_and_metrics_take_a_size() {
         let button = |json: &str| {
             let node = parse_ui_node(&serde_json::from_str(json).unwrap()).unwrap();
             let Some(UiNodeKind::Button(button)) = node.kind else { panic!("expected button") };
             button
         };
         let next = button(r#"{"type":"button","id":"next","icon":"next","size":"extra_large"}"#);
-        assert_eq!((next.size(), next.icon_name.as_str()), (UiButtonSize::ExtraLarge, "next"));
-        assert_eq!(button(r#"{"type":"button","size":"large"}"#).size(), UiButtonSize::Large);
+        assert_eq!((next.size(), next.icon_name.as_str()), (UiSize::ExtraLarge, "next"));
+        assert_eq!(button(r#"{"type":"button","size":"large"}"#).size(), UiSize::Large);
         for plain in [r#"{"type":"button"}"#, r#"{"type":"button","size":"giant"}"#] {
-            assert_eq!(button(plain).size(), UiButtonSize::Default);
+            assert_eq!(button(plain).size(), UiSize::Default);
         }
+        let metric = serde_json::json!({"type": "metric", "value": "4:12", "size": "extra_large"});
+        let Some(UiNodeKind::Metric(metric)) = parse_ui_node(&metric).unwrap().kind else { panic!("expected metric") };
+        assert_eq!(metric.size(), UiSize::ExtraLarge);
+    }
+
+    #[test]
+    fn nothing_vibrates_unless_the_extension_asks() {
+        let button = |json: serde_json::Value| {
+            let Some(UiNodeKind::Button(button)) = parse_ui_node(&json).unwrap().kind else { panic!("expected button") };
+            button.haptic()
+        };
+        assert_eq!(button(serde_json::json!({"type": "button"})), UiHaptic::None);
+        assert_eq!(button(serde_json::json!({"type": "button", "haptic": "buzz"})), UiHaptic::None);
+        assert_eq!(button(serde_json::json!({"type": "button", "haptic": "double"})), UiHaptic::Double);
+        let message = parse_extension_stdout(r#"{"type":"haptic","effect":"heavy"}"#);
+        assert!(matches!(message, Ok(ParsedStdout::Haptic(UiHaptic::Heavy))));
     }
 
     #[test]

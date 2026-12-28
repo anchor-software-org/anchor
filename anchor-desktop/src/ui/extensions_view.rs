@@ -3,7 +3,7 @@
 
 use anchor_core::{COMMUNITY_FOLDER, CommunityExtension, CommunityState, ExtensionRecord};
 use anchor_sdk::ui::{
-    ExtensionStatus, UiButtonSize, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiTone,
+    ExtensionStatus, UiEmphasis, UiEvent, UiEventPayload, UiNode, UiNodeKind, UiSize, UiTone,
 };
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -844,7 +844,11 @@ impl AnchorApp {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(16.0))
+                                .text_size(px(match m.size() {
+                                    UiSize::Default => 16.0,
+                                    UiSize::Large => 24.0,
+                                    UiSize::ExtraLarge => 40.0,
+                                }))
                                 .text_color(tone_color(m.tone))
                                 .child(m.value.clone()),
                         )
@@ -883,9 +887,9 @@ impl AnchorApp {
                     b
                 };
                 let (height, text_size) = match btn.size() {
-                    UiButtonSize::Default => (30.0, 12.0),
-                    UiButtonSize::Large => (44.0, 14.0),
-                    UiButtonSize::ExtraLarge => (88.0, 18.0),
+                    UiSize::Default => (30.0, 12.0),
+                    UiSize::Large => (44.0, 14.0),
+                    UiSize::ExtraLarge => (88.0, 18.0),
                 };
                 let icon_color = match tone {
                     UiTone::Primary => theme::ink(),

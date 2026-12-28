@@ -390,6 +390,7 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
         when {
             isFullscreen -> isFullscreen = false
             drawerState.isOpen -> scope.launch { drawerState.close() }
+            focusedExtensionId != null -> focusedExtensionId = null
             currentScreen != Screen.Main -> currentScreen = Screen.Main
         }
     }
@@ -555,9 +556,11 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
                     extensionsPlugin = viewModel.extensionsPlugin,
                     isConnected = connectionState.status == ConnectionStatus.CONNECTED,
                     focusedExtensionId = focusedExtensionId,
+                    hapticsEnabled = hapticsEnabled,
+                    onOpen = { focusedExtensionId = it },
                     onBack = {
+                        if (focusedExtensionId == null) currentScreen = Screen.Main
                         focusedExtensionId = null
-                        currentScreen = Screen.Main
                     },
                     onMenuClick = { scope.launch { drawerState.open() } }
                 )
