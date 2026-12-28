@@ -129,7 +129,6 @@ class AnchorNotificationListener : NotificationListenerService() {
         // Allow other Anchor notifications through (e.g. test notifications).
         val notification = sbn.notification ?: return
         if (sbn.packageName == applicationContext.packageName &&
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
             (notification.channelId == "anchor_desktop_notifications" ||
              notification.channelId == "anchor_media")) {
             Log.d(TAG, "Foghorn: skipping Anchor self-notification (channel=${notification.channelId})")

@@ -223,7 +223,7 @@ class VideoPlugin(
                     Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
                     Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
                 )
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            } else {
                 surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
             }
         }
@@ -419,7 +419,6 @@ class VideoPlugin(
     }
 
     private fun decoderSupportsLowLatency(name: String): Boolean {
-        if (android.os.Build.VERSION.SDK_INT < 30) return false
         return try {
             val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
             val info = list.codecInfos.firstOrNull { it.name == name } ?: return false
@@ -443,13 +442,7 @@ class VideoPlugin(
                 } catch (_: Exception) { continue }
                 val vc = caps.videoCapabilities ?: continue
                 if (!vc.isSizeSupported(width, height)) continue
-                val isSoftware = if (android.os.Build.VERSION.SDK_INT >= 29) {
-                    info.isSoftwareOnly
-                } else {
-                    val n = info.name.lowercase()
-                    n.startsWith("omx.google.") || n.contains(".sw.") || n.contains("software")
-                }
-                if (isSoftware) software += info.name else hardware += info.name
+                if (info.isSoftwareOnly) software += info.name else hardware += info.name
             }
         } catch (e: Exception) {
             Log.w(TAG, "MediaCodecList enumeration failed: ${e.message}")
