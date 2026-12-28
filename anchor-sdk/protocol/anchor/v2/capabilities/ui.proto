@@ -28,6 +28,14 @@ enum UiEmphasis {
   UI_EMPHASIS_MONO = 4;
 }
 
+// How much room a button takes. Each app picks sizes that suit its screen.
+enum UiButtonSize {
+  UI_BUTTON_SIZE_DEFAULT = 0;
+  UI_BUTTON_SIZE_LARGE = 1;
+  // For the one button people press without looking.
+  UI_BUTTON_SIZE_EXTRA_LARGE = 2;
+}
+
 enum ExtensionStatus {
   EXTENSION_STATUS_STOPPED = 0;
   EXTENSION_STATUS_RUNNING = 1;
@@ -91,6 +99,7 @@ message UiButton {
   string icon_name = 3;
   UiTone tone = 4;
   bool disabled = 5;
+  UiButtonSize size = 6;
 }
 
 message UiToggle {

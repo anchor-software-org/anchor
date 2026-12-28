@@ -57,6 +57,7 @@ pub type UiProgress = v2::capabilities::ui::UiProgress;
 pub type UiMetric = v2::capabilities::ui::UiMetric;
 pub type UiDivider = v2::capabilities::ui::UiDivider;
 pub type UiButton = v2::capabilities::ui::UiButton;
+pub type UiButtonSize = v2::capabilities::ui::UiButtonSize;
 pub type UiToggle = v2::capabilities::ui::UiToggle;
 pub type UiSlider = v2::capabilities::ui::UiSlider;
 pub type UiSelectOption = v2::capabilities::ui::UiSelectOption;

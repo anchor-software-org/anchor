@@ -72,7 +72,8 @@ Open **Extensions**, click **Install from folder**, and choose the folder that h
 
 - **Layouts:** `vstack` (`gap`, `children`), `hstack` (`gap`, `children`), `grid` (`columns`, `gap`, `children`), `card` (`title`, `subtitle`, `children`)
 - **Display:** `text` (`text`, `emphasis`: `title|subtitle|body|caption|mono`, `tone`), `badge` (`text`, `tone`), `progress` (`label`, `value` `0.0..1.0`, `tone`), `metric` (`label`, `value`, `unit`, `tone`), `divider`
-- **Controls:** `button` (`id`, `label`, `icon`, `tone`, `disabled`), `toggle` (`id`, `label`, `checked`, `disabled`), `slider` (`id`, `label`, `min`, `max`, `step`, `value`, `unit`, `optimistic`, `disabled`), `select` (`id`, `label`, `options`, `selected`, `disabled`), `text_input` (`id`, `label`, `placeholder`, `value`, `submit_label`, `disabled`)
+- **Controls:** `button` (`id`, `label`, `icon`, `tone`, `disabled`, `size`: `default|large|extra_large`), `toggle` (`id`, `label`, `checked`, `disabled`), `slider` (`id`, `label`, `min`, `max`, `step`, `value`, `unit`, `optimistic`, `disabled`), `select` (`id`, `label`, `options`, `selected`, `disabled`), `text_input` (`id`, `label`, `placeholder`, `value`, `submit_label`, `disabled`)
+- **Button size:** on the phone, `large` and `extra_large` buttons fill the width they're given and are much taller. Use `extra_large` for one button people press without looking. Older versions of Anchor ignore `size` and draw a normal button.
 - **Semantic tones:** `default`, `primary`, `success`, `warning`, `danger`, `muted` (mapped to the user's active Anchor theme on both Desktop and Android).
 
 ---

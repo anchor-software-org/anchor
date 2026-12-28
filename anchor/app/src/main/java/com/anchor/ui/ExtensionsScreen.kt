@@ -5,11 +5,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -17,9 +15,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.anchor.R
@@ -246,7 +246,16 @@ fun ExtensionIcon(iconName: String, iconPng: ByteArray) {
         )
         return
     }
-    val resId = when (iconName.trim().lowercase()) {
+    Icon(
+        painter = painterResource(extensionIconRes(iconName)),
+        contentDescription = iconName,
+        tint = AnchorSky,
+        modifier = Modifier.size(20.dp),
+    )
+}
+
+private fun extensionIconRes(iconName: String): Int =
+    when (iconName.trim().lowercase()) {
         "bell", "notif", "notifications" -> R.drawable.ic_bell
         "camera", "video" -> R.drawable.ic_camera
         "clipboard", "copy" -> R.drawable.ic_clipboard
@@ -256,18 +265,14 @@ fun ExtensionIcon(iconName: String, iconPng: ByteArray) {
         "mouse", "pointer" -> R.drawable.ic_mouse_pointer
         "music", "audio", "media" -> R.drawable.ic_music
         "palette", "color", "lightbulb", "light", "lamp" -> R.drawable.ic_palette
+        "next" -> R.drawable.ic_skip_next
+        "pause" -> R.drawable.ic_pause
         "play", "power", "bolt" -> R.drawable.ic_play
+        "previous" -> R.drawable.ic_skip_prev
         "send" -> R.drawable.ic_send
         "terminal", "shell", "cpu", "code" -> R.drawable.ic_terminal
         else -> R.drawable.ic_sliders
     }
-    Icon(
-        painter = painterResource(resId),
-        contentDescription = iconName,
-        tint = AnchorSky,
-        modifier = Modifier.size(20.dp),
-    )
-}
 
 private fun toneColor(tone: UiTone): Color = when (tone) {
     UiTone.UI_TONE_PRIMARY -> ActiveAnchorPalette.accent
@@ -278,8 +283,14 @@ private fun toneColor(tone: UiTone): Color = when (tone) {
     else -> ActiveAnchorPalette.textPrimary
 }
 
+/** [fillWidth] makes a button as wide as the grid column it's in. */
 @Composable
-private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) {
+internal fun RenderUiNode(
+    extId: String,
+    node: UiNode,
+    plugin: ExtensionsPlugin,
+    fillWidth: Boolean = false,
+) {
     when (node.kindCase) {
         UiNode.KindCase.VSTACK -> {
             val v = node.vstack
@@ -316,7 +327,7 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
                     ) {
                         rowItems.forEach { child ->
                             Box(modifier = Modifier.weight(1f)) {
-                                RenderUiNode(extId, child, plugin)
+                                RenderUiNode(extId, child, plugin, fillWidth = true)
                             }
                         }
                         repeat(cols - rowItems.size) {
@@ -425,13 +436,31 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
             } else {
                 toneColor(btn.tone)
             }
+            val (height, textSize) = when (btn.size) {
+                UiButtonSize.UI_BUTTON_SIZE_LARGE -> 80.dp to 18.sp
+                UiButtonSize.UI_BUTTON_SIZE_EXTRA_LARGE -> 200.dp to 28.sp
+                else -> 48.dp to 14.sp
+            }
+            val fill = fillWidth || height > 48.dp
             Button(
                 onClick = { plugin.sendClick(extId, btn.id) },
+                modifier = Modifier
+                    .then(if (fill) Modifier.fillMaxWidth() else Modifier)
+                    .heightIn(min = height),
                 enabled = !btn.disabled,
                 shape = RectangleShape,
                 colors = ButtonDefaults.buttonColors(containerColor = bg, contentColor = fg),
+                contentPadding = PaddingValues(horizontal = if (fill) 8.dp else 20.dp, vertical = 8.dp),
             ) {
-                Text(btn.label, fontSize = 13.sp)
+                if (btn.iconName.isNotEmpty()) {
+                    Icon(
+                        painter = painterResource(extensionIconRes(btn.iconName)),
+                        contentDescription = null,
+                        modifier = Modifier.size(with(LocalDensity.current) { textSize.toDp() } + 4.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(btn.label, fontSize = textSize, textAlign = TextAlign.Center)
             }
         }
         UiNode.KindCase.TOGGLE -> {
@@ -499,24 +528,25 @@ private fun RenderUiNode(extId: String, node: UiNode, plugin: ExtensionsPlugin) 
                 if (sel.label.isNotEmpty()) {
                     Text(sel.label, color = NordLight2, fontSize = 12.sp)
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     sel.optionsList.forEach { opt ->
                         val active = opt.value == sel.selected
                         Text(
                             text = opt.label,
                             color = if (active) NordDark0 else ActiveAnchorPalette.textPrimary,
-                            fontSize = 12.sp,
+                            fontSize = 14.sp,
                             modifier = Modifier
+                                .heightIn(min = 48.dp)
                                 .background(if (active) AnchorSky else NordDark2)
                                 .clickable(enabled = !sel.disabled) {
                                     plugin.sendSelect(extId, sel.id, opt.value)
                                 }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .wrapContentHeight(),
                         )
                     }
                 }

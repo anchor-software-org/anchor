@@ -26,7 +26,7 @@ use anchor_sdk::{
     LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent,
     ui::{
         self, ExtensionCatalog, ExtensionControlAction, ExtensionDescriptor, ExtensionStatus,
-        MAX_ICON_PNG_BYTES, UiBadge, UiButton, UiCard, UiDivider, UiEmphasis, UiEvent,
+        MAX_ICON_PNG_BYTES, UiBadge, UiButton, UiButtonSize, UiCard, UiDivider, UiEmphasis, UiEvent,
         UiEventPayload, UiGrid, UiHStack, UiMetric, UiNode, UiNodeKind, UiProgress, UiSelect,
         UiSelectOption, UiSlider, UiText, UiTextInput, UiToast, UiToggle, UiTone, UiTree,
         UiTreeUpdate, UiVStack, validate_ui_tree,
@@ -1167,6 +1167,14 @@ fn parse_emphasis(s: Option<&str>) -> UiEmphasis {
     }
 }
 
+fn parse_button_size(s: Option<&str>) -> UiButtonSize {
+    match s.unwrap_or("default").to_ascii_lowercase().as_str() {
+        "large" => UiButtonSize::Large,
+        "extra_large" => UiButtonSize::ExtraLarge,
+        _ => UiButtonSize::Default,
+    }
+}
+
 fn parse_children(v: &serde_json::Value) -> Result<Vec<UiNode>, String> {
     let Some(arr) = v.get("children").and_then(|c| c.as_array()) else {
         return Ok(Vec::new());
@@ -1233,6 +1241,7 @@ fn parse_ui_node(v: &serde_json::Value) -> Result<UiNode, String> {
             icon_name: s("icon"),
             tone,
             disabled: b("disabled"),
+            size: parse_button_size(v.get("size").and_then(|x| x.as_str())) as i32,
         }),
         "toggle" | "switch" => UiNodeKind::Toggle(UiToggle {
             id: s("id"),
@@ -1334,6 +1343,21 @@ mod tests {
             capabilities: vec!["org.anchor.clipboard".into()],
         };
         assert!(validate_manifest(&bad_cap).is_err());
+    }
+
+    #[test]
+    fn buttons_take_a_size_and_an_icon() {
+        let button = |json: &str| {
+            let node = parse_ui_node(&serde_json::from_str(json).unwrap()).unwrap();
+            let Some(UiNodeKind::Button(button)) = node.kind else { panic!("expected button") };
+            button
+        };
+        let next = button(r#"{"type":"button","id":"next","icon":"next","size":"extra_large"}"#);
+        assert_eq!((next.size(), next.icon_name.as_str()), (UiButtonSize::ExtraLarge, "next"));
+        assert_eq!(button(r#"{"type":"button","size":"large"}"#).size(), UiButtonSize::Large);
+        for plain in [r#"{"type":"button"}"#, r#"{"type":"button","size":"giant"}"#] {
+            assert_eq!(button(plain).size(), UiButtonSize::Default);
+        }
     }
 
     #[test]
