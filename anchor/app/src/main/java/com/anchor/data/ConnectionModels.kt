@@ -28,5 +28,8 @@ data class ConnectionState(
     val status: ConnectionStatus = ConnectionStatus.DISCONNECTED,
     val host: String = "",
     val port: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+    val deviceId: String? = null,
+    /** Null if the desktop dialled this phone. */
+    val path: LinkPath? = null,
 )

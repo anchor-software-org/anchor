@@ -8,8 +8,8 @@ import org.junit.Test
 
 class ReconnectPolicyTest {
 
-    private fun dev(id: String?, ip: String, name: String = id ?: "?", wired: Boolean = false) =
-        DiscoveredDevice(deviceId = id, name = name, ip = ip, port = 5027, wired = wired)
+    private fun dev(id: String?, ip: String, name: String = id ?: "?", wired: Boolean = false, preferUsb: Boolean = true) =
+        DiscoveredDevice(deviceId = id, name = name, ip = ip, port = 5027, wired = wired, preferUsb = preferUsb)
 
     // --- Priority 1: last device visible on mDNS ---
 
@@ -35,28 +35,15 @@ class ReconnectPolicyTest {
         assertEquals("10.0.0.5", target)
     }
 
-    // --- Priority 2: fall back to any other saved device on mDNS ---
-
     @Test
-    fun lastDeviceOfflineFallsBackToOtherSavedOnMdns() {
-        val target = ReconnectPolicy.pickTarget(
-            discovered = listOf(dev("B", "10.0.0.6")), // A not present
-            savedDeviceIds = setOf("A", "B"),
-            lastConnectedDeviceId = "A",
-            lastConnectedIp = "10.0.0.99"
-        )
-        assertEquals("10.0.0.6", target)
-    }
+    fun neverPicksAnotherSavedDesktop() {
+        val other = listOf(dev("B", "10.0.0.6"), dev("B", "192.168.42.11", wired = true))
+        fun target(last: String?, ip: String?) =
+            ReconnectPolicy.pickTarget(other, setOf("A", "B"), last, ip)
 
-    @Test
-    fun noLastDeviceButSavedDeviceOnMdns() {
-        val target = ReconnectPolicy.pickTarget(
-            discovered = listOf(dev("B", "10.0.0.6")),
-            savedDeviceIds = setOf("B"),
-            lastConnectedDeviceId = null,
-            lastConnectedIp = null
-        )
-        assertEquals("10.0.0.6", target)
+        assertEquals("10.0.0.99", target("A", "10.0.0.99"))
+        assertNull(target("A", null))
+        assertNull(target(null, null))
     }
 
     @Test
@@ -71,7 +58,7 @@ class ReconnectPolicyTest {
         assertEquals("10.0.0.99", target) // falls through to stored IP, not C
     }
 
-    // --- Priority 3: blind stored-IP attempt ---
+    // --- Priority 2: blind stored-IP attempt ---
 
     @Test
     fun nothingOnMdnsUsesStoredIp() {
@@ -112,20 +99,6 @@ class ReconnectPolicyTest {
     }
 
     @Test
-    fun otherSavedDeviceOnWiredAndWifiPrefersWiredIp() {
-        val target = ReconnectPolicy.pickTarget(
-            discovered = listOf(
-                dev("B", "10.0.0.6"),
-                dev("B", "192.168.42.11", wired = true),
-            ),
-            savedDeviceIds = setOf("A", "B"),
-            lastConnectedDeviceId = "A", // A absent entirely
-            lastConnectedIp = "10.0.0.99"
-        )
-        assertEquals("192.168.42.11", target)
-    }
-
-    @Test
     fun wiredFallbackBeatsStoredIp() {
         val target = ReconnectPolicy.pickTarget(
             discovered = listOf(dev("A", "192.168.42.10", wired = true)),
@@ -134,6 +107,53 @@ class ReconnectPolicyTest {
             lastConnectedIp = "10.0.0.99"
         )
         assertEquals("192.168.42.10", target)
+    }
+
+    @Test
+    fun wifiFirstUsesWifiWhenBothWork() {
+        val usb = dev("A", "192.168.42.10", wired = true, preferUsb = false)
+        fun target(vararg found: DiscoveredDevice) =
+            ReconnectPolicy.pickTarget(found.toList(), setOf("A"), "A", "10.0.0.99")
+
+        assertEquals("10.0.0.5", target(usb, dev("A", "10.0.0.5")))
+        assertEquals("192.168.42.10", target(usb))
+        // The cable's address found by mDNS isn't Wi-Fi.
+        assertEquals("192.168.42.10", target(usb, dev("A", "192.168.42.10")))
+    }
+
+    @Test
+    fun waitsForWifiOnlyWhenItIsPreferredAndMissing() {
+        val usb = dev("A", "192.168.42.10", wired = true, preferUsb = false)
+        assertEquals(true, ReconnectPolicy.shouldWaitForWifi(listOf(usb)))
+        assertEquals(true, ReconnectPolicy.shouldWaitForWifi(listOf(usb, dev("B", "10.0.0.6"))))
+        assertEquals(false, ReconnectPolicy.shouldWaitForWifi(listOf(usb, dev("A", "10.0.0.5"))))
+        assertEquals(false, ReconnectPolicy.shouldWaitForWifi(listOf(usb.copy(preferUsb = true))))
+        assertEquals(false, ReconnectPolicy.shouldWaitForWifi(emptyList()))
+    }
+
+    @Test
+    fun leavesUsbOnlyWhenThatDesktopPrefersWifi() {
+        val usb = dev("A", "192.168.42.10", wired = true, preferUsb = false)
+        assertEquals(true, ReconnectPolicy.prefersWifi(listOf(usb), "A"))
+        assertEquals(false, ReconnectPolicy.prefersWifi(listOf(usb), "B"))
+        assertEquals(false, ReconnectPolicy.prefersWifi(listOf(usb.copy(preferUsb = true)), "A"))
+        assertEquals(false, ReconnectPolicy.prefersWifi(emptyList(), "A"))
+    }
+
+    // --- Moving a live connection to USB ---
+
+    @Test
+    fun liveConnectionMovesToUsbOnlyWhenPreferredAndTheSameDesktop() {
+        val usb = dev("A", "192.168.42.10", wired = true)
+        fun move(found: DiscoveredDevice, id: String? = "A", host: String = "my-pc") =
+            ReconnectPolicy.usbUpgrade(listOf(found), id, host)
+
+        assertEquals("192.168.42.10", move(usb))
+        assertNull("already on USB", move(usb, host = "192.168.42.10"))
+        assertNull("another desktop", move(usb, id = "B"))
+        assertNull("unknown desktop", move(dev(null, "192.168.42.10", wired = true), id = null))
+        assertNull("Wi-Fi first", move(usb.copy(preferUsb = false)))
+        assertNull("not a cable", move(dev("A", "10.0.0.5")))
     }
 
     // --- Nothing to do ---

@@ -133,6 +133,7 @@ name = "anchor-sdk"
 version = "2.1.0"
 dependencies = [
  "bytes",
+ "if-addrs",
  "prost",
  "prost-build",
  "quinn",

@@ -264,6 +264,52 @@ enum BtCmd {
     ClearError,
 }
 
+fn connected_phones(state: &BluetoothState) -> Vec<[u8; 6]> {
+    state
+        .peer_bindings
+        .values()
+        .copied()
+        .filter(|mac| {
+            state.adapter.powered && state.devices.iter().any(|d| d.address == *mac && d.connected)
+        })
+        .collect()
+}
+
+async fn set_route(
+    backend: &Arc<dyn BluetoothBackend>,
+    mac: [u8; 6],
+    to_pc: bool,
+) -> Result<(), String> {
+    let backend = backend.clone();
+    tokio::task::spawn_blocking(move || backend.set_call_audio_route(mac, to_pc))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+/// The audio card can appear a little after the phone connects.
+const MAX_ROUTE_TRIES: u8 = 5;
+
+/// Route each phone to the PC once per connection, so moving a call back to the
+/// phone isn't undone. `tries` holds the attempts for each connected phone.
+async fn route_new_phones(
+    state: &BluetoothState,
+    backend: &Arc<dyn BluetoothBackend>,
+    tries: &mut HashMap<[u8; 6], u8>,
+) {
+    let phones = connected_phones(state);
+    tries.retain(|mac, _| phones.contains(mac));
+    if !state.auto_route_audio {
+        return;
+    }
+    for mac in phones {
+        let count = tries.entry(mac).or_default();
+        if *count < MAX_ROUTE_TRIES {
+            let routed = set_route(backend, mac, true).await.is_ok();
+            *count = if routed { MAX_ROUTE_TRIES } else { *count + 1 };
+        }
+    }
+}
+
 /// Cheap-to-clone actor handle for Bluetooth links and HFP/A2DP call audio.
 #[derive(Clone)]
 pub struct BluetoothHandle {
@@ -373,8 +419,10 @@ impl BluetoothHandle {
 
             let mut events_rx = peers.subscribe();
             let mut open_call_caps: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
+            let mut auto_routed = HashMap::new();
 
             loop {
+                route_new_phones(&state, &backend, &mut auto_routed).await;
                 tokio::select! {
                     ev = events_rx.recv() => {
                         match ev {
@@ -776,25 +824,15 @@ impl BluetoothHandle {
                     }
                     BtCmd::SetAutoRouteAudio(enabled, reply) => {
                         state.auto_route_audio = enabled;
-                        // Immediately apply to any currently connected bound device so toggling
-                        // Off releases PC audio right away and toggling On enables audio-gateway.
-                        let connected_macs: Vec<[u8; 6]> = state
-                            .peer_bindings
-                            .values()
-                            .copied()
-                            .filter(|mac| {
-                                state
-                                    .devices
-                                    .iter()
-                                    .any(|d| d.address == *mac && d.connected)
-                            })
-                            .collect();
-                        for mac in connected_macs {
-                            let b = backend.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                b.set_call_audio_route(mac, enabled)
-                            })
-                            .await;
+                        // A phone may have connected since the last refresh.
+                        do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                        if enabled {
+                            auto_routed.clear();
+                            route_new_phones(&state, &backend, &mut auto_routed).await;
+                        } else {
+                            for mac in connected_phones(&state) {
+                                let _ = set_route(&backend, mac, false).await;
+                            }
                         }
                         do_refresh(&mut state, &peers, &backend, &state_tx).await;
                         let _ = reply.send(());

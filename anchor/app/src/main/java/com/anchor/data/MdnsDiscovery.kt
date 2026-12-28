@@ -21,6 +21,10 @@ data class DiscoveredDevice(
     val certificateDer: ByteArray? = null,
     /** True when discovered over USB tethering (see [WiredDiscovery]). */
     val wired: Boolean = false,
+    /** The desktop's "Preferred connection link" setting. Sent only over USB. */
+    val preferUsb: Boolean = true,
+    /** The mDNS name, which is all Android reports when the desktop goes away. */
+    val serviceName: String? = null,
 )
 
 /** Reassembles the bounded TXT chunks emitted by the desktop mDNS advertiser. */
@@ -37,6 +41,18 @@ internal fun decodeCertificateAdvertisement(attrs: Map<String, ByteArray>): Byte
     return runCatching { java.util.Base64.getUrlDecoder().decode(encoded) }
         .getOrNull()
         ?.takeIf { it.isNotEmpty() && it.size <= 4096 }
+}
+
+/** Adds a desktop, replacing its older entry. A desktop answers on every
+ * network it shares with the phone; its Wi-Fi address is kept over the cable's. */
+internal fun addFound(
+    devices: List<DiscoveredDevice>,
+    found: DiscoveredDevice,
+    overCable: Boolean,
+): List<DiscoveredDevice> {
+    val sameDesktop = { it: DiscoveredDevice -> found.deviceId != null && it.deviceId == found.deviceId }
+    if (overCable && devices.any(sameDesktop)) return devices
+    return devices.filterNot { it.ip == found.ip || sameDesktop(it) } + found
 }
 
 /** A comparison-only number shown on both acceptance prompts. It is derived
@@ -121,7 +137,6 @@ class MdnsDiscovery(context: Context) {
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 Log.d(TAG, "Service lost: ${serviceInfo.serviceName}")
-                // Drop by matching service name (carried in DiscoveredDevice.name fallback).
                 removeByServiceName(serviceInfo.serviceName)
             }
         }
@@ -201,14 +216,15 @@ class MdnsDiscovery(context: Context) {
             ip = ip,
             port = info.port,
             certificateDer = certificateDer,
+            serviceName = info.serviceName,
         )
         Log.i(TAG, "Resolved: $deviceName at $ip:${info.port} (id=$deviceId)")
 
-        _devices.value = _devices.value
-            .filterNot { it.ip == device.ip || (deviceId != null && it.deviceId == deviceId) } + device
+        val overCable = WiredProbe.interfaceIndexFor(ip) != 0
+        _devices.value = addFound(_devices.value, device, overCable)
     }
 
     private fun removeByServiceName(serviceName: String) {
-        _devices.value = _devices.value.filterNot { it.name == serviceName }
+        _devices.value = _devices.value.filterNot { it.serviceName == serviceName }
     }
 }

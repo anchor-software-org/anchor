@@ -102,6 +102,15 @@ class FileTransferPlugin(
     /** Recent transfers, newest first — observed by the Files screen. */
     val history: StateFlow<List<TransferRecord>> = _history.asStateFlow()
 
+    private val sending = java.util.concurrent.atomic.AtomicInteger()
+
+    /** True while a file is being sent or received. */
+    val isBusy: Boolean
+        get() = sending.get() > 0 || runCatching {
+            val now = System.currentTimeMillis()
+            incoming.values.any { now - it.lastActivityMs < STALE_AFTER_MS }
+        }.getOrDefault(true)
+
     fun clearHistory() {
         _history.value = emptyList()
     }
@@ -400,7 +409,12 @@ class FileTransferPlugin(
         }
         scope.launch(Dispatchers.IO) {
             if (sdkCapability != null) {
-                sendFileSdk(uri, sdkCapability!!, smsTransferId)
+                sending.incrementAndGet()
+                try {
+                    sendFileSdk(uri, sdkCapability!!, smsTransferId)
+                } finally {
+                    sending.decrementAndGet()
+                }
                 return@launch
             }
             val resolver = context.contentResolver

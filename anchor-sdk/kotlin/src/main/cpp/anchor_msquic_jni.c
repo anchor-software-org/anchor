@@ -137,7 +137,7 @@ static void anchor_push_payload(anchor_connection_t *anchor, anchor_event_kind_t
 static void anchor_set_error(anchor_connection_t *anchor, const char *message, QUIC_STATUS status);
 static void anchor_wait_for_shutdown(anchor_connection_t *anchor);
 static void anchor_listener_release(anchor_listener_t *listener);
-static void anchor_connection_close_and_free(anchor_connection_t *anchor);
+static void anchor_connection_close_and_free(anchor_connection_t *anchor, QUIC_CONNECTION_SHUTDOWN_FLAGS flags);
 static QUIC_STATUS QUIC_API anchor_stream_callback(HQUIC stream, void *context,
     QUIC_STREAM_EVENT *event);
 
@@ -504,7 +504,7 @@ JNIEXPORT jlong JNICALL
 Java_org_anchor_sdk_MsQuicTransport_nativeCreate(
     JNIEnv *env, jobject instance, jstring host, jint port, jstring server_name,
     jbyteArray expected_fingerprint, jstring certificate_path, jstring private_key_path,
-    jstring trusted_certificate_path, jboolean pairing_bootstrap) {
+    jstring trusted_certificate_path, jboolean pairing_bootstrap, jint interface_index) {
     (void)instance;
     if ((!pairing_bootstrap && (*env)->GetArrayLength(env, expected_fingerprint) != 32) ||
         (pairing_bootstrap && (*env)->GetArrayLength(env, expected_fingerprint) != 0)) return 0;
@@ -611,6 +611,13 @@ Java_org_anchor_sdk_MsQuicTransport_nativeCreate(
     failed_step = "SetParam(remote address)";
     if (QUIC_FAILED(status = anchor->api->SetParam(
             anchor->connection, QUIC_PARAM_CONN_REMOTE_ADDRESS, sizeof(remote_address), &remote_address))) goto error;
+    if (interface_index > 0) {
+        uint32_t local_interface = (uint32_t)interface_index;
+        failed_step = "SetParam(local interface)";
+        if (QUIC_FAILED(status = anchor->api->SetParam(
+                anchor->connection, QUIC_PARAM_CONN_LOCAL_INTERFACE,
+                sizeof(local_interface), &local_interface))) goto error;
+    }
     failed_step = "ConnectionStart";
     if (QUIC_FAILED(status = anchor->api->ConnectionStart(
             anchor->connection, anchor->configuration, QUIC_ADDRESS_FAMILY_UNSPEC,
@@ -891,10 +898,10 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSendDatagram(
     }
 }
 
-static void anchor_connection_close_and_free(anchor_connection_t *anchor) {
+static void anchor_connection_close_and_free(anchor_connection_t *anchor, QUIC_CONNECTION_SHUTDOWN_FLAGS flags) {
     if (anchor == NULL) return;
     if (anchor->connection != NULL) {
-        anchor->api->ConnectionShutdown(anchor->connection, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT, 0);
+        anchor->api->ConnectionShutdown(anchor->connection, flags, 0);
         anchor_wait_for_shutdown(anchor);
         anchor->api->ConnectionClose(anchor->connection);
     }
@@ -932,11 +939,22 @@ static void anchor_connection_close_and_free(anchor_connection_t *anchor) {
     }
 }
 
+static void *anchor_notify_and_free(void *anchor) {
+    anchor_connection_close_and_free(anchor, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE);
+    return NULL;
+}
+
 JNIEXPORT void JNICALL
-Java_org_anchor_sdk_MsQuicTransport_nativeClose(JNIEnv *env, jobject instance, jlong handle) {
+Java_org_anchor_sdk_MsQuicTransport_nativeClose(JNIEnv *env, jobject instance, jlong handle, jboolean notify) {
     (void)env; (void)instance;
     anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
-    anchor_connection_close_and_free(anchor);
+    // Telling the peer waits for its answer, so that happens on its own thread.
+    pthread_t thread;
+    if (notify && pthread_create(&thread, NULL, anchor_notify_and_free, anchor) == 0) {
+        pthread_detach(thread);
+        return;
+    }
+    anchor_connection_close_and_free(anchor, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT);
 }
 
 static QUIC_STATUS QUIC_API anchor_listener_callback(
@@ -1203,19 +1221,19 @@ Java_org_anchor_sdk_MsQuicListener_nativePollAccepted(JNIEnv *env, jobject insta
     jclass accepted_class = (*env)->FindClass(env, "org/anchor/sdk/MsQuicListener$NativeAccepted");
     if (accepted_class == NULL) {
         free(cert_copy);
-        anchor_connection_close_and_free(conn);
+        anchor_connection_close_and_free(conn, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT);
         return NULL;
     }
     jmethodID ctor = (*env)->GetMethodID(env, accepted_class, "<init>", "(J[BJ)V");
     if (ctor == NULL) {
         free(cert_copy);
-        anchor_connection_close_and_free(conn);
+        anchor_connection_close_and_free(conn, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT);
         return NULL;
     }
     jbyteArray cert_array = (*env)->NewByteArray(env, (jsize)cert_len);
     if (cert_array == NULL) {
         free(cert_copy);
-        anchor_connection_close_and_free(conn);
+        anchor_connection_close_and_free(conn, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT);
         return NULL;
     }
     if (cert_len > 0 && cert_copy != NULL) {
@@ -1262,7 +1280,7 @@ Java_org_anchor_sdk_MsQuicListener_nativeClose(JNIEnv *env, jobject instance, jl
 
     while (accepted != NULL) {
         anchor_accepted_node_t *next = accepted->next;
-        anchor_connection_close_and_free(accepted->conn);
+        anchor_connection_close_and_free(accepted->conn, QUIC_CONNECTION_SHUTDOWN_FLAG_SILENT);
         free(accepted);
         accepted = next;
     }

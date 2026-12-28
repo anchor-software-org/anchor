@@ -3,6 +3,10 @@ package com.anchor.presentation
 import androidx.compose.ui.graphics.toArgb
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.util.Log
 import com.anchor.R
 import androidx.lifecycle.AndroidViewModel
@@ -10,10 +14,18 @@ import androidx.lifecycle.viewModelScope
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
+import com.anchor.data.AutoConnect
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.DeviceListEntry
+import com.anchor.data.Dial
+import com.anchor.data.DialedBy
+import com.anchor.data.LinkAction
+import com.anchor.data.LinkEvent
+import com.anchor.data.LinkPath
+import com.anchor.data.LinkState
 import com.anchor.data.MdnsDiscovery
 import com.anchor.data.PairedDeviceDisplay
+import com.anchor.data.ReconnectPolicy
 import com.anchor.data.TrustedDeviceEntry
 import com.anchor.data.TrustedStore
 import com.anchor.data.WiredDiscovery
@@ -30,6 +42,12 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+
+/** Sent whenever tethering starts or stops. Android has no public name for it. */
+private const val TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
+
+/** Seconds between reconnect attempts, which stop after about two minutes. */
+private val RECONNECT_WAITS = listOf<Long>(5, 5, 10, 15, 25, 30, 30)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -66,11 +84,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setDesktopIp(ip: String) {
         if (ip != _desktopIp.value) {
-            // User is manually typing a desktop address — pause auto-reconnect
-            // so the previous desktop does not hijack the screen mid-edit.
-            manualDisconnect = true
-            reconnectJob?.cancel()
-            reconnectJob = null
+            onLink(LinkEvent.TakeOver)
         }
         _desktopIp.value = ip
         prefs.edit().putString("desktop_ip", ip).apply()
@@ -164,18 +178,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             com.anchor.data.DeviceListMerger.merge(saved, mdns + wired)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    fun startDiscovery() {
-        mdnsDiscovery.start()
-        wiredDiscovery.start()
-    }
-    fun stopDiscovery() {
-        mdnsDiscovery.stop()
-        wiredDiscovery.stop()
-    }
-
     /** Every discovered address path (Wi-Fi and USB) for a desktop. */
     private fun allDiscovered(): List<com.anchor.data.DiscoveredDevice> =
         mdnsDiscovery.devices.value + wiredDiscovery.devices.value
+
+    private fun isUsbAddress(ip: String) = wiredDiscovery.devices.value.any { it.ip == ip }
+
+    private val _autoConnect = MutableStateFlow(
+        prefs.getString("auto_connect", null)?.let { saved -> AutoConnect.entries.find { it.name == saved } }
+            // Before there were three choices.
+            ?: if (prefs.getBoolean("auto_reconnect", true)) AutoConnect.ON else AutoConnect.OFF
+    )
+    val autoConnect = _autoConnect.asStateFlow()
+
+    fun setAutoConnect(mode: AutoConnect) {
+        _autoConnect.value = mode
+        prefs.edit().putString("auto_connect", mode.name).apply()
+        onLink(LinkEvent.SetMode(mode))
+    }
+
+    /** Decides when to connect and when to move between USB and Wi-Fi. */
+    private var link = LinkState.opened(_autoConnect.value, prefs.getBoolean("stopped_by_user", false))
+
+    private val _connectedOverUsb = MutableStateFlow(false)
+    val connectedOverUsb = _connectedOverUsb.asStateFlow()
+
+    /** An attempt is running that the user can replace with their own. */
+    private val _canTakeOver = MutableStateFlow(false)
+    val canTakeOver = _canTakeOver.asStateFlow()
+
+    private var lastDesktop: String? = prefs.getString("last_connected_device_id", null)
+    private var reconnectJob: Job? = null
+
+    private fun lastWifiIps() = trustedStore.devices.mapNotNull { (id, device) ->
+        device.lastIp?.takeIf { it.isNotEmpty() }?.let { id to it }
+    }.toMap()
+
+    private fun onLink(event: LinkEvent) {
+        val (next, action) = link.on(event)
+        if (next.stopped != link.stopped) prefs.edit().putBoolean("stopped_by_user", next.stopped).apply()
+        link = next
+        _connectedOverUsb.value = next.overUsb
+        _canTakeOver.value = next.interruptible
+        if (!next.mayAutoConnect) reconnectJob?.cancel()
+        when (action) {
+            is LinkAction.Switch -> networkPlugin.switchTo(action.path.host, action.deviceId)
+            is LinkAction.Retry -> viewModelScope.launch {
+                delay(500)
+                if (link.mayRetry(action.path)) dialByItself(action.path, action.deviceId)
+            }
+            LinkAction.Cancel -> networkPlugin.cancelAttempt()
+            null -> {}
+        }
+    }
+
+    private fun dialByItself(path: LinkPath, deviceId: String) {
+        if (connectionState.value.status != ConnectionStatus.DISCONNECTED || link.dial != null) return
+        onLink(LinkEvent.Dialing(Dial(path, deviceId, DialedBy.AUTO)))
+        networkPlugin.connect(path.host, deviceId)
+    }
+
+    /** Tries the last desktop for about two minutes, if that's allowed. */
+    private fun reconnectIfWanted() {
+        if (!link.mayAutoConnect || reconnectJob?.isActive == true ||
+            connectionState.value.status != ConnectionStatus.DISCONNECTED
+        ) return
+        reconnectJob = viewModelScope.launch {
+            delay(1000)
+            // USB answers sooner than Wi-Fi does.
+            for (i in 1..6) {
+                if (!ReconnectPolicy.shouldWaitForWifi(link.usable(allDiscovered()))) break
+                delay(500)
+            }
+            for (seconds in RECONNECT_WAITS) {
+                if (!link.mayAutoConnect) return@launch
+                val target = ReconnectPolicy.pickTarget(
+                    discovered = link.usable(allDiscovered()),
+                    savedDeviceIds = trustedStore.devices.keys,
+                    lastConnectedDeviceId = lastDesktop,
+                    lastConnectedIp = lastDesktop?.let { trustedStore.devices[it]?.lastIp },
+                )
+                if (target == null) {
+                    onLink(LinkEvent.NothingToTry)
+                } else {
+                    Log.i("anchor", "Auto-connect to $target")
+                    dialByItself(LinkPath(target, isUsbAddress(target)), lastDesktop!!)
+                }
+                delay(seconds * 1000)
+            }
+            Log.i("anchor", "Auto-connect gave up")
+            onLink(LinkEvent.GiveUp)
+        }
+    }
+
+    /** A live session is only moved when nothing would be interrupted. */
+    private fun isIdle() = !videoPlugin.isReceiving.value &&
+        videoPlugin.streamStatus.value !in setOf("starting", "switching", "streaming", "paused") &&
+        !cameraPlugin.isStreaming.value &&
+        !audioPlugin.isMicStreaming.value && !audioPlugin.micStarting.value &&
+        !audioPlugin.isDesktopAudioPlaying.value && !audioPlugin.playbackStarting.value &&
+        !fileTransferPlugin.isBusy
+
+    private fun usbGone() {
+        wiredDiscovery.forgetDevices()
+        onLink(LinkEvent.UsbGone(lastWifiIps()))
+    }
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            // Unplugging cuts power at once. Android reports tethering seconds later.
+            if (intent.action == Intent.ACTION_POWER_DISCONNECTED) return usbGone()
+            if (intent.action == Intent.ACTION_POWER_CONNECTED) return onLink(LinkEvent.UsbBack)
+            // The interfaces currently shared, such as rndis0.
+            val shared = intent.getStringArrayListExtra("tetherArray") ?: return
+            if (shared.any(com.anchor.data.WiredProbe::isTetheredInterfaceName)) {
+                onLink(LinkEvent.UsbBack)
+                wiredDiscovery.probeSoon()
+            } else {
+                usbGone()
+            }
+        }
+    }
 
     init {
         app.ensurePluginsStarted()
@@ -208,6 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pairNearbyDesktop(device: DeviceListEntry) {
+        onLink(LinkEvent.TakeOver)
         networkPlugin.pairNearby(device)
     }
 
@@ -246,90 +370,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val json = Json.parseToJsonElement(payload).jsonObject
             val type = json["type"]?.jsonPrimitive?.content
 
+            if (type == "connection_closed") onLink(LinkEvent.Closed)
             if (type == "connection_status") {
                 val status = json["status"]?.jsonPrimitive?.content
                 val host = json["host"]?.jsonPrimitive?.content ?: ""
                 val deviceId = json["device_id"]?.jsonPrimitive?.content
+                val dialed = json["dialed"]?.jsonPrimitive?.content != "false"
                 when (status) {
                     "connected" -> {
                         reconnectJob?.cancel()
                         reconnectJob = null
-                        lastConnectedIp = host
-                        lastConnectedDeviceId = deviceId
-                        prefs.edit()
-                            .putString("last_connected_ip", host)
-                            .putString("last_connected_device_id", deviceId)
-                            .apply()
-                        if (deviceId != null && host.isNotEmpty()) {
+                        val usb = json["usb"]?.jsonPrimitive?.content == "true"
+                        onLink(LinkEvent.Connected(deviceId, LinkPath(host, usb).takeIf { dialed }))
+                        lastDesktop = deviceId
+                        prefs.edit().putString("last_connected_device_id", deviceId).apply()
+                        // A USB address only works while the cable is in, so
+                        // keep the one to go back to when it's unplugged.
+                        if (dialed && !usb && host.isNotEmpty() && deviceId != null) {
                             trustedStore.updateLastIp(deviceId, host)
                         }
                         refreshPairedDevices()
                     }
                     else -> {
+                        when {
+                            status != "disconnected" -> onLink(LinkEvent.Connecting)
+                            // Already handled when it was asked for.
+                            json["reason"]?.jsonPrimitive?.content in setOf("user_disconnect", "cancelled") -> {}
+                            else -> onLink(LinkEvent.Disconnected)
+                        }
                         refreshPairedDevices()
-                        startAutoReconnect()
                     }
                 }
             }
         } catch (_: Exception) {}
     }
 
-    // Auto-reconnect state
-    private var lastConnectedIp: String? = prefs.getString("last_connected_ip", null)
-    private var lastConnectedDeviceId: String? = prefs.getString("last_connected_device_id", null)
-    private var manualDisconnect = false
-    private var reconnectJob: Job? = null
-    val autoReconnectEnabled = MutableStateFlow(prefs.getBoolean("auto_reconnect", true))
-
-    fun setAutoReconnect(enabled: Boolean) {
-        autoReconnectEnabled.value = enabled
-        prefs.edit().putBoolean("auto_reconnect", enabled).apply()
-        if (!enabled) {
-            reconnectJob?.cancel()
-            reconnectJob = null
+    init {
+        wiredDiscovery.start()
+        viewModelScope.launch {
+            // The app may have been reopened while connected or connecting.
+            val now = connectionState.value
+            if (now.status == ConnectionStatus.CONNECTED) {
+                onLink(LinkEvent.Connected(now.deviceId, now.path))
+            } else if (now.status == ConnectionStatus.CONNECTING) {
+                val path = LinkPath(now.host, isUsbAddress(now.host))
+                onLink(LinkEvent.Dialing(Dial(path, lastDesktop, DialedBy.AUTO)))
+            }
+            while (true) {
+                delay(1000)
+                onLink(
+                    LinkEvent.Tick(
+                        allDiscovered(), lastWifiIps(), isIdle(), wiredDiscovery.usbTetherActive.value, lastDesktop,
+                    )
+                )
+                reconnectIfWanted()
+            }
         }
-    }
-
-    /**
-     * Pick a single auto-connect target, honoring the user's chosen policy:
-     * prefer the last-connected device when it's visible on mDNS (using its
-     * fresh IP); otherwise any *other* saved device currently on mDNS; and as a
-     * last resort the last-connected device's stored IP (blind attempt).
-     * Returns null when there's nothing worth trying.
-     */
-    private fun pickAutoConnectTarget(): String? =
-        com.anchor.data.ReconnectPolicy.pickTarget(
-            discovered = allDiscovered(),
-            savedDeviceIds = trustedStore.devices.keys,
-            lastConnectedDeviceId = lastConnectedDeviceId?.takeIf { it in trustedStore.devices },
-            lastConnectedIp = lastConnectedIp
+        // System processes other than "system" send this, so it must be exported.
+        androidx.core.content.ContextCompat.registerReceiver(
+            app, usbReceiver,
+            IntentFilter(TETHER_STATE_CHANGED).apply {
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+            },
+            androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
         )
+    }
 
     // Start mDNS discovery while disconnected; stop it once connected.
     init {
         viewModelScope.launch {
             connectionState.collect { state ->
                 if (state.status == ConnectionStatus.CONNECTED) {
-                    manualDisconnect = false
-                    stopDiscovery()
+                    mdnsDiscovery.stop()
                 } else {
-                    startDiscovery()
-                }
-            }
-        }
-    }
-
-    // Auto-connect on startup if enabled. Give mDNS a moment to populate so we
-    // can prefer a freshly-resolved IP over a stale stored one.
-    init {
-        if (autoReconnectEnabled.value) {
-            viewModelScope.launch {
-                delay(1500)
-                if (connectionState.value.status == ConnectionStatus.DISCONNECTED) {
-                    pickAutoConnectTarget()?.let { target ->
-                        Log.i("anchor", "Auto-connect on startup to $target")
-                        connectToPc(target, isAutoReconnect = true)
-                    }
+                    mdnsDiscovery.start()
                 }
             }
         }
@@ -378,7 +493,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrNull()
         }
 
-    fun connectToPc(ip: String, isAutoReconnect: Boolean = false) {
+    /** Connects to an address the user chose. */
+    fun connectToPc(ip: String) {
         try {
             val clean = ip.trim()
             Log.i("anchor", "Connect button requested: host=$clean")
@@ -395,42 +511,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
             val currentStatus = connectionState.value.status
-            if (currentStatus == ConnectionStatus.CONNECTED ||
-                currentStatus == ConnectionStatus.CONNECTING ||
-                currentStatus == ConnectionStatus.PAIRING
+            if (link.dial?.by == DialedBy.HAND || currentStatus == ConnectionStatus.CONNECTED ||
+                (currentStatus != ConnectionStatus.DISCONNECTED && !link.interruptible)
             ) {
                 return
             }
-            if (!isAutoReconnect) {
-                // Keep auto-reconnect suppressed until this manual attempt actually
-                // connects so a failure/timeout never snaps back to another desktop.
-                manualDisconnect = true
-                reconnectJob?.cancel()
-                reconnectJob = null
-            }
-            lastConnectedIp = clean
-
+            onLink(LinkEvent.TakeOver)
             val discovered = allDiscovered()
             val savedIps = trustedStore.devices.mapValues { (_, device) -> device.lastIp }
             val exactId = discovered.firstOrNull {
                 it.ip == clean && it.deviceId != null && it.deviceId in savedIps
             }?.deviceId ?: savedIps.entries.firstOrNull { (_, lastIp) -> lastIp == clean }?.key
+            onLink(LinkEvent.Dialing(Dial(LinkPath(clean, isUsbAddress(clean)), exactId, DialedBy.HAND)))
 
             if (exactId != null) {
                 networkPlugin.connect(clean, exactId)
-                return
-            }
-
-            if (isAutoReconnect) {
-                val fallbackId = com.anchor.data.ReconnectPolicy.manualAddressDeviceId(
-                    address = clean,
-                    discovered = discovered,
-                    savedDeviceLastIps = savedIps,
-                    lastConnectedDeviceId = lastConnectedDeviceId,
-                )
-                if (fallbackId != null) {
-                    networkPlugin.connect(clean, fallbackId)
-                }
                 return
             }
 
@@ -448,11 +543,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return@launch
                 }
-                val fallbackId = com.anchor.data.ReconnectPolicy.manualAddressDeviceId(
+                val fallbackId = ReconnectPolicy.manualAddressDeviceId(
                     address = clean,
                     discovered = allDiscovered(),
                     savedDeviceLastIps = trustedStore.devices.mapValues { (_, d) -> d.lastIp },
-                    lastConnectedDeviceId = lastConnectedDeviceId,
+                    lastConnectedDeviceId = lastDesktop,
                 )
                 if (fallbackId == null) {
                     Log.i("anchor", "Starting direct pairing for new host=$clean")
@@ -469,49 +564,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Disconnects, or cancels an attempt. Holds until the next connection. */
     fun disconnect() {
-        manualDisconnect = true
-        reconnectJob?.cancel()
-        reconnectJob = null
+        onLink(LinkEvent.Stop)
         networkPlugin.disconnect()
         videoPlugin.onTransportStopped()
         refreshPairedDevices()
-        // Keep manualDisconnect true for 10 seconds so auto-reconnect doesn't fire
-        // from any lingering disconnect events
-        viewModelScope.launch {
-            delay(10_000)
-            // After 10s, allow auto-reconnect again if user reconnects manually
-        }
-    }
-
-    private fun startAutoReconnect() {
-        if (manualDisconnect) return
-        if (!autoReconnectEnabled.value) return
-        reconnectJob?.cancel()
-        reconnectJob = viewModelScope.launch {
-            // Wait longer before first attempt to avoid interfering with user actions
-            delay(5000)
-            var delayMs = 5000L
-            for (attempt in 1..10) {
-                val status = connectionState.value.status
-                if (status == ConnectionStatus.CONNECTED ||
-                    status == ConnectionStatus.CONNECTING ||
-                    status == ConnectionStatus.PAIRING
-                ) break
-                if (manualDisconnect) break
-                // Re-evaluate the target each attempt so mDNS results that
-                // arrive mid-loop (e.g. the device powering back on) are used.
-                val target = pickAutoConnectTarget()
-                if (target == null) {
-                    Log.i("anchor", "Auto-reconnect: no target available (attempt $attempt)")
-                } else {
-                    Log.i("anchor", "Auto-reconnect attempt $attempt to $target")
-                    connectToPc(target, isAutoReconnect = true)
-                }
-                delay(delayMs)
-                delayMs = (delayMs * 2).coerceAtMost(30_000)
-            }
-        }
     }
 
     override fun onCleared() {
@@ -520,7 +578,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Network, clipboard, SMS, notifications keep running via processScope
         // while the foreground service keeps the process alive.
         videoPlugin.stop()
-        stopDiscovery()
+        mdnsDiscovery.stop()
+        wiredDiscovery.stop()
+        app.unregisterReceiver(usbReceiver)
     }
 
     fun sendTestFoghornNotification() {

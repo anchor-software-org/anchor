@@ -9,11 +9,38 @@ package com.anchor.data
  *
  * Policy (highest priority first):
  *  1. The last-connected device, if it's visible on mDNS now → its fresh IP.
- *  2. Otherwise any *other* saved device currently visible on mDNS → its IP.
- *  3. Otherwise the last-connected device's stored IP (a blind attempt).
- *  4. Otherwise nothing to do.
+ *  2. Otherwise the last-connected device's stored IP (a blind attempt).
+ *  3. Otherwise nothing to do. Another saved desktop is never picked.
  */
 object ReconnectPolicy {
+
+    /** Which of one desktop's addresses to use, following its link setting. */
+    fun preferredPath(paths: List<DiscoveredDevice>): DiscoveredDevice? {
+        val usb = paths.firstOrNull { it.wired } ?: return paths.firstOrNull()
+        if (usb.preferUsb) return usb
+        // mDNS can also find the desktop through the cable.
+        return paths.firstOrNull { !it.wired && it.ip != usb.ip } ?: usb
+    }
+
+    /** True while USB is the only way found to a desktop that prefers Wi-Fi. */
+    fun shouldWaitForWifi(discovered: List<DiscoveredDevice>): Boolean =
+        discovered.any { usb ->
+            usb.wired && !usb.preferUsb &&
+                preferredPath(discovered.filter { it.deviceId == usb.deviceId })?.wired == true
+        }
+
+    /** True if the desktop on the cable now asks for Wi-Fi. */
+    fun prefersWifi(discovered: List<DiscoveredDevice>, deviceId: String): Boolean =
+        discovered.any { it.wired && !it.preferUsb && it.deviceId == deviceId }
+
+    /** The USB address to move a live connection to, or null to stay put. */
+    fun usbUpgrade(
+        discovered: List<DiscoveredDevice>,
+        connectedDeviceId: String?,
+        connectedHost: String,
+    ): String? = discovered.firstOrNull {
+        it.wired && it.preferUsb && it.deviceId != null && it.deviceId == connectedDeviceId
+    }?.ip?.takeIf { it != connectedHost }
 
     /**
      * Select the trusted desktop identity for an address entered manually.
@@ -54,26 +81,15 @@ object ReconnectPolicy {
         val trustedLastDeviceId = lastConnectedDeviceId?.takeIf { it in savedDeviceIds }
 
         // 1. Last trusted device, seen on mDNS/wired now → use its fresh
-        //    (possibly changed) IP. When it is reachable on both paths, prefer
-        //    the wired address.
+        //    (possibly changed) IP, on the preferred path.
         if (trustedLastDeviceId != null) {
             val matches = discovered.filter {
                 it.deviceId == trustedLastDeviceId && it.ip.isNotEmpty()
             }
-            (matches.firstOrNull { it.wired } ?: matches.firstOrNull())
-                ?.let { return it.ip }
+            preferredPath(matches)?.let { return it.ip }
         }
 
-        // 2. Any other saved device currently on discovery. Discovery presence
-        //    means we know it's reachable, so this beats a blind stored-IP
-        //    attempt. Wired addresses win here too.
-        val reachable = discovered.filter {
-            it.deviceId != null && it.deviceId in savedDeviceIds && it.ip.isNotEmpty()
-        }
-        (reachable.firstOrNull { it.wired } ?: reachable.firstOrNull())
-            ?.let { return it.ip }
-
-        // 3. Blind attempt at the last device's stored IP.
+        // 2. Blind attempt at the last device's stored IP.
         return lastConnectedIp?.takeIf { trustedLastDeviceId != null && it.isNotEmpty() }
     }
 }
