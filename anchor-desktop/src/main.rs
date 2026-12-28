@@ -392,6 +392,7 @@ fn main() -> ExitCode {
             cert_der: local_cert_der,
         },
         core.peers.clone(),
+        core.system.clone(),
         rt_handle.clone(),
     );
 

@@ -12,6 +12,9 @@ import java.security.cert.CertificateFactory
  * before emitting that state.
  */
 interface QuicTransport : AutoCloseable {
+    /** Closes and tells the peer. [close] says nothing, so the peer waits for its timeout. */
+    fun closeAndNotify() = close()
+
     fun connect(request: QuicConnectRequest)
     fun openBidirectionalStream(): Long
     fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean = false)
@@ -66,6 +69,8 @@ data class QuicConnectRequest(
      * pairing-only API and persist the returned pin before reconnecting.
      */
     val pairingBootstrap: Boolean = false,
+    /** Network interface to connect through, or 0 to let the system choose. */
+    val interfaceIndex: Int = 0,
 ) {
     init {
         require(host.isNotBlank()) { "host must not be blank" }
@@ -144,6 +149,7 @@ class MsQuicTransport : QuicTransport {
                 request.localIdentity.privateKeyPemPath,
                 request.trustedPeerCertificatePemPath,
                 request.pairingBootstrap,
+                request.interfaceIndex,
             )
             check(handle != 0L) { "MsQuic could not create a connection" }
         }
@@ -197,9 +203,13 @@ class MsQuicTransport : QuicTransport {
         }
     }
 
-    override fun close() {
+    override fun close() = close(notify = false)
+
+    override fun closeAndNotify() = close(notify = true)
+
+    private fun close(notify: Boolean) {
         synchronized(nativeLock) {
-            if (handle != 0L) nativeClose(handle)
+            if (handle != 0L) nativeClose(handle, notify)
             handle = 0L
         }
     }
@@ -236,13 +246,14 @@ class MsQuicTransport : QuicTransport {
         privateKeyPemPath: String,
         trustedPeerCertificatePemPath: String,
         pairingBootstrap: Boolean,
+        interfaceIndex: Int,
     ): Long
     private external fun nativeOpenBidirectionalStream(handle: Long): Long
     private external fun nativeSendStream(handle: Long, streamId: Long, bytes: ByteArray, finish: Boolean)
     private external fun nativeSendDatagram(handle: Long, bytes: ByteArray)
     private external fun nativePoll(handle: Long): List<QuicEvent>
     private external fun nativeMetrics(handle: Long): LongArray
-    private external fun nativeClose(handle: Long)
+    private external fun nativeClose(handle: Long, notify: Boolean)
 
     private companion object {
         const val METRICS_FIELD_COUNT = 11

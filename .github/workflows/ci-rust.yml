@@ -114,3 +114,7 @@ jobs:
       - name: Test Kotlin SDK
         working-directory: anchor
         run: ./gradlew :anchorSdk:testDebugUnitTest --no-daemon
+
+      - name: Test Android app
+        working-directory: anchor
+        run: ./gradlew :app:testDebugUnitTest --no-daemon

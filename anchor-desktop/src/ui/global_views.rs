@@ -11,7 +11,7 @@ use gpui::{
 use super::text_input::text_input_box;
 use super::theme::{self, spx as px};
 use super::widgets::{
-    empty_state, joined_seg, link_label, list_row, primary_btn, quiet_btn, render_transfer_row,
+    empty_state, joined_seg, list_row, primary_btn, quiet_btn, render_transfer_row,
     section_subhead, seg_btn, seg_group, toggle_pill,
 };
 use super::{ActiveInput, AnchorApp, GlobalView};
@@ -113,7 +113,7 @@ impl AnchorApp {
                                                 let links = peer
                                                     .active_links
                                                     .iter()
-                                                    .map(link_label)
+                                                    .map(|l| l.label())
                                                     .collect::<Vec<_>>()
                                                     .join(" + ");
                                                 format!("Connected · {links}{battery_suffix}")
@@ -774,7 +774,7 @@ impl AnchorApp {
                                     ))
                                     .child(list_row(
                                         "Rate control".into(),
-                                        String::new(),
+                                        "Applies to new streams.".into(),
                                         Some(
                                             seg_group()
                                                 .children(["VBR", "CBR"].into_iter().enumerate().map(|(idx, rc)| {
@@ -789,19 +789,6 @@ impl AnchorApp {
                                                             st.rate_control = rc.into();
                                                         });
                                                     }))
-                                                }))
-                                                .into_any_element(),
-                                        ),
-                                    ))
-                                    .child(list_row(
-                                        "Split-GPU VPP".into(),
-                                        "color convert on capture GPU, encode on iGPU".into(),
-                                        Some(
-                                            toggle_pill("set-split", s.split_gpu_vpp)
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    this.core.system.update_settings(|st| {
-                                                        st.split_gpu_vpp = !st.split_gpu_vpp;
-                                                    });
                                                 }))
                                                 .into_any_element(),
                                         ),

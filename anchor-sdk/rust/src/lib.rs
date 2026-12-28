@@ -19,6 +19,7 @@ pub mod device;
 pub mod endpoint;
 pub mod files;
 pub mod input;
+mod link;
 pub mod media;
 pub mod notifications;
 pub mod pairing;

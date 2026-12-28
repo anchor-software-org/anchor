@@ -51,6 +51,14 @@ pub enum LinkKind {
 }
 
 impl LinkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkKind::UsbTether => "USB",
+            LinkKind::LanWifi | LinkKind::Overlay | LinkKind::Manual => "Wi-Fi",
+            LinkKind::Bluetooth => "Bluetooth",
+        }
+    }
+
     pub fn is_bluetooth(self) -> bool {
         matches!(self, LinkKind::Bluetooth)
     }
@@ -1295,6 +1303,7 @@ async fn run_actor(
                                 continue;
                             }
                         };
+                        let link = session.link_kind().unwrap_or(link);
                         let endpoints = session.peer().endpoints.clone();
                         let (decision, evicted) = table.install_session(
                             peer,
@@ -1355,12 +1364,13 @@ async fn run_actor(
                     session.close(v2::ErrorCode::TrustRejected).await;
                     continue;
                 };
+                let link = session.link_kind().unwrap_or(LinkKind::LanWifi);
                 let endpoints = session.peer().endpoints.clone();
                 let (decision, evicted) = table.install_session(
                     peer,
                     presented_fp,
                     DialDirection::Inbound,
-                    LinkKind::LanWifi,
+                    link,
                     endpoints,
                     Some(session.clone()),
                 );
@@ -1382,7 +1392,7 @@ async fn run_actor(
                         let _ = events_tx.send(PeerEvent::Connected {
                             peer,
                             generation,
-                            link: LinkKind::LanWifi,
+                            link,
                         });
                     }
                     InstallDecision::Rejected => {

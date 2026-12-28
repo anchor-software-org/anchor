@@ -44,7 +44,7 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 
 use crate::{
-    CONTROL_MAGIC, MAX_CONTROL_RECORD_BYTES, MAX_STREAM_HEADER_BYTES, NODE_ID_BYTES,
+    CONTROL_MAGIC, LinkKind, MAX_CONTROL_RECORD_BYTES, MAX_STREAM_HEADER_BYTES, NODE_ID_BYTES,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolViolation, SHA256_BYTES, decode_stream_header,
     encode_stream_header, pairing, quinn_transport, v2, validate_control_envelope,
 };
@@ -674,6 +674,11 @@ impl Session {
 
     pub fn remote_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    /// The kind of link this connection arrived on, if it can be told.
+    pub(crate) fn link_kind(&self) -> Option<LinkKind> {
+        crate::link::link_kind(self.connection.local_ip()?)
     }
 
     /// Snapshot of live QUIC transport metrics from `quinn::Connection::stats()`.

@@ -4,13 +4,15 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -29,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * USB tethering gives the desktop an address on a subnet mDNS/NSD cannot see,
  * so this sends `ANCHOR_PROBE_V1` to the tethered subnet's broadcast on UDP
  * 5028; the desktop answers `ANCHOR_HERE_V1\n` + identity JSON (see
- * anchor-desktop `device/probe.rs`). Replies are trusted by source address;
+ * anchor-desktop `platform/discovery.rs`). Replies are trusted by source address;
  * the certificate is still verified during pairing.
  */
 class WiredDiscovery(private val scope: CoroutineScope) {
@@ -55,6 +57,7 @@ class WiredDiscovery(private val scope: CoroutineScope) {
 
     private val running = AtomicBoolean(false)
     private var job: Job? = null
+    private val probeNow = Channel<Unit>(Channel.CONFLATED)
     private val seen = ConcurrentHashMap<String, Pair<DiscoveredDevice, Long>>()
 
     fun start() {
@@ -75,7 +78,7 @@ class WiredDiscovery(private val scope: CoroutineScope) {
                     pruneStale()
                     _devices.value = seen.values.map { it.first }
                 }
-                delay(PROBE_INTERVAL_MS)
+                withTimeoutOrNull(PROBE_INTERVAL_MS) { probeNow.receive() }
             }
         }
     }
@@ -87,6 +90,17 @@ class WiredDiscovery(private val scope: CoroutineScope) {
         seen.clear()
         _devices.value = emptyList()
         _usbTetherActive.value = false
+    }
+
+    /** Looks for desktops now instead of at the next interval. */
+    fun probeSoon() {
+        probeNow.trySend(Unit)
+    }
+
+    /** Drops everything found, for when the cable is known to be gone. */
+    fun forgetDevices() {
+        seen.clear()
+        _devices.value = emptyList()
     }
 
     /** Send the probe to each tethered subnet's broadcast address, then collect
@@ -120,7 +134,9 @@ class WiredDiscovery(private val scope: CoroutineScope) {
                 }
                 val source = packet.address?.hostAddress ?: continue
                 WiredProbe.parseResponse(packet.data, packet.length, source)?.let { device ->
-                    Log.i(TAG, "Wired desktop: ${device.name} at $source:${device.port} (id=${device.deviceId})")
+                    if (seen.values.none { it.first.ip == source }) {
+                        Log.i(TAG, "Wired desktop: ${device.name} at $source:${device.port} (id=${device.deviceId})")
+                    }
                     seen[device.deviceId ?: source] = device to System.currentTimeMillis()
                 }
             }
@@ -155,6 +171,28 @@ internal object WiredProbe {
                 isTetheredInterfaceName(iface.name) &&
                 iface.interfaceAddresses.any { it.address is Inet4Address }
         }
+
+    /**
+     * The tethered interface that reaches [host], or 0. Android can route a
+     * tethered address over Wi-Fi unless a connection names its interface.
+     */
+    fun interfaceIndexFor(host: String): Int {
+        val target = parseIpv4(host) ?: return 0
+        return tetheredInterfaces().firstOrNull { iface ->
+            iface.interfaceAddresses.any {
+                it.address is Inet4Address &&
+                    sameSubnet(it.address.address, target, it.networkPrefixLength.toInt())
+            }
+        }?.index ?: 0
+    }
+
+    fun parseIpv4(host: String): ByteArray? {
+        val parts = host.split('.').map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return null }
+        return if (parts.size == 4) ByteArray(4) { parts[it].toByte() } else null
+    }
+
+    fun sameSubnet(a: ByteArray, b: ByteArray, prefixLength: Int): Boolean =
+        computeBroadcast(a, prefixLength)?.contentEquals(computeBroadcast(b, prefixLength)) == true
 
     /** The subnet-directed broadcast address for an interface's IPv4 address.
      * Uses the reported broadcast when present and computes it from the prefix
@@ -208,6 +246,7 @@ internal object WiredProbe {
             port = port,
             certificateDer = certificateDer,
             wired = true,
+            preferUsb = json["prefer_usb"]?.jsonPrimitive?.booleanOrNull ?: true,
         )
     }
 }

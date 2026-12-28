@@ -26,16 +26,23 @@ uses a directed UDP probe instead of mDNS:
 
 - The phone sends `ANCHOR_PROBE_V1` to the subnet's broadcast address on UDP
   port `5028` through tethered interfaces.
-- The desktop probe responder (`device/probe.rs`) answers with
+- The desktop probe responder (`platform/discovery.rs`) answers with
   `ANCHOR_HERE_V1\n` followed by a JSON object carrying the same public
   identity the mDNS advertisement publishes: `device_id`, `device_name`,
   `port`, and the base64url-encoded public certificate used to pin pairing.
 - Replies are trusted by packet source address. Certificate material is public
   and still verified against the pairing pin before a session is trusted.
 
-When a desktop is reachable over both Wi-Fi and USB, Android prefers the
-wired address for new connections and reconnects. Wired discovery does not
-migrate an already-established session.
+The reply also carries `prefer_usb`, from the desktop's **Preferred connection
+link** setting. With USB first, Android uses the wired address for new
+connections and reconnects. It also keeps probing while connected, and moves a
+live session to USB once no stream, microphone or file transfer would be
+interrupted. This is a new session to the same desktop, not a QUIC migration.
+With Wi-Fi first, the wired address is used only when no other one is found.
+
+Turning off **USB link discovery** makes the desktop ignore probes, and turning
+off **LAN discovery** stops its mDNS advertisement and browsing. Neither closes
+an existing connection.
 
 ## Security and connection setup
 

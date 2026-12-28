@@ -329,21 +329,10 @@ pub(super) fn op_state_label(state: &OperationState) -> String {
     }
 }
 
-pub(super) fn link_label(kind: &LinkKind) -> &'static str {
-    match kind {
-        LinkKind::UsbTether => "USB",
-        LinkKind::LanWifi => "Wi-Fi",
-        LinkKind::Overlay => "Network",
-        LinkKind::Manual => "Direct",
-        LinkKind::Bluetooth => "Bluetooth",
-    }
-}
-
 pub(super) fn link_icon_path(kind: &LinkKind) -> &'static str {
     match kind {
         LinkKind::UsbTether => icons::IC_USB,
-        LinkKind::LanWifi => icons::IC_WIFI,
-        LinkKind::Overlay | LinkKind::Manual => icons::IC_GLOBE,
+        LinkKind::LanWifi | LinkKind::Overlay | LinkKind::Manual => icons::IC_WIFI,
         LinkKind::Bluetooth => icons::IC_BLUETOOTH,
     }
 }
