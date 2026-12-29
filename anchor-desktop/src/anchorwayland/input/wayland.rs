@@ -4,7 +4,6 @@
 //! events via virtual-keyboard-unstable-v1.
 
 use std::collections::HashMap;
-use std::os::unix::io::AsRawFd;
 
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
@@ -80,6 +79,8 @@ pub struct WaylandInput {
     /// XKB mask of the modifier keys currently held through `key_hid`.
     held_modifiers: u32,
     char_to_keycode: HashMap<char, (u32, bool)>,
+    /// Types the characters a US keyboard doesn't have.
+    extra_keys: Option<ExtraKeys>,
     outputs: HashMap<u32, OutputInfo>,
     /// Last topology published by the capture worker. It supplies output
     /// membership, while the local Wayland connection supplies logical geometry.
@@ -475,48 +476,10 @@ impl WaylandInput {
             }
         };
 
-        // Send keymap to compositor via memfd.
-        if let (Some(vk), Some(km)) = (&virtual_keyboard, &keymap) {
-            let keymap_str = km.get_as_string(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1);
-            let keymap_bytes = keymap_str.as_bytes();
-            let size = keymap_bytes.len();
-
-            // Create a memfd and write the keymap into it.
-            let name = std::ffi::CString::new("anchor-keymap").unwrap();
-            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-            if fd >= 0 {
-                unsafe {
-                    libc::ftruncate(fd, size as libc::off_t);
-                    let ptr = libc::mmap(
-                        std::ptr::null_mut(),
-                        size,
-                        libc::PROT_WRITE,
-                        libc::MAP_SHARED,
-                        fd,
-                        0,
-                    );
-                    if ptr != libc::MAP_FAILED {
-                        std::ptr::copy_nonoverlapping(keymap_bytes.as_ptr(), ptr as *mut u8, size);
-                        libc::munmap(ptr, size);
-                    }
-                }
-
-                // Send keymap fd to the virtual keyboard.
-                // format 1 = XKB_KEYMAP_FORMAT_TEXT_V1
-                use std::os::unix::io::{BorrowedFd, FromRawFd};
-                let owned_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
-                let borrowed = unsafe { BorrowedFd::borrow_raw(owned_fd.as_raw_fd()) };
-                vk.keymap(1, borrowed, size as u32);
-                let _ = conn.flush();
-                drop(owned_fd);
-                log::info!(
-                    "Input: virtual keyboard keymap sent ({} bytes, {} char mappings)",
-                    size,
-                    char_to_keycode.len()
-                );
-            } else {
-                log::error!("Input: memfd_create failed");
-            }
+        let extra_keys = keymap.as_ref().map(ExtraKeys::new);
+        if let (Some(vk), Some(extra)) = (&virtual_keyboard, &extra_keys) {
+            send_keymap(vk, &extra.keymap());
+            let _ = conn.flush();
         }
 
         log::info!(
@@ -547,6 +510,7 @@ impl WaylandInput {
             virtual_keyboard,
             held_modifiers: 0,
             char_to_keycode,
+            extra_keys,
             outputs: initial_outputs,
             reported_outputs: None,
             stream_output_name: String::new(),
@@ -777,8 +741,23 @@ impl InputBackend for WaylandInput {
         } else {
             wl_pointer::Axis::VerticalScroll
         };
+        // Without a source this is a wheel that turned by no notches, which many apps ignore.
+        self.virtual_pointer
+            .axis_source(wl_pointer::AxisSource::Finger);
         self.virtual_pointer.axis(time, axis, value);
         self.virtual_pointer.frame();
+    }
+
+    fn pointer_axis_stop(&mut self, time: u32) {
+        for axis in [
+            wl_pointer::Axis::VerticalScroll,
+            wl_pointer::Axis::HorizontalScroll,
+        ] {
+            self.virtual_pointer
+                .axis_source(wl_pointer::AxisSource::Finger);
+            self.virtual_pointer.axis_stop(time, axis);
+            self.virtual_pointer.frame();
+        }
     }
 
     fn pointer_frame(&mut self) {
@@ -799,6 +778,15 @@ impl InputBackend for WaylandInput {
                 if needs_shift {
                     vk.modifiers(0, 0, 0, 0);
                 }
+            } else if let Some(extra) = self.extra_keys.as_mut()
+                && !ch.is_control()
+                && let Some((keycode, added)) = extra.key_for(ch)
+            {
+                if added {
+                    send_keymap(vk, &extra.keymap());
+                }
+                vk.key(time, keycode, 1);
+                vk.key(time, keycode, 0);
             }
         }
     }
@@ -894,6 +882,84 @@ impl Drop for WaylandInput {
     }
 }
 
+/// Gives unused keys the accents, other alphabets and emoji that are typed.
+struct ExtraKeys {
+    base: String,
+    /// The xkb names and evdev codes of keys that do nothing.
+    spare: Vec<(String, u32)>,
+    /// What each spare key types, and which one to use next.
+    chars: Vec<char>,
+    next: usize,
+}
+
+impl ExtraKeys {
+    fn new(keymap: &xkbcommon::xkb::Keymap) -> Self {
+        let spare = (9u32..256)
+            .map(xkbcommon::xkb::Keycode::new)
+            .filter(|&key| keymap.num_layouts_for_key(key) == 0)
+            .filter_map(|key| Some((keymap.key_get_name(key)?.to_string(), key.raw() - 8)))
+            .collect();
+        Self {
+            base: keymap.get_as_string(xkbcommon::xkb::KEYMAP_FORMAT_TEXT_V1),
+            spare,
+            chars: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// The key for `ch`, and whether the keymap has to be sent again.
+    fn key_for(&mut self, ch: char) -> Option<(u32, bool)> {
+        if let Some(i) = self.chars.iter().position(|&c| c == ch) {
+            return Some((self.spare[i].1, false));
+        }
+        let (_, code) = self.spare.get(self.next)?;
+        if self.next < self.chars.len() {
+            self.chars[self.next] = ch;
+        } else {
+            self.chars.push(ch);
+        }
+        self.next = (self.next + 1) % self.spare.len();
+        Some((*code, true))
+    }
+
+    fn keymap(&self) -> String {
+        let keys: String = self
+            .chars
+            .iter()
+            .zip(&self.spare)
+            .map(|(&ch, (name, _))| format!("\tkey <{name}> {{ [ U{:04X} ] }};\n", ch as u32))
+            .collect();
+        let Some(end) = self
+            .base
+            .find("xkb_symbols")
+            .and_then(|start| Some(start + self.base[start..].find("\n};")? + 1))
+        else {
+            return self.base.clone();
+        };
+        format!("{}{keys}{}", &self.base[..end], &self.base[end..])
+    }
+}
+
+fn send_keymap(vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, keymap: &str) {
+    use std::io::Write;
+    use std::os::unix::io::{AsFd, FromRawFd};
+
+    let fd = unsafe { libc::memfd_create(c"anchor-keymap".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        log::error!("Input: memfd_create failed");
+        return;
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut bytes = keymap.as_bytes().to_vec();
+    bytes.push(0);
+    if let Err(err) = file.write_all(&bytes) {
+        log::error!("Input: writing the keymap failed: {err}");
+        return;
+    }
+    // Format 1 is XKB_KEYMAP_FORMAT_TEXT_V1.
+    vk.keymap(1, file.as_fd(), bytes.len() as u32);
+}
+
 /// Build a char→keycode lookup from the xkb keymap.
 fn build_char_to_keycode(keymap: &xkbcommon::xkb::Keymap) -> HashMap<char, (u32, bool)> {
     let mut map = HashMap::new();
@@ -977,6 +1043,17 @@ pub(crate) fn hid_usage_to_evdev(usage: u32) -> Option<u32> {
         0x2a => 14,
         0x2b => 15,
         0x2c => 57,
+        0x2d => 12,
+        0x2e => 13,
+        0x2f => 26,
+        0x30 => 27,
+        0x31 => 43,
+        0x33 => 39,
+        0x34 => 40,
+        0x35 => 41,
+        0x36 => 51,
+        0x37 => 52,
+        0x38 => 53,
         0x39 => 58,
         0x3a..=0x45 => {
             if usage <= 0x43 {
@@ -1260,6 +1337,37 @@ mod coordinate_tests {
 
     fn output(x: i32, y: i32, width: u32, height: u32) -> OutputInfo {
         OutputInfo { x, y, width, height, ..OutputInfo::default() }
+    }
+
+    #[test]
+    fn characters_missing_from_a_us_keyboard_get_a_key() {
+        use xkbcommon::xkb;
+        let context = xkb::Context::new(0);
+        let us = xkb::Keymap::new_from_names(&context, "", "", "us", "", None, 0).unwrap();
+        let mut extra = ExtraKeys::new(&us);
+        let typed: Vec<char> = "ñéüßя中😀".chars().collect();
+        let codes: Vec<u32> = typed.iter().map(|&ch| extra.key_for(ch).unwrap().0).collect();
+        assert_eq!(extra.key_for('é'), Some((codes[1], false)));
+
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            extra.keymap(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            0,
+        )
+        .expect("the compositor must accept the keymap");
+        let state = xkb::State::new(&keymap);
+        for (ch, code) in typed.iter().zip(codes) {
+            assert_eq!(state.key_get_utf8(xkb::Keycode::new(code + 8)), ch.to_string());
+        }
+        // The US keys are still there.
+        assert_eq!(state.key_get_utf8(xkb::Keycode::new(30 + 8)), "a");
+
+        // More characters than spare keys: the oldest key is used again.
+        for n in 0..300 {
+            assert!(extra.key_for(char::from_u32(0x4e00 + n).unwrap()).is_some());
+        }
+        assert_eq!(extra.key_for('ñ').unwrap().1, true);
     }
 
     #[test]

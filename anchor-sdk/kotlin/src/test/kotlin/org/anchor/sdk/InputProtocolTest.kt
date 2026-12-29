@@ -12,6 +12,7 @@ class InputProtocolTest {
         assertEquals(0x28, InputProtocol.hidUsageForKey("Enter"))
         assertEquals(0xe0, InputProtocol.hidUsageForKey("Ctrl"))
         assertEquals(0x45, InputProtocol.hidUsageForKey("F12"))
+        assertEquals(0x38, InputProtocol.hidUsageForKey("/"))
         assertNull(InputProtocol.hidUsageForKey("not-a-key"))
     }
 

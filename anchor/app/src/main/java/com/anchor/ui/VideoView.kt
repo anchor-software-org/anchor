@@ -1,7 +1,9 @@
 package com.anchor.ui
 
+import android.content.Context
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.FrameLayout
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -27,13 +29,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.roundToIntRect
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
 import com.anchor.R
 import com.anchor.plugin.VideoPlugin
@@ -43,15 +50,54 @@ import com.anchor.ui.theme.NordDark2
 import com.anchor.ui.theme.NordLight2
 import com.anchor.ui.theme.NordMuted
 
+/** Keeps the picture's shape. A SurfaceView moves smoothly only when it's changed as a View. */
+private class PictureFrame(context: Context) : FrameLayout(context) {
+    val surface = SurfaceView(context).also { addView(it) }
+    private var picture = IntSize.Zero
+
+    fun show(size: IntSize, zoom: Float, pan: Offset) {
+        surface.scaleX = zoom
+        surface.scaleY = zoom
+        surface.translationX = pan.x
+        surface.translationY = pan.y
+        if (picture != size) {
+            picture = size
+            requestLayout()
+        }
+    }
+
+    private fun fitted(width: Int, height: Int) =
+        StreamViewport(Size(width.toFloat(), height.toFloat()), picture.toSize()).fitted.roundToIntRect()
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val height = MeasureSpec.getSize(heightMeasureSpec)
+        setMeasuredDimension(width, height)
+        val fitted = fitted(width, height)
+        surface.measure(
+            MeasureSpec.makeMeasureSpec(fitted.width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(fitted.height, MeasureSpec.EXACTLY),
+        )
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val fitted = fitted(right - left, bottom - top)
+        surface.layout(fitted.left, fitted.top, fitted.right, fitted.bottom)
+    }
+}
+
 @Composable
 fun VideoSurface(
     videoPlugin: VideoPlugin,
     modifier: Modifier = Modifier,
     isFullscreen: Boolean = false,
-    onToggleFullscreen: () -> Unit = {}
+    onToggleFullscreen: () -> Unit = {},
+    zoom: Float = 1f,
+    pan: Offset = Offset.Zero,
 ) {
     val isReceiving by videoPlugin.isReceiving.collectAsState()
     val fps by videoPlugin.fps.collectAsState()
+    val size by videoPlugin.videoSize.collectAsState()
 
     Box(
         modifier = modifier
@@ -62,8 +108,8 @@ fun VideoSurface(
     ) {
         AndroidView(
             factory = { context ->
-                SurfaceView(context).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
+                PictureFrame(context).apply {
+                    surface.holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             videoPlugin.setSurface(holder.surface)
                         }
@@ -76,6 +122,7 @@ fun VideoSurface(
                     })
                 }
             },
+            update = { it.show(size, zoom, pan) },
             modifier = Modifier.fillMaxSize()
         )
 
@@ -129,15 +176,15 @@ fun VideoSurface(
             }
         }
 
-        // FPS counter — always visible when receiving
-        if (isReceiving) {
+        // In fullscreen this is with the quality choices.
+        if (isReceiving && !isFullscreen) {
             Text(
                 text = "$fps fps",
                 style = MaterialTheme.typography.labelSmall,
                 color = NordLight2,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(if (isFullscreen) 16.dp else 12.dp)
+                    .padding(12.dp)
                     .background(NordDark0.copy(alpha = 0.8f), RectangleShape)
                     .border(1.dp, NordDark2, RectangleShape)
                     .padding(horizontal = 6.dp, vertical = 2.dp)

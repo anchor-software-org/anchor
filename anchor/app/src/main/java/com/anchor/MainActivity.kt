@@ -2,8 +2,6 @@ package com.anchor
 
 import android.content.Context
 import android.os.Bundle
-import android.os.SystemClock
-import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -78,21 +76,20 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -117,8 +114,8 @@ import com.anchor.ui.AnchorChoice
 import com.anchor.ui.AnchorSwitch
 import com.anchor.ui.AnchorTextButton
 import com.anchor.ui.FitText
-import com.anchor.ui.Haptics
 import com.anchor.ui.TouchpadSurface
+import com.anchor.ui.StreamScreen
 import com.anchor.ui.VideoSurface
 import com.anchor.ui.anchorPanel
 import com.anchor.ui.rememberHaptics
@@ -137,7 +134,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.anchor.plugin.AnchorNotificationListener
-import com.anchor.plugin.InputPlugin
 import com.anchor.plugin.MediaPlaybackState
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -146,14 +142,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.produceState
 import androidx.core.graphics.drawable.toBitmap
-import kotlin.math.abs
 
 // ─── Navigation ─────────────────────────────────────────────────────────
 
 enum class Screen { Main, Sideboat, Settings, Themes, Notifications, NotificationApps, Sms, RemoteInput, Clipboard, Camera, Audio, Media, Commands, Extensions, Files }
 
-private const val TIMING_TAG = "anchor.timing"
-private const val STREAM_TOUCH_MOTION_INTERVAL_NS = 33_000_000L
 
 // ─── Activity ───────────────────────────────────────────────────────────
 
@@ -212,164 +205,6 @@ fun ImmersiveMode(enabled: Boolean) {
     }
 }
 
-// ─── Stream touch input ─────────────────────────────────────────────────
-
-/**
- * Touch handling for the sideboat video surface, in one of two modes:
- *
- * * **absolute** (`touchpadMode = false`): the finger position maps directly to
- *   the desktop cursor (normalized by the view size). A short tap clicks; a
- *   long-press-then-drag holds the button down while moving.
- * * **touchpad** (`touchpadMode = true`): like a laptop touchpad — dragging
- *   moves the cursor *relatively* (finger position is not the cursor position);
- *   a tap clicks.
- *
- * [haptics] fires a click on each discrete button press.
- */
-private fun Modifier.streamTouchInput(
-    inputPlugin: InputPlugin,
-    touchpadMode: Boolean,
-    sensitivity: Float,
-    haptics: Haptics
-): Modifier = pointerInput(touchpadMode) {
-    if (touchpadMode) {
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
-            var prevX = down.position.x
-            var prevY = down.position.y
-            var moved = false
-            var lastSendTime = 0L
-            val tapThreshold = 12f
-
-            do {
-                val event = awaitPointerEvent()
-                val pointer = event.changes.firstOrNull() ?: break
-                val dx = pointer.position.x - prevX
-                val dy = pointer.position.y - prevY
-                if (abs(dx) > 1f || abs(dy) > 1f) {
-                    moved = true
-                    val now = System.nanoTime()
-                    if (now - lastSendTime >= STREAM_TOUCH_MOTION_INTERVAL_NS) {
-                        inputPlugin.sendMotion(dx * sensitivity, dy * sensitivity)
-                        lastSendTime = now
-                        prevX = pointer.position.x
-                        prevY = pointer.position.y
-                    }
-                }
-                pointer.consume()
-            } while (event.changes.any { it.pressed })
-
-            val travelled = abs(down.position.x - prevX) > tapThreshold ||
-                abs(down.position.y - prevY) > tapThreshold
-            if (!moved || !travelled) {
-                haptics.click()
-                inputPlugin.sendButton(pressed = true)
-                inputPlugin.sendButton(pressed = false)
-            }
-        }
-    } else {
-        awaitEachGesture {
-            val down = awaitFirstDown(requireUnconsumed = false)
-            val viewW = size.width.toFloat()
-            val viewH = size.height.toFloat()
-
-            val downTime = System.currentTimeMillis()
-            val downElapsedMs = SystemClock.elapsedRealtime()
-            var dragging = false
-            var buttonDown = false
-            var lastSendTime: Long
-            var moveSamples = 0
-
-            val dx = (down.position.x / viewW).coerceIn(0f, 1f)
-            val dy = (down.position.y / viewH).coerceIn(0f, 1f)
-            Log.d(
-                TIMING_TAG,
-                "[input] gesture_down x=${"%.3f".format(dx)} y=${"%.3f".format(dy)} view=${viewW.toInt()}x${viewH.toInt()}"
-            )
-            inputPlugin.sendMotionAbsolute(dx, dy)
-            lastSendTime = System.nanoTime()
-            var lastSentX = dx
-            var lastSentY = dy
-            var latestX = dx
-            var latestY = dy
-
-            try {
-                do {
-                    val event = awaitPointerEvent()
-                    val pointer = event.changes.firstOrNull() ?: break
-                    latestX = (pointer.position.x / viewW).coerceIn(0f, 1f)
-                    latestY = (pointer.position.y / viewH).coerceIn(0f, 1f)
-
-                    val now = System.nanoTime()
-                    if (now - lastSendTime >= STREAM_TOUCH_MOTION_INTERVAL_NS) {
-                        moveSamples++
-                        val sendGapMs = (now - lastSendTime) / 1_000_000.0
-                        if (moveSamples % 30 == 0 || sendGapMs > 40.0) {
-                            Log.d(
-                                TIMING_TAG,
-                                "[input] gesture_move count=$moveSamples since_down_ms=${SystemClock.elapsedRealtime() - downElapsedMs} send_gap_ms=${"%.1f".format(sendGapMs)} x=${"%.3f".format(latestX)} y=${"%.3f".format(latestY)}"
-                            )
-                        }
-                        inputPlugin.sendMotionAbsolute(latestX, latestY)
-                        lastSentX = latestX
-                        lastSentY = latestY
-                        lastSendTime = now
-                    }
-
-                    if (!dragging && System.currentTimeMillis() - downTime > 300) {
-                        dragging = true
-                        Log.d(
-                            TIMING_TAG,
-                            "[input] drag_start after_ms=${SystemClock.elapsedRealtime() - downElapsedMs}"
-                        )
-                        haptics.click()
-                        buttonDown = true
-                        inputPlugin.sendButton(pressed = true)
-                    }
-
-                    pointer.consume()
-                } while (event.changes.any { it.pressed })
-
-                if (dragging) {
-                    if (abs(latestX - lastSentX) > 0.0001f || abs(latestY - lastSentY) > 0.0001f) {
-                        Log.d(
-                            TIMING_TAG,
-                            "[input] drag_end_flush x=${"%.3f".format(latestX)} y=${"%.3f".format(latestY)}"
-                        )
-                        inputPlugin.sendMotionAbsolute(latestX, latestY)
-                    }
-                    Log.d(
-                        TIMING_TAG,
-                        "[input] drag_end duration_ms=${SystemClock.elapsedRealtime() - downElapsedMs} moves=$moveSamples"
-                    )
-                    inputPlugin.sendButton(pressed = false)
-                    buttonDown = false
-                } else {
-                    // A tap is any gesture that did not cross the long-press
-                    // threshold. Do not leave a duration gap where a normal
-                    // tap emits no click at all.
-                    Log.d(
-                        TIMING_TAG,
-                        "[input] tap duration_ms=${SystemClock.elapsedRealtime() - downElapsedMs}"
-                    )
-                    haptics.click()
-                    inputPlugin.sendButton(pressed = true)
-                    inputPlugin.sendButton(pressed = false)
-                }
-            } finally {
-                // Pointer input can be cancelled when the surface loses focus,
-                // is replaced, or the app backgrounds. Never leave the host
-                // compositor with a logically pressed button.
-                if (buttonDown) {
-                    Log.w("anchor.input", "[input] gesture cancelled; releasing pointer button")
-                    inputPlugin.sendButton(pressed = false)
-                    buttonDown = false
-                }
-            }
-        }
-    }
-}
-
 // ─── Root ───────────────────────────────────────────────────────────────
 
 @Composable
@@ -403,52 +238,11 @@ fun AnchorApp(pendingScreen: MutableState<Screen?> = mutableStateOf(null)) {
     ImmersiveMode(enabled = isFullscreen)
 
     val connectionState by viewModel.connectionState.collectAsState()
-    val touchInputEnabled by viewModel.touchInputOnStream.collectAsState()
-    val sideboatTouchpadMode by viewModel.sideboatTouchpadMode.collectAsState()
-    val streamSensitivity by viewModel.touchpadSensitivity.collectAsState()
+
     val hapticsEnabled by viewModel.hapticsEnabled.collectAsState()
-    val streamHaptics = rememberHaptics(hapticsEnabled)
 
-    // Fullscreen: video with optional touch input overlay
     if (isFullscreen) {
-        Box(Modifier.fillMaxSize()) {
-            VideoSurface(
-                videoPlugin = viewModel.videoPlugin,
-                modifier = if (touchInputEnabled) {
-                    Modifier.fillMaxSize().streamTouchInput(
-                        inputPlugin = viewModel.inputPlugin,
-                        touchpadMode = sideboatTouchpadMode,
-                        sensitivity = streamSensitivity,
-                        haptics = streamHaptics
-                    )
-                } else {
-                    Modifier.fillMaxSize()
-                },
-                isFullscreen = true,
-                onToggleFullscreen = if (touchInputEnabled) { {} } else { { isFullscreen = false } }
-            )
-
-            // Exit button — always visible in fullscreen
-            FilledIconButton(
-                onClick = { isFullscreen = false },
-                shape = RectangleShape,
-                colors = IconButtonDefaults.filledIconButtonColors(
-                    containerColor = NordDark0.copy(alpha = 0.85f),
-                    contentColor = NordLight2
-                ),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(16.dp)
-                    .size(38.dp)
-                    .border(1.dp, NordDark2, RectangleShape)
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_close),
-                    contentDescription = "Exit fullscreen",
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
+        StreamScreen(viewModel, onExit = { isFullscreen = false })
     } else {
         ModalNavigationDrawer(
             drawerState = drawerState,
@@ -2346,7 +2140,7 @@ fun SettingsScreen(
                     AnchorSwitch(checked = touchInput, onCheckedChange = { viewModel.setTouchInputOnStream(it) })
                 }
                 Text(
-                    "When enabled, tapping the fullscreen video controls the desktop pointer instead of exiting fullscreen.",
+                    "Touching the fullscreen picture controls the PC. Off, it only shows the picture and a double tap leaves fullscreen.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NordMuted,
                     modifier = Modifier.padding(top = 6.dp)
@@ -2357,43 +2151,22 @@ fun SettingsScreen(
 
             // Touchpad sensitivity
             val sens by viewModel.touchpadSensitivity.collectAsState()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .anchorPanel()
-                    .padding(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Touchpad sensitivity", color = NordLight2, modifier = Modifier.weight(1f))
-                    Text(
-                        String.format("%.1fx", sens),
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontFamily = AnchorMono,
-                        softWrap = false,
-                        color = NordLight0
-                    )
-                }
-                Slider(
-                    value = sens,
-                    onValueChange = { viewModel.setTouchpadSensitivity(it) },
-                    valueRange = 0.5f..4.0f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = AnchorSky,
-                        activeTrackColor = AnchorSky,
-                        inactiveTrackColor = NordDark2
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    "Controls pointer speed on the Remote Input touchpad.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = NordMuted
-                )
-            }
+            SpeedSetting(
+                "Touchpad sensitivity",
+                "Controls pointer speed on the Remote Input touchpad.",
+                sens,
+                0.5f..4.0f,
+            ) { viewModel.setTouchpadSensitivity(it) }
+
+            Spacer(Modifier.height(12.dp))
+
+            val scrollSpeed by viewModel.scrollSpeed.collectAsState()
+            SpeedSetting(
+                "Scroll speed",
+                "Two-finger scrolling on a streamed screen. At 1.0x the page follows your fingers.",
+                scrollSpeed,
+                0.3f..4.0f,
+            ) { viewModel.setScrollSpeed(it) }
 
             Spacer(Modifier.height(12.dp))
 
@@ -2436,13 +2209,12 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Sideboat touchpad mode", color = NordLight2, modifier = Modifier.weight(1f))
+                    Text("Use the stream as a touchpad", color = NordLight2, modifier = Modifier.weight(1f))
                     AnchorSwitch(checked = sideboatTouchpad, onCheckedChange = { viewModel.setSideboatTouchpadMode(it) })
                 }
                 Text(
-                    "Off: tapping the stream moves the cursor to that exact spot. On: drag like a " +
-                        "laptop touchpad — the cursor moves relative to your finger. Switch anytime " +
-                        "from the toggle on the fullscreen stream.",
+                    "Off, a tap clicks where your finger is. On, dragging moves the pointer like a laptop's " +
+                        "touchpad. You can also change this with a button on the fullscreen stream.",
                     style = MaterialTheme.typography.bodySmall,
                     color = NordMuted,
                     modifier = Modifier.padding(top = 6.dp)
@@ -3133,6 +2905,49 @@ fun RemoteInputScreen(viewModel: MainViewModel, onBack: () -> Unit = {}, onMenuC
     }
 }
 
+@Composable
+private fun SpeedSetting(
+    title: String,
+    detail: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .anchorPanel()
+            .padding(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, color = NordLight2, modifier = Modifier.weight(1f))
+            Text(
+                String.format("%.1fx", value),
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = AnchorMono,
+                softWrap = false,
+                color = NordLight0
+            )
+        }
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = AnchorSky,
+                activeTrackColor = AnchorSky,
+                inactiveTrackColor = NordDark2
+            ),
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title }
+        )
+        Text(detail, style = MaterialTheme.typography.bodySmall, color = NordMuted)
+    }
+}
+
 // ─── Camera ─────────────────────────────────────────────────────────────
 
 /**
@@ -3730,47 +3545,6 @@ private fun SideboatDisconnectedPreview() {
                     "Connect to a desktop to view stream.",
                     color = NordMuted,
                     fontSize = 13.sp
-                )
-            }
-        }
-    }
-}
-
-@Preview(name = "Sideboat Fullscreen", showBackground = true, backgroundColor = 0xFF000000, widthDp = 412, heightDp = 915)
-@Composable
-private fun SideboatFullscreenPreview() {
-    AnchorTheme(darkTheme = true) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
-            Text(
-                "58 fps",
-                style = MaterialTheme.typography.labelSmall,
-                color = NordLight2,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(16.dp)
-                    .background(NordDark0.copy(alpha = 0.8f), RectangleShape)
-                    .border(1.dp, NordDark2, RectangleShape)
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
-            )
-
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(16.dp)
-                    .size(38.dp)
-                    .background(NordDark0.copy(alpha = 0.85f), RectangleShape)
-                    .border(1.dp, NordDark2, RectangleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_close),
-                    contentDescription = "Exit fullscreen",
-                    tint = NordLight2,
-                    modifier = Modifier.size(18.dp)
                 )
             }
         }

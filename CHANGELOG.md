@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Changing the stream quality, typing accents and better scrolling need this version on
+the PC too.
+
+**Viewing the PC on the phone**
+
+- The fullscreen stream has buttons for the keyboard, touch or mouse, screen, quality,
+  sound and rotation. They slide away, and a tab at the edge brings them back.
+- Type with the phone's own keyboard, which lets the picture show through. A row above
+  it has Esc, Tab, Ctrl, Alt, Super, Shift, arrows and F keys.
+- Two fingers scroll, with a glide and light ticks. Tap with two fingers to
+  right-click, and pinch to zoom.
+- Settings has a scroll speed for streamed screens.
+
+**Fixed**
+
+- Scrolling from the phone works in apps that ignored it.
+- The picture keeps its shape instead of stretching to fill the phone.
+- Taps land on the screen being streamed when the PC has more than one.
+- Accents, other alphabets and emoji can be typed on Sway and Hyprland.
+
 ## 2.3.0 — 2026-12-29
 
 Works with 2.0, 2.1 and 2.2 devices.

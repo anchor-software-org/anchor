@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, CapabilityStatus, DesktopSettings, DisplayStreamEvent};
+use anchor_core::{AnchorCore, CapabilityStatus, DesktopSettings, DisplayStreamEvent, StreamQuality};
 use anchor_sdk::{
     PeerId,
     video_frame::{self, FLAG_CODEC_CONFIG, FLAG_KEYFRAME, FRAME_KIND_SCREEN},
@@ -32,6 +32,8 @@ use crate::{
 enum StreamCtrl {
     Stop,
     ForceIdr,
+    /// Same screen, new quality: keep capturing and start a new encoder.
+    Retarget(Box<StreamTarget>),
 }
 
 /// Compute the target micro-pacing spread for `n` datagrams, capped at `max_spread`
@@ -80,13 +82,39 @@ fn encoding_settings(user: &DesktopSettings) -> EncodingSettings {
     }
 }
 
+/// Frames per second and bits per second: what the device asked for, or the PC's settings.
+fn stream_rates(user: &DesktopSettings, asked: StreamQuality) -> (u32, usize) {
+    let fps = if asked.fps > 0 { asked.fps } else { user.encode_fps };
+    let kbps = if asked.bitrate_kbps > 0 {
+        asked.bitrate_kbps
+    } else {
+        user.encode_bitrate_mbps.saturating_mul(1_000)
+    };
+    (fps.clamp(15, 120), kbps.clamp(2_000, 60_000) as usize * 1_000)
+}
+
+/// Where a capture's frames go, and how they are encoded.
+struct StreamTarget {
+    session: anchor_sdk::Session,
+    cap_session_id: u64,
+    flow_id: u64,
+    frames: anchor_core::FrameNumbers,
+    quality: StreamQuality,
+}
+
+struct Worker {
+    ctrl: mpsc::Sender<StreamCtrl>,
+    output_name: String,
+    quality: StreamQuality,
+}
+
 /// Spawn the display stream worker listening solely to `DisplayHandle::subscribe_stream_events()`.
 pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureFactory>) {
     crate::anchorapp::settings::init_settings();
     let rt_inner = rt.clone();
     rt.spawn(async move {
         let mut events = core.display.subscribe_stream_events();
-        let mut workers: HashMap<PeerId, mpsc::Sender<StreamCtrl>> = HashMap::new();
+        let mut workers: HashMap<PeerId, Worker> = HashMap::new();
 
         while let Ok(ev) = events.recv().await {
             match ev {
@@ -97,9 +125,33 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                     cap_session_id,
                     flow_id,
                     frames,
+                    quality,
                 } => {
+                    let mut target = StreamTarget {
+                        session,
+                        cap_session_id,
+                        flow_id,
+                        frames,
+                        quality,
+                    };
+                    // Capturing again can bring back the desktop's permission
+                    // dialog, so a new quality only replaces the encoder.
+                    if let Some(prev) = workers.get_mut(&peer)
+                        && prev.output_name == output_name
+                        && prev.quality != quality
+                    {
+                        match prev.ctrl.send(StreamCtrl::Retarget(Box::new(target))) {
+                            Ok(()) => {
+                                prev.quality = quality;
+                                continue;
+                            }
+                            // Its worker has ended: start another.
+                            Err(mpsc::SendError(StreamCtrl::Retarget(unsent))) => target = *unsent,
+                            Err(_) => continue,
+                        }
+                    }
                     if let Some(prev) = workers.remove(&peer) {
-                        let _ = prev.send(StreamCtrl::Stop);
+                        let _ = prev.ctrl.send(StreamCtrl::Stop);
                     }
                     let Some(factory) = capture_factory.clone() else {
                         let reason = core
@@ -115,7 +167,14 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                         continue;
                     };
                     let (ctrl_tx, ctrl_rx) = mpsc::channel();
-                    workers.insert(peer, ctrl_tx);
+                    workers.insert(
+                        peer,
+                        Worker {
+                            ctrl: ctrl_tx,
+                            output_name: output_name.clone(),
+                            quality,
+                        },
+                    );
 
                     let system = core.system.clone();
                     let display = core.display.clone();
@@ -128,10 +187,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                                 display,
                                 system,
                                 rt_clone,
-                                session,
-                                cap_session_id,
-                                flow_id,
-                                frames,
+                                target,
                                 output_name,
                                 factory,
                                 ctrl_rx,
@@ -140,13 +196,13 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, capture_factory: Option<CaptureF
                         .ok();
                 }
                 DisplayStreamEvent::ForceKeyframe { peer } => {
-                    if let Some(ctrl) = workers.get(&peer) {
-                        let _ = ctrl.send(StreamCtrl::ForceIdr);
+                    if let Some(worker) = workers.get(&peer) {
+                        let _ = worker.ctrl.send(StreamCtrl::ForceIdr);
                     }
                 }
                 DisplayStreamEvent::Stop { peer } => {
-                    if let Some(ctrl) = workers.remove(&peer) {
-                        let _ = ctrl.send(StreamCtrl::Stop);
+                    if let Some(worker) = workers.remove(&peer) {
+                        let _ = worker.ctrl.send(StreamCtrl::Stop);
                     }
                 }
             }
@@ -160,10 +216,7 @@ fn run_capture_and_stream(
     display: anchor_core::DisplayHandle,
     system: anchor_core::SystemHandle,
     rt: TokioHandle,
-    session: anchor_sdk::Session,
-    cap_session_id: u64,
-    flow_id: u64,
-    frames: anchor_core::FrameNumbers,
+    mut target: StreamTarget,
     output_name: String,
     capture_factory: CaptureFactory,
     ctrl_rx: mpsc::Receiver<StreamCtrl>,
@@ -191,8 +244,8 @@ fn run_capture_and_stream(
     };
 
     system.push_log(format!(
-        "streaming {} ({}x{}) over QUIC datagrams (flow={flow_id})",
-        target_out.name, target_out.width, target_out.height
+        "streaming {} ({}x{}) over QUIC datagrams (flow={})",
+        target_out.name, target_out.width, target_out.height, target.flow_id
     ));
 
     // `DisplayHandle` is the single source of truth for ScreenStatus updates.
@@ -205,14 +258,16 @@ fn run_capture_and_stream(
     let started = Instant::now();
     let sys_settings = system.state().settings;
     let encoding = encoding_settings(&sys_settings);
-    let target_fps = sys_settings.encode_fps.clamp(15, 120);
-    let target_bitrate = (sys_settings.encode_bitrate_mbps.clamp(2, 60) as usize) * 1_000_000;
-    let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
-    let max_pacing_spread = if sys_settings.batch_display_datagrams {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(8).min(frame_interval / 2)
+    let (mut target_fps, mut target_bitrate) = stream_rates(&sys_settings, target.quality);
+    let mut frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
+    let pacing_spread = |frame_interval: Duration| {
+        if sys_settings.batch_display_datagrams {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(8).min(frame_interval / 2)
+        }
     };
+    let mut max_pacing_spread = pacing_spread(frame_interval);
     let mut force_idr = true;
     let mut running = true;
     let mut stats_window_start = Instant::now();
@@ -230,13 +285,22 @@ fn run_capture_and_stream(
     let mut stats_datagrams = 0u64;
     let mut prev_send_instant: Option<Instant> = None;
     let mut stats_ifi_max_us = 0u64;
-    let mut prev_quic = session.quic_stats();
+    let mut prev_quic = target.session.quic_stats();
+
+    let mut waiting: Option<StreamCtrl> = None;
 
     while running {
-        while let Ok(msg) = ctrl_rx.try_recv() {
+        while let Some(msg) = waiting.take().or_else(|| ctrl_rx.try_recv().ok()) {
             match msg {
                 StreamCtrl::Stop => running = false,
                 StreamCtrl::ForceIdr => force_idr = true,
+                StreamCtrl::Retarget(next) => {
+                    target = *next;
+                    (target_fps, target_bitrate) = stream_rates(&sys_settings, target.quality);
+                    frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
+                    max_pacing_spread = pacing_spread(frame_interval);
+                    encoder = None;
+                }
             }
         }
         if !running {
@@ -323,8 +387,16 @@ fn run_capture_and_stream(
         if let Some(au) = encoded_au
             && !au.is_empty()
         {
-            let Some(seq) = frames.next_frame() else {
-                break;
+            let Some(seq) = target.frames.next_frame() else {
+                // Another stream took over. If it's this one with a new
+                // quality, the message is on its way.
+                match ctrl_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(msg) => {
+                        waiting = Some(msg);
+                        continue;
+                    }
+                    Err(_) => break,
+                }
             };
             let flags = h264_au_flags(&au);
             let is_idr = (flags & video_frame::FLAG_KEYFRAME) != 0;
@@ -333,8 +405,8 @@ fn run_capture_and_stream(
             if let Ok(datagrams) = video_frame::fragment_frame_with_parity(
                 FRAME_KIND_SCREEN,
                 flags,
-                cap_session_id,
-                flow_id,
+                target.cap_session_id,
+                target.flow_id,
                 seq,
                 pts_us,
                 1,
@@ -343,7 +415,7 @@ fn run_capture_and_stream(
                 let dgram_count = datagrams.len() as u64;
                 let spread = pacing_spread_for_datagrams(datagrams.len(), max_pacing_spread);
                 let send_res = if spread.is_zero() {
-                    session.send_datagrams(&datagrams)
+                    target.session.send_datagrams(&datagrams)
                 } else {
                     const SPIN_TAIL: Duration = Duration::from_micros(250);
                     let intervals = (datagrams.len() - 1) as u64;
@@ -363,7 +435,7 @@ fn run_capture_and_stream(
                                 }
                             }
                         }
-                        if let Err(err) = session.send_datagram(pkt) {
+                        if let Err(err) = target.session.send_datagram(pkt) {
                             res = Err(err);
                             break;
                         }
@@ -407,7 +479,7 @@ fn run_capture_and_stream(
                                 }),
                             );
                             if crate::metrics::enabled() {
-                                let cur_quic = session.quic_stats();
+                                let cur_quic = target.session.quic_stats();
                                 let bitrate_kbps =
                                     ((stats_bytes as f64 * 8.0) / (secs * 1000.0)).round() as u64;
                                 crate::metrics::emit(serde_json::json!({
@@ -468,12 +540,15 @@ fn run_capture_and_stream(
         // after a vsync-blocked capture causes phase drift and periodic 33ms
         // double-frame judder. Only pace when capture returned immediately
         // (e.g. >60Hz physical outputs).
-        if capture_us < 2_000 {
-            let elapsed = loop_start.elapsed();
-            if elapsed < frame_interval {
-                thread::sleep(frame_interval - elapsed);
-            }
-        }
+        // At 30 fps or less, skip refreshes but wake before the next one due.
+        let next_capture = if capture_us < 2_000 {
+            frame_interval
+        } else if target_fps <= 30 {
+            frame_interval - Duration::from_millis(8)
+        } else {
+            Duration::ZERO
+        };
+        thread::sleep(next_capture.saturating_sub(loop_start.elapsed()));
     }
 
     display.update_metrics(peer, None);
@@ -494,5 +569,19 @@ mod tests {
             };
             assert_eq!(encoding_settings(&user).rate_control, rate_control);
         }
+    }
+
+    #[test]
+    fn devices_can_ask_for_a_quality_within_limits() {
+        let user = DesktopSettings {
+            encode_fps: 90,
+            encode_bitrate_mbps: 25,
+            ..Default::default()
+        };
+        let rates = |fps, bitrate_kbps| stream_rates(&user, StreamQuality { fps, bitrate_kbps });
+        assert_eq!(rates(0, 0), (90, 25_000_000));
+        assert_eq!(rates(30, 4_000), (30, 4_000_000));
+        assert_eq!(rates(1, 1), (15, 2_000_000));
+        assert_eq!(rates(u32::MAX, u32::MAX), (120, 60_000_000));
     }
 }

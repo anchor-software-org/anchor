@@ -40,6 +40,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
 
     let (tx, rx) = std::sync::mpsc::sync_channel::<RemoteInputEvent>(512);
     let system = core.system.clone();
+    let display = core.display.watch();
 
     // Dedicated OS thread because WaylandInput holds !Send Wayland proxies.
     thread::Builder::new()
@@ -68,19 +69,33 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                 }
             };
             let start = Instant::now();
+            let mut mapped = None;
             while let Ok(ev) = rx.recv() {
                 let ts = start.elapsed().as_millis() as u32;
                 match ev {
                     RemoteInputEvent::PointerAbsolute {
+                        peer,
                         x_norm,
                         y_norm,
                         target_output_name,
                     } => {
+                        // A touch on the picture lands on the output being streamed.
+                        let streamed = display
+                            .borrow()
+                            .streamed_output(peer)
+                            .map(|o| (o.name.clone(), o.width, o.height));
+                        if streamed != mapped
+                            && let Some((name, width, height)) = &streamed
+                        {
+                            backend.set_stream_info(name, *width, *height, None, None);
+                            mapped = streamed.clone();
+                        }
+                        let target = target_output_name.or(streamed.map(|(name, ..)| name));
                         backend.pointer_motion_absolute_targeted(
                             ts,
                             x_norm,
                             y_norm,
-                            target_output_name.as_deref(),
+                            target.as_deref(),
                         );
                         backend.pointer_frame();
                         backend.flush();
@@ -106,6 +121,9 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle, input_factory: Option<InputFacto
                         }
                         if vertical.abs() > 0.001 {
                             backend.pointer_axis(ts, false, vertical * 15.0);
+                        }
+                        if horizontal == 0.0 && vertical == 0.0 {
+                            backend.pointer_axis_stop(ts);
                         }
                         backend.pointer_frame();
                         backend.flush();

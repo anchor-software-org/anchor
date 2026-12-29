@@ -92,6 +92,19 @@ pub struct DisplayState {
     pub peer_metrics: HashMap<PeerId, CaptureMetrics>,
 }
 
+impl DisplayState {
+    /// The output `peer` is being shown, if any.
+    pub fn streamed_output(&self, peer: PeerId) -> Option<&OutputInfo> {
+        let name = self
+            .sessions
+            .iter()
+            .find(|s| s.peer == peer && s.state == DisplaySessionState::Live)
+            .map(|s| s.output.0.as_str())
+            .or_else(|| self.remote_screen_starts.get(&peer).map(String::as_str))?;
+        self.outputs.iter().find(|o| o.name == name || o.id.0 == name)
+    }
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DisplayError {
     #[error("peer is not connected on a QUIC link")]
@@ -194,6 +207,13 @@ enum Cmd {
     },
 }
 
+/// What a device asked its stream to look like. Zero means this PC's setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamQuality {
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
 /// Numbers a stream's frames.
 ///
 /// Devices drop any frame numbered at or below the last one they showed on the
@@ -260,6 +280,7 @@ pub enum DisplayStreamEvent {
         cap_session_id: u64,
         flow_id: u64,
         frames: FrameNumbers,
+        quality: StreamQuality,
     },
     ForceKeyframe {
         peer: PeerId,
@@ -441,6 +462,8 @@ async fn run_display_actor(
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut flows: HashMap<(PeerId, SessionGen), ScreenFlow> = HashMap::new();
     let mut selected_outputs: HashMap<PeerId, String> = HashMap::new();
+    // Kept when a device disconnects, so its next stream looks the same.
+    let mut qualities: HashMap<PeerId, StreamQuality> = HashMap::new();
 
     let publish = |state: &mut DisplayState,
                    sessions: &HashMap<DisplaySessionId, DisplaySession>,
@@ -591,6 +614,7 @@ async fn run_display_actor(
                             cap_session_id: cid,
                             flow_id: flow.id,
                             frames: flow.start_stream(),
+                            quality: qualities.get(&peer).copied().unwrap_or_default(),
                         });
                     }
                     // Broadcast updated output list (if virtual output added) + Streaming status
@@ -602,6 +626,7 @@ async fn run_display_actor(
                         &state.outputs,
                         true,
                         &output_id.0,
+                        qualities.get(&peer).copied().unwrap_or_default(),
                     )
                     .await;
                 }
@@ -815,6 +840,7 @@ async fn run_display_actor(
                             &state.outputs,
                             active_out.is_some(),
                             active_out.unwrap_or(""),
+                            qualities.get(&peer).copied().unwrap_or_default(),
                         )
                         .await;
                     }
@@ -856,6 +882,7 @@ async fn run_display_actor(
                             cap_session_id: cid,
                             flow_id,
                             frames,
+                            quality: qualities.get(&peer).copied().unwrap_or_default(),
                         });
                     }
                 }
@@ -872,6 +899,11 @@ async fn run_display_actor(
                                 .or_else(|| state.outputs.first().map(|o| o.name.clone()))
                                 .unwrap_or_default()
                         };
+                        let quality = StreamQuality {
+                            fps: start.max_fps,
+                            bitrate_kbps: start.target_bitrate_kbps,
+                        };
+                        qualities.insert(peer, quality);
                         state.remote_screen_starts.insert(peer, resolved.clone());
                         let _ = state_tx.send(state.clone());
                         if let (Some(&cid), Some(flow)) = (
@@ -888,6 +920,7 @@ async fn run_display_actor(
                                 cap_session_id: cid,
                                 flow_id: flow.id,
                                 frames: flow.start_stream(),
+                                quality,
                             });
                             send_screen_status_to_peer(
                                 &session,
@@ -895,6 +928,7 @@ async fn run_display_actor(
                                 &state.outputs,
                                 true,
                                 &resolved,
+                                quality,
                             )
                             .await;
                         }
@@ -961,6 +995,7 @@ async fn run_display_actor(
                                     cap_session_id: cid,
                                     flow_id: flow.id,
                                     frames: flow.start_stream(),
+                                    quality: qualities.get(&peer).copied().unwrap_or_default(),
                                 });
                                 send_screen_status_to_peer(
                                     &session,
@@ -968,6 +1003,7 @@ async fn run_display_actor(
                                     &state.outputs,
                                     true,
                                     &resolved,
+                                    qualities.get(&peer).copied().unwrap_or_default(),
                                 )
                                 .await;
                             }
@@ -1074,6 +1110,7 @@ async fn send_screen_status_to_peer(
     outputs: &[OutputInfo],
     streaming: bool,
     output_name: &str,
+    quality: StreamQuality,
 ) {
     let (idx, width, height) = outputs
         .iter()
@@ -1090,8 +1127,8 @@ async fn send_screen_status_to_peer(
         output_id: idx,
         width: if streaming { width } else { 0 },
         height: if streaming { height } else { 0 },
-        fps: if streaming { 60 } else { 0 },
-        bitrate_kbps: if streaming { 15_000 } else { 0 },
+        fps: if streaming { quality.fps } else { 0 },
+        bitrate_kbps: if streaming { quality.bitrate_kbps } else { 0 },
     });
     let _ = session
         .send_record(cap_session_id, screen::STATUS_TYPE_URL, payload)

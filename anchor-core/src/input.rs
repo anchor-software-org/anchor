@@ -56,6 +56,7 @@ enum Cmd {
 #[derive(Clone, Debug, PartialEq)]
 pub enum RemoteInputEvent {
     PointerAbsolute {
+        peer: PeerId,
         x_norm: f64,
         y_norm: f64,
         target_output_name: Option<String>,
@@ -413,6 +414,7 @@ async fn run_input_actor(
                             Some(p.target_output_name)
                         };
                         let _ = events_tx.send(RemoteInputEvent::PointerAbsolute {
+                            peer,
                             x_norm: (p.x.min(65_535) as f64) / 65_535.0,
                             y_norm: (p.y.min(65_535) as f64) / 65_535.0,
                             target_output_name: target,

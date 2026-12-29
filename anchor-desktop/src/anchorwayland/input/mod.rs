@@ -60,6 +60,8 @@ pub trait InputBackend {
     }
     fn pointer_button(&mut self, time: u32, button: u32, pressed: bool);
     fn pointer_axis(&mut self, time: u32, horizontal: bool, value: f64);
+    /// The fingers that were scrolling lifted.
+    fn pointer_axis_stop(&mut self, time: u32);
     fn pointer_frame(&mut self);
 
     fn type_text(&mut self, time: u32, text: &str);
