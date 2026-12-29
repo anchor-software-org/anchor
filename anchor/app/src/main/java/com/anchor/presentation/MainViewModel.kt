@@ -1,5 +1,6 @@
 package com.anchor.presentation
 
+import com.anchor.plugin.StreamQuality
 import androidx.compose.ui.graphics.toArgb
 
 import android.app.Application
@@ -91,10 +92,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Touch input on video stream — toggled in Settings
-    val touchInputOnStream = MutableStateFlow(prefs.getBoolean("touch_input_on_stream", false))
+    val touchInputOnStream = MutableStateFlow(prefs.getBoolean("touch_input_on_stream", true))
     fun setTouchInputOnStream(enabled: Boolean) {
         touchInputOnStream.value = enabled
         prefs.edit().putBoolean("touch_input_on_stream", enabled).apply()
+    }
+
+    fun setStreamQuality(quality: StreamQuality) {
+        prefs.edit().putString("stream_quality", quality.name).apply()
+        videoPlugin.setQuality(quality)
     }
 
     // Touchpad sensitivity (0.5 = slow, 1.5 = default, 3.0 = fast)
@@ -102,6 +108,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setTouchpadSensitivity(value: Float) {
         touchpadSensitivity.value = value
         prefs.edit().putFloat("touchpad_sensitivity", value).apply()
+    }
+
+    // How far the PC scrolls for what the fingers do on a streamed screen. 1 follows them.
+    val scrollSpeed = MutableStateFlow(prefs.getFloat("scroll_speed", 1f))
+    fun setScrollSpeed(value: Float) {
+        scrollSpeed.value = value
+        prefs.edit().putFloat("scroll_speed", value).apply()
     }
 
     // Haptic feedback on input surfaces (clicks + scroll detents)
@@ -302,6 +315,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         app.ensurePluginsStarted()
+        StreamQuality.entries.find { it.name == prefs.getString("stream_quality", null) }
+            ?.let { videoPlugin.setQuality(it) }
         videoPlugin.start(viewModelScope)  // video tied to UI lifecycle
         refreshPairedDevices()
 

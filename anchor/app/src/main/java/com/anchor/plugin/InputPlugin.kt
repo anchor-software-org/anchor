@@ -107,6 +107,16 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
         })
     }
 
+    /** Scrolls by 120ths of a wheel notch. Zero both ways says the fingers lifted. */
+    fun sendScroll(horizontal: Int, vertical: Int) {
+        send(JSONObject().apply {
+            put("plugin_id", "input")
+            put("type", "anchor.input.scroll")
+            put("horizontal", horizontal)
+            put("vertical", vertical)
+        })
+    }
+
     fun sendText(text: String) {
         send(JSONObject().apply {
             put("plugin_id", "input")
@@ -183,6 +193,8 @@ class InputPlugin(private val broker: MessageBroker) : Plugin {
                         if (json.optInt("axis", AXIS_VERTICAL) == AXIS_HORIZONTAL) json.optDouble("value", 0.0).toInt() else 0,
                         if (json.optInt("axis", AXIS_VERTICAL) == AXIS_VERTICAL) json.optDouble("value", 0.0).toInt() else 0,
                     ))
+                "anchor.input.scroll" -> listOf(InputProtocol.SCROLL_TYPE_URL to
+                    InputProtocol.encodeScroll(json.optInt("horizontal"), json.optInt("vertical")))
                 "anchor.input.text" -> listOf(InputProtocol.TEXT_TYPE_URL to InputProtocol.encodeText(json.optString("text")))
                 "anchor.input.key" -> InputProtocol.hidUsageForKey(json.optString("key"))?.let { hid ->
                     listOf(

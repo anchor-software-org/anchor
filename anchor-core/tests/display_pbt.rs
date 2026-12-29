@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anchor_core::{
     AnchorCore, CoreConfig, DisplayMode, DisplayStreamEvent, EnvironmentCapabilities,
-    FrameNumbers, OutputBackend, OutputId, OutputInfo,
+    FrameNumbers, OutputBackend, OutputId, OutputInfo, StreamQuality,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
@@ -123,6 +123,8 @@ struct PhoneScreen {
     flow_id: u64,
     last_shown: u64,
     stream: Option<FrameNumbers>,
+    /// The quality the phone last asked for.
+    quality: StreamQuality,
 }
 
 impl PhoneScreen {
@@ -135,12 +137,14 @@ impl PhoneScreen {
             cap_session_id,
             flow_id,
             frames,
+            quality,
             ..
         } = start
         else {
             panic!("not a stream start");
         };
         assert_eq!(output_name, expected_output);
+        assert_eq!(quality, self.quality);
         if let Some(old) = self.stream.replace(frames.clone()) {
             assert_eq!(old.next_frame(), None, "the old stream must stop sending");
         }
@@ -381,14 +385,19 @@ async fn run_display_sequence(ops: Vec<DisplayOp>) {
         flow_id,
         last_shown: 0,
         stream: None,
+        quality: StreamQuality::default(),
     };
 
     for op in ops {
         match op {
             DisplayOp::PhoneStart => {
+                phone_screen.quality = StreamQuality {
+                    fps: 30,
+                    bitrate_kbps: 4_000,
+                };
                 let bytes = v2::capabilities::screen::ScreenStart {
-                    max_fps: 60,
-                    target_bitrate_kbps: 15_000,
+                    max_fps: 30,
+                    target_bitrate_kbps: 4_000,
                     output_id: String::new(),
                 }
                 .encode_to_vec();

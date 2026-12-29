@@ -750,6 +750,12 @@ impl InputBackend for PortalRemoteDesktopInput {
         let _ = block_on_portal(rd.notify_pointer_axis(session, dx, dy, false));
     }
 
+    fn pointer_axis_stop(&mut self, _time: u32) {
+        let Some(sess) = self.active_session() else { return };
+        let Some((rd, session)) = sess.remote_desktop() else { return };
+        let _ = block_on_portal(rd.notify_pointer_axis(session, 0.0, 0.0, true));
+    }
+
     fn pointer_frame(&mut self) {}
 
     fn type_text(&mut self, _time: u32, text: &str) {

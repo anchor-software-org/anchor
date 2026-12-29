@@ -80,8 +80,16 @@ object InputProtocol {
         key.equals("shift", true) -> 0xe1
         key.equals("alt", true) -> 0xe2
         key.equals("super", true) || key.equals("meta", true) -> 0xe3
+        key.length == 1 && key[0] in PUNCTUATION -> PUNCTUATION.getValue(key[0])
         else -> null
     }
+
+    /** By where they are on a US keyboard. */
+    private val PUNCTUATION = mapOf(
+        '-' to 0x2d, '=' to 0x2e, '[' to 0x2f, ']' to 0x30, '\\' to 0x31, ';' to 0x33,
+        '\'' to 0x34, '`' to 0x35, ',' to 0x36, '.' to 0x37, '/' to 0x38,
+    )
+
     fun encodeText(text: String): ByteArray = InputText.newBuilder().setTextUtf8(text).build().toByteArray()
     fun encodePointerAbsolute(x: Int, y: Int): ByteArray = InputPointerAbsolute.newBuilder().setX(x.coerceIn(0, 65535)).setY(y.coerceIn(0, 65535)).build().toByteArray()
     fun encodePointerRelative(dx: Float, dy: Float): ByteArray = InputPointerRelative.newBuilder().setDx1000Ths((dx * 1000f).toInt()).setDy1000Ths((dy * 1000f).toInt()).build().toByteArray()

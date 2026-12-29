@@ -9,6 +9,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
+import androidx.compose.ui.unit.IntSize
 import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
@@ -40,9 +41,19 @@ private const val TAG = "anchor"
 private const val TIMING_TAG = "anchor.timing"
 private const val FRAME_QUEUE_CAPACITY = 3
 private const val MAX_INIT_FAILURES = 3
+/** Up to 2.3, desktops reported this whatever they sent, and couldn't be asked for a quality. */
+private val FIXED_BY_OLD_DESKTOPS = 60 to 15_000
 private const val CODEC_METADATA_LIMIT = 64
 private const val START_CONFIRMATION_TIMEOUT_MS = 15_000L
 private const val KEYFRAME_REQUEST_MIN_INTERVAL_NS = 300_000_000L
+
+/** What the PC is asked to send. The names are saved in the settings. */
+enum class StreamQuality(val label: String, val detail: String, val fps: Int, val bitrateKbps: Int) {
+    AUTO("Automatic", "The PC's own setting", 0, 0),
+    LOW("Low", "4 Mbps, 30 fps, for weak Wi-Fi", 30, 4_000),
+    MEDIUM("Medium", "10 Mbps, 60 fps", 60, 10_000),
+    HIGH("High", "30 Mbps, 60 fps", 60, 30_000),
+}
 
 class VideoPlugin(
     private val broker: MessageBroker
@@ -57,6 +68,13 @@ class VideoPlugin(
         private set
     var streamHeight = 1080
         private set
+
+    /** The size of the pictures that arrive. */
+    private val _videoSize = MutableStateFlow(IntSize(streamWidth, streamHeight))
+    val videoSize = _videoSize.asStateFlow()
+
+    private val _quality = MutableStateFlow(StreamQuality.AUTO)
+    val quality = _quality.asStateFlow()
 
     @Volatile
     private var initialized = false
@@ -247,7 +265,7 @@ class VideoPlugin(
                 _streamStatus.value = "error"
             }
         }
-        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart())) {
+        if (sendSdk(ScreenProtocol.START_TYPE_URL, ScreenProtocol.encodeStart(quality.value.fps, quality.value.bitrateKbps))) {
             return
         }
         broker.send(
@@ -297,6 +315,22 @@ class VideoPlugin(
                     """{"plugin_id":"wayland","command":"select_output","index":$index}"""
                 )
             )
+        )
+    }
+
+    /** Used from the next start, and straight away if a screen is streaming. */
+    fun setQuality(quality: StreamQuality) {
+        if (_quality.value == quality) return
+        _quality.value = quality
+        if (_streamStatus.value == "streaming") sendQuality()
+    }
+
+    /** Starting the screen that's already streaming only changes how it's sent. */
+    private fun sendQuality() {
+        val display = _availableDisplays.value.getOrNull(_selectedDisplayIndex.value) ?: return
+        sendSdk(
+            ScreenProtocol.START_TYPE_URL,
+            ScreenProtocol.encodeStart(_quality.value.fps, _quality.value.bitrateKbps, display.name),
         )
     }
 
@@ -378,7 +412,9 @@ class VideoPlugin(
                             releaseOutput(mc, index, info)
                         }
 
-                        override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) = Unit
+                        override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                            _videoSize.value = pictureSize(format)
+                        }
 
                         override fun onError(mc: MediaCodec, error: MediaCodec.CodecException) {
                             Log.e(TAG, "MediaCodec async error: ${error.diagnosticInfo}", error)
@@ -699,6 +735,7 @@ class VideoPlugin(
                 val state = json["state"]?.jsonPrimitive?.content ?: return
                 val error = json["error"]?.jsonPrimitive?.content
                 if (state != "starting") startConfirmationJob?.cancel()
+                val wasStreaming = _streamStatus.value == "streaming"
                 _streamStatus.value = state
                 _streamError.value = error
                 Log.i(TAG, "stream_status: $state${if (error != null) " error=$error" else ""}")
@@ -706,6 +743,15 @@ class VideoPlugin(
                 json["selected_index"]?.jsonPrimitive?.int?.let { idx ->
                     val max = (_availableDisplays.value.size - 1).coerceAtLeast(0)
                     _selectedDisplayIndex.value = idx.coerceIn(0, max)
+                }
+                // The PC started this stream without knowing what was chosen here.
+                val fps = json["fps"]?.jsonPrimitive?.int
+                val bitrate = json["bitrate_kbps"]?.jsonPrimitive?.int
+                if (state == "streaming" && !wasStreaming && fps != null && bitrate != null &&
+                    (fps to bitrate) != FIXED_BY_OLD_DESKTOPS &&
+                    (fps to bitrate) != (_quality.value.fps to _quality.value.bitrateKbps)
+                ) {
+                    sendQuality()
                 }
                 if (state == "idle" || state == "stopping" || state == "error") {
                     _isReceiving.value = false
@@ -757,6 +803,16 @@ class VideoPlugin(
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun pictureSize(format: MediaFormat): IntSize {
+        fun cropped(from: String, to: String, whole: String) =
+            if (format.containsKey(from) && format.containsKey(to)) format.getInteger(to) - format.getInteger(from) + 1
+            else format.getInteger(whole)
+        return IntSize(
+            cropped("crop-left", "crop-right", MediaFormat.KEY_WIDTH),
+            cropped("crop-top", "crop-bottom", MediaFormat.KEY_HEIGHT),
+        )
     }
 
     private fun feedFrame(frame: ScreenFrameAssembler.CompletedFrame) {

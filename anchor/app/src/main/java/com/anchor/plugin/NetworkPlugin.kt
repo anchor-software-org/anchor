@@ -1065,6 +1065,7 @@ class NetworkPlugin(
                         put("plugin_id", "video").put("type", "stream_status")
                             .put("state", state)
                             .put("selected_index", status.outputId.toIntOrNull() ?: 0)
+                            .put("fps", status.fps).put("bitrate_kbps", status.bitrateKbps)
                     }
                 }
                 MediaProtocol.STATE_TYPE_URL -> {
