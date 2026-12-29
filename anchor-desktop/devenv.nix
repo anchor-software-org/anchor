@@ -4,8 +4,9 @@
   languages.rust = {
     enable = true;
 
-    # The devenv lock file pins the nixpkgs Rust toolchain used here.
-    channel = "nixpkgs";
+    # GPUI 0.3 needs Rust 1.100 or newer.
+    channel = "stable";
+    version = "1.100.1";
   };
 
   packages = with pkgs; [

@@ -538,6 +538,60 @@ async fn files_transfer_end_to_end_over_in_band_quic_stream() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_of_any_size_arrive_whole() {
+    let laptop = Node::start(0x82, "Laptop", v2::DeviceKind::Desktop, vec![files::advertisement()]);
+    let phone = Node::start(0x83, "Phone", v2::DeviceKind::Phone, vec![files::advertisement()]);
+    laptop.pair_with(&phone).await;
+    phone.pair_with(&laptop).await;
+    laptop.core.peers.connect(phone.id).await.unwrap();
+    wait_connected(&phone.core.peers, laptop.id).await;
+
+    // Around the size files are read in, and well past what's read ahead.
+    const CHUNK: usize = 256 * 1024;
+    let sizes = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 40 * CHUNK + 7];
+    let from = laptop.core.files.state().shared_folder;
+    let bytes = |size: usize| (0..size).map(|i| (i * 31 + i / 253) as u8).collect::<Vec<_>>();
+    let mut paths = vec![from.join("missing.bin")];
+    for size in sizes {
+        let path = from.join(format!("{size}.bin"));
+        std::fs::write(&path, bytes(size)).unwrap();
+        paths.push(path);
+    }
+    laptop.core.files.send_files(phone.id, paths).await.unwrap();
+
+    let state = laptop.core.files.state();
+    let failed: Vec<_> = state
+        .transfers
+        .iter()
+        .filter(|t| t.state != OperationState::Completed)
+        .map(|t| t.file_name.as_str())
+        .collect();
+    assert_eq!(failed, ["missing.bin"], "one bad file doesn't stop the rest");
+
+    let mut rx = phone.core.files.watch();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while rx
+            .borrow()
+            .transfers
+            .iter()
+            .filter(|t| t.state == OperationState::Completed)
+            .count()
+            < sizes.len()
+        {
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("every file arrives");
+    let to = phone.core.files.state().shared_folder;
+    for size in sizes {
+        assert!(std::fs::read(to.join(format!("{size}.bin"))).unwrap() == bytes(size), "{size}");
+    }
+    laptop.core.shutdown().await;
+    phone.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notifications_and_media_round_trip_over_real_quic() {
     let laptop = Node::start(
         0x90,

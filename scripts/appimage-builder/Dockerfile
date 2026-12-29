@@ -1,7 +1,7 @@
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG RUST_VERSION=1.98.0
+ARG RUST_VERSION=1.100.1
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

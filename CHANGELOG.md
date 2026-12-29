@@ -17,11 +17,31 @@ the PC too.
 
 **Fixed**
 
+- Sending many files to the phone at once no longer loses some of them. If a file can't
+  be received, the phone tells you.
 - Scrolling from the phone works in apps that ignored it.
 - The picture keeps its shape instead of stretching to fill the phone.
 - Taps land on the screen being streamed when the PC has more than one.
 - Accents, other alphabets and emoji can be typed on Sway and Hyprland.
 - The icon for playing media, and for Anchor's other notifications, matches the app's icon.
+
+**Lighter on the PC**
+
+- Hiding the window closes it, which frees most of its graphics memory. It opens again on the
+  same page, with anything you were typing.
+- A window with nothing changing no longer redraws 60 times a second.
+- Checking Bluetooth starts no programs while no Bluetooth device is connected.
+- Quitting tells connected devices right away.
+- Anchor opens faster the first time. It loads only the fonts it uses, and others when a
+  character needs them, instead of every font on the PC.
+- Starting and stopping streams no longer uses up more graphics memory each time.
+
+**Faster and lighter on the phone**
+
+- Anchor does far less work while connected. It waits for the PC instead of
+  checking for news all the time.
+- The phone reconnects in about half a second after Anchor restarts on the PC,
+  instead of ten.
 
 ## 2.3.0 — 2026-12-29
 

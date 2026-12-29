@@ -467,7 +467,7 @@ impl ThemesPanel {
                             if let Some((f, _)) = this.draft_field_mut(field) {
                                 f.handle_mouse_down(event);
                             }
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }),
                     )
@@ -802,7 +802,7 @@ impl Render for ThemesPanel {
                                                 |this, event: &MouseDownEvent, window, cx| {
                                                     this.active_field = DraftField::Name;
                                                     this.draft_name.handle_mouse_down(event);
-                                                    window.focus(&this.focus_handle);
+                                                    window.focus(&this.focus_handle, cx);
                                                     cx.notify();
                                                 },
                                             ),
@@ -846,7 +846,7 @@ impl Render for ThemesPanel {
                                                 |this, event: &MouseDownEvent, window, cx| {
                                                     this.active_field = DraftField::Id;
                                                     this.draft_id.handle_mouse_down(event);
-                                                    window.focus(&this.focus_handle);
+                                                    window.focus(&this.focus_handle, cx);
                                                     cx.notify();
                                                 },
                                             ),

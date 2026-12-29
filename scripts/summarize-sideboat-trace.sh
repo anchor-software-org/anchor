@@ -2,6 +2,8 @@
 set -euo pipefail
 
 # Summarize one desktop log and one phone log from the same Sideboat run.
+# The phone only writes its trace after `adb shell setprop log.tag.anchor.timing DEBUG`,
+# run before it connects.
 
 desktop_log="${1:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"
 phone_log="${2:?usage: $0 <fresh-desktop.log> <fresh-phone.log> [report.md]}"
