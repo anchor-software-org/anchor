@@ -9,6 +9,7 @@ All Anchor clients (Linux GPUI Desktop, Android, iPadOS/iOS) must use one consis
 - **Master source:** `assets/anchor_logo_transparent.png` (800×800 RGBA)
 - **Desktop GPUI (`16–20px` UI):** `anchor-desktop/assets/icons/anchor_logo_ui.png` (pre-filtered 40×40 Lanczos3 via `icons::anchor_logo(size)`)
 - **Android:** `R.drawable.anchor_logo` (`anchor/app/src/main/res/drawable-xxxhdpi/anchor_logo.png`) + themed adaptive launcher foregrounds (`ic_launcher_fg_*.xml` with `android:inset="30%"` and `android:gravity="fill"`)
+- **Android status bar and notifications:** `R.drawable.ic_anchor`, traced from `anchor-desktop/assets/icons/anchor_logo.svg` with a thicker line
 - **iPadOS / iOS:** `Image("AnchorLogo")` (`anchor-ios/Anchor/Assets.xcassets/AnchorLogo.imageset/`)
 
 ## 2. UI Line-Art Icon Set (Zed / Lucide Stroke Grammar)

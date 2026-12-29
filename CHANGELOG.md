@@ -23,6 +23,7 @@ the PC too.
 - The picture keeps its shape instead of stretching to fill the phone.
 - Taps land on the screen being streamed when the PC has more than one.
 - Accents, other alphabets and emoji can be typed on Sway and Hyprland.
+- The icon for playing media, and for Anchor's other notifications, matches the app's icon.
 
 **Lighter on the PC**
 
