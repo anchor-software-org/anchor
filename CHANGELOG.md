@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 — 2026-12-29
+
+Works with 2.0, 2.1 and 2.2 devices.
 
 **Fixed**
 
@@ -11,6 +13,8 @@
 - Starting the AppImage no longer changes the app menu, where it could leave an
   entry that didn't work.
 - Anchor's window shows the right icon when it's installed.
+- Two devices that connect to each other at the same moment no longer both drop
+  the connection.
 
 **Installing on Linux**
 

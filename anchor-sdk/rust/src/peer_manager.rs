@@ -1436,7 +1436,9 @@ async fn run_actor(
             }
             ActorCmd::SessionDisconnected { peer, generation } => {
                 if table.mark_disconnected(peer, generation) {
-                    crate::session::bump_dial_seq();
+                    if let Some(fp) = table.peers.get(&peer).and_then(|p| p.fingerprint) {
+                        endpoint.bump_dial_seq(fp);
+                    }
                     let _ = state_tx.send(table.snapshots());
                     let _ = events_tx.send(PeerEvent::Disconnected { peer, generation });
                 }

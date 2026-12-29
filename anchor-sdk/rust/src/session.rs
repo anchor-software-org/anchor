@@ -25,14 +25,24 @@ fn process_incarnation() -> u64 {
     })
 }
 
-static DIAL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// The `dial_seq` sent to each peer, by its certificate fingerprint.
+///
+/// It must only change when the link to that same peer drops. If another peer's
+/// disconnect changed it during a simultaneous dial, each side could keep a
+/// different connection and close the other's, leaving none.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DialSeqs(Arc<std::sync::Mutex<FxHashMap<[u8; SHA256_BYTES], u64>>>);
 
-pub fn current_dial_seq() -> u64 {
-    DIAL_SEQ.load(Ordering::Relaxed)
-}
+impl DialSeqs {
+    pub(crate) fn current(&self, peer: Option<[u8; SHA256_BYTES]>) -> u64 {
+        let seqs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        peer.and_then(|fp| seqs.get(&fp).copied()).unwrap_or(1)
+    }
 
-pub fn bump_dial_seq() -> u64 {
-    DIAL_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+    pub(crate) fn bump(&self, peer: [u8; SHA256_BYTES]) {
+        let mut seqs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *seqs.entry(peer).or_insert(1) += 1;
+    }
 }
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -191,7 +201,7 @@ pub struct SessionIdentity {
 }
 
 impl SessionIdentity {
-    fn hello(&self) -> v2::ControlEnvelope {
+    fn hello(&self, dial_seq: u64) -> v2::ControlEnvelope {
         v2::ControlEnvelope {
             request_id: 0,
             response_to: 0,
@@ -209,7 +219,7 @@ impl SessionIdentity {
                 }),
                 endpoints: self.endpoints.clone(),
                 incarnation: process_incarnation(),
-                dial_seq: current_dial_seq(),
+                dial_seq,
             })),
         }
     }
@@ -568,9 +578,11 @@ impl Session {
     pub(crate) async fn connect_on(
         connection: quinn::Connection,
         local_identity: SessionIdentity,
+        dial_seqs: &DialSeqs,
     ) -> Result<Self, SessionError> {
         let (mut send, mut recv) = connection.open_bi().await?;
-        write_first_control_record(&mut send, &local_identity.hello()).await?;
+        let dial_seq = dial_seqs.current(peer_fingerprint(&connection));
+        write_first_control_record(&mut send, &local_identity.hello(dial_seq)).await?;
 
         let peer_hello_env = read_first_control_record(&mut recv).await?;
         let peer = match peer_hello_env.body {
@@ -602,6 +614,7 @@ impl Session {
     pub(crate) async fn accept_classified(
         incoming: quinn::Incoming,
         local_identity: SessionIdentity,
+        dial_seqs: &DialSeqs,
     ) -> Result<AcceptedSession, SessionError> {
         let connection = incoming.await?;
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -610,7 +623,8 @@ impl Session {
         match first.body {
             Some(v2::control_envelope::Body::SessionHello(hello)) => {
                 let peer = parse_session_hello(hello)?;
-                write_first_control_record(&mut send, &local_identity.hello()).await?;
+                let dial_seq = dial_seqs.current(peer_fingerprint(&connection));
+                write_first_control_record(&mut send, &local_identity.hello(dial_seq)).await?;
                 let peer_ready = read_control_record(&mut recv).await?;
                 match peer_ready.body {
                     Some(v2::control_envelope::Body::SessionReady(ready)) => {
@@ -700,8 +714,7 @@ impl Session {
     }
 
     pub fn peer_certificate_fingerprint(&self) -> Option<[u8; SHA256_BYTES]> {
-        let der = self.peer_certificate_der()?;
-        Some(Sha256::digest(&der).into())
+        peer_fingerprint(&self.connection)
     }
 
     fn alloc_request_id(&self) -> u64 {
@@ -1260,8 +1273,7 @@ impl PairingSession {
     }
 
     pub fn peer_certificate_fingerprint(&self) -> Option<[u8; SHA256_BYTES]> {
-        let der = self.peer_certificate_der()?;
-        Some(Sha256::digest(&der).into())
+        peer_fingerprint(&self.connection)
     }
 
     async fn write_record(&self, env: &v2::ControlEnvelope) -> Result<(), SessionError> {
@@ -1413,6 +1425,10 @@ fn extract_peer_cert_der(connection: &quinn::Connection) -> Option<Vec<u8>> {
     let identity = connection.peer_identity()?;
     let certs = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     certs.first().map(|cert| cert.as_ref().to_vec())
+}
+
+fn peer_fingerprint(connection: &quinn::Connection) -> Option<[u8; SHA256_BYTES]> {
+    extract_peer_cert_der(connection).map(|der| Sha256::digest(&der).into())
 }
 
 async fn write_first_control_record(

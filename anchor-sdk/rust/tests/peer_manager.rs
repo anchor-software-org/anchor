@@ -243,6 +243,41 @@ async fn simultaneous_dial_converges_to_one_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_only_changes_that_peers_dial_seq() {
+    let kind = v2::DeviceKind::Phone;
+    let pc = TestNode::start(0x01, "PC", v2::DeviceKind::Desktop, vec![]);
+    let phone = TestNode::start(0x02, "Phone", kind, vec![]);
+    let tablet = TestNode::start(0x03, "Tablet", kind, vec![]);
+    for device in [&phone, &tablet] {
+        pc.pair_with(device).await;
+        device.pair_with(&pc).await;
+    }
+    // What the PC sent a device in the handshake.
+    async fn dial_seq_from_pc(device: &TestNode, pc: &TestNode) -> u64 {
+        device.handle.connect(pc.id).await.unwrap();
+        wait_connected(&pc.handle, device.id).await;
+        let (_, session) = device.handle.active_session(pc.id).await.unwrap().unwrap();
+        session.peer().dial_seq
+    }
+
+    let first = dial_seq_from_pc(&tablet, &pc).await;
+    let mut events = pc.handle.subscribe();
+    tablet.handle.disconnect(pc.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(events.recv().await, Ok(PeerEvent::Disconnected { .. })) {}
+    })
+    .await
+    .expect("the PC must notice the tablet leaving");
+
+    assert_eq!(dial_seq_from_pc(&phone, &pc).await, first);
+    assert_eq!(dial_seq_from_pc(&tablet, &pc).await, first + 1);
+
+    for node in [&pc, &phone, &tablet] {
+        node.handle.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_unpair_closes_session_and_rejects_reconnect() {
     let a = TestNode::start(
         0x01,

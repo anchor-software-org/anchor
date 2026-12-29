@@ -1,6 +1,6 @@
 # Maintainer: Anchor Software <devs@anchor-software.org>
 pkgname=anchor-desktop
-pkgver=2.2.0
+pkgver=2.3.0
 pkgrel=1
 pkgdesc="Connect an Android phone or tablet to your desktop, and use it as a second monitor"
 arch=('x86_64' 'aarch64')
