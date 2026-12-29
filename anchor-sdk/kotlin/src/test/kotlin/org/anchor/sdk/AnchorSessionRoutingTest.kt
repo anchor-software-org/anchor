@@ -1,10 +1,11 @@
 package org.anchor.sdk
 
 import com.google.protobuf.ByteString
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.anchor.sdk.v2.CapabilityOpened
@@ -28,7 +29,7 @@ import org.junit.Test
 
 class AnchorSessionRoutingTest {
     @Test
-    fun idleReadersKeepRoutingVideoFilesClipboardAndHeartbeatAcrossStreamTransitions() = runBlocking {
+    fun waitingReadersEachGetTheirOwnVideoFilesClipboardAndHeartbeat() = runBlocking {
         val transport = ScriptedTransport()
         val endpoint = ScreenProtocol.endpointAdvertisement().toBuilder()
             .addCapabilities(FilesProtocol.advertisement())
@@ -52,24 +53,8 @@ class AnchorSessionRoutingTest {
 
         withTimeout(2_000) {
             // Both readers are already waiting when the screen starts, just as on Android.
-            var streaming = false
-            val acceptActive = CompletableDeferred<Unit>()
-            val receiveActive = CompletableDeferred<Unit>()
-            val file = async(start = CoroutineStart.UNDISPATCHED) {
-                session.acceptStream(1) {
-                    if (streaming) acceptActive.complete(Unit)
-                    streaming
-                }
-            }
-            val video = async(start = CoroutineStart.UNDISPATCHED) {
-                flow.receive(1) {
-                    if (streaming) receiveActive.complete(Unit)
-                    streaming
-                }
-            }
-            streaming = true
-            acceptActive.await()
-            receiveActive.await()
+            val file = async(start = CoroutineStart.UNDISPATCHED) { session.acceptStream() }
+            val video = async(start = CoroutineStart.UNDISPATCHED) { flow.receive() }
             transport.enqueue(QuicEvent.StreamData(41, header.copyOf(1), false))
             transport.enqueue(QuicEvent.Datagram(packets.first()))
             transport.enqueue(QuicEvent.StreamData(1, control, false))
@@ -85,7 +70,7 @@ class AnchorSessionRoutingTest {
             input.sendRecord(InputProtocol.KEY_TYPE_URL, InputProtocol.encodeKey(4, true))
             assertEquals(input.sessionId, transport.sentEnvelopes.last().capabilityRecord.capabilitySessionId)
             assertArrayEquals(packets.first(), video.await())
-            assertArrayEquals(packets.last(), flow.receive(1))
+            assertArrayEquals(packets.last(), flow.receive())
             val accepted = file.await()
             assertEquals(files.sessionId, accepted.capabilitySessionId)
             val first = accepted.stream.receive()
@@ -94,16 +79,7 @@ class AnchorSessionRoutingTest {
             assertTrue(last.finished)
             assertArrayEquals(byteArrayOf(1, 2, 3, 4), first.bytes + last.bytes)
 
-            // Stop video while the next file accept is pending. No reconnect needed.
-            val inactive = CompletableDeferred<Unit>()
-            val nextFile = async(start = CoroutineStart.UNDISPATCHED) {
-                session.acceptStream(1) {
-                    if (!streaming) inactive.complete(Unit)
-                    streaming
-                }
-            }
-            streaming = false
-            inactive.await()
+            val nextFile = async(start = CoroutineStart.UNDISPATCHED) { session.acceptStream() }
             transport.enqueue(QuicEvent.StreamData(45, header + byteArrayOf(5), true))
             assertArrayEquals(byteArrayOf(5), nextFile.await().stream.receive().bytes)
             val queues = session.queueMetrics()
@@ -119,13 +95,75 @@ class AnchorSessionRoutingTest {
         val screen = session.openCapability(ScreenProtocol.ENDPOINT_ID, ScreenProtocol.CAPABILITY_NAME, 1)
         val flow = screen.openDatagramFlow(ScreenProtocol.FRAME_TYPE_URL)
         withTimeout(2_000) {
-            val accept = async(start = CoroutineStart.UNDISPATCHED) { expectSessionFailure { session.acceptStream(1) } }
-            val video = async(start = CoroutineStart.UNDISPATCHED) { flow.receive(1) }
+            val accept = async(start = CoroutineStart.UNDISPATCHED) { expectSessionFailure { session.acceptStream() } }
+            val video = async(start = CoroutineStart.UNDISPATCHED) { flow.receive() }
             video.cancelAndJoin()
             transport.enqueue(QuicEvent.Closed(0, "peer closed"))
             assertEquals("QUIC transport closed", accept.await().message)
         }
     }
+
+    @Test
+    fun anIdleSessionLeavesTheTransportAloneUntilItIsWoken() = runBlocking {
+        val transport = ScriptedTransport(wakes = true)
+        val session = connectSession(transport)
+        withTimeout(2_000) {
+            val event = async(start = CoroutineStart.UNDISPATCHED) { session.nextEvent() }
+            val stream = async(start = CoroutineStart.UNDISPATCHED) { runCatching { session.acceptStream() } }
+            delay(100)
+            val polls = transport.polls
+            delay(200)
+            assertEquals(polls, transport.polls)
+
+            transport.enqueue(ping(7))
+            assertEquals(AnchorSessionEvent.Ping(7), event.await())
+
+            session.close()
+            assertTrue(stream.await().isFailure)
+            assertTrue(runCatching { session.nextEvent() }.isFailure)
+        }
+    }
+
+    @Test
+    fun aStreamForNothingWeOpenedIsDroppedOnItsOwn() = runBlocking {
+        val transport = ScriptedTransport()
+        val session = connectSession(transport)
+        val clipboard = session.openCapability(
+            ClipboardProtocol.ENDPOINT_ID,
+            ClipboardProtocol.CAPABILITY_NAME,
+            ClipboardProtocol.CAPABILITY_MAJOR,
+        )
+        val type = ClipboardProtocol.PNG_STREAM_TYPE_URL
+        withTimeout(2_000) {
+            transport.enqueue(QuicEvent.StreamData(41, StreamHeaderFraming.encode(999, type) + byteArrayOf(1), false))
+            transport.enqueue(QuicEvent.StreamData(41, byteArrayOf(2), true))
+            transport.enqueue(
+                QuicEvent.StreamData(45, StreamHeaderFraming.encode(clipboard.sessionId, type) + byteArrayOf(3), true),
+            )
+            transport.enqueue(ping(8))
+            assertArrayEquals(byteArrayOf(3), session.acceptStream().stream.receive().bytes)
+            assertEquals(AnchorSessionEvent.Ping(8), session.nextEvent())
+        }
+    }
+
+    @Test
+    fun whatArrivedBeforeTheCloseIsStillRead() = runBlocking {
+        val transport = ScriptedTransport()
+        val session = connectSession(transport)
+        transport.enqueue(ping(9))
+        transport.enqueue(QuicEvent.Closed(3, "bye"))
+        withTimeout(2_000) {
+            delay(50)
+            assertEquals(AnchorSessionEvent.Ping(9), session.nextEvent())
+            assertEquals(AnchorSessionEvent.SessionClosed(3), session.nextEvent())
+        }
+    }
+
+    private fun ping(nonce: Long) = QuicEvent.StreamData(
+        1,
+        ControlFraming.encode(ControlEnvelope.newBuilder().setPing(Ping.newBuilder().setNonce(nonce)).build(), false),
+        false,
+    )
 
     @Test
     fun remotelyClosedCapabilityHandleCannotSendAnotherRecord() = runBlocking {
@@ -554,7 +592,10 @@ class AnchorSessionRoutingTest {
         throw AssertionError("expected the session operation to fail")
     }
 
-    private class ScriptedTransport : QuicTransport {
+    /** With [wakes], it says when there is something to poll, as the real one does. */
+    private class ScriptedTransport(private val wakes: Boolean = false) : QuicTransport {
+        private val wakeups = Channel<Unit>(Channel.CONFLATED)
+        @Volatile var polls = 0
         private val incoming = ArrayDeque<QuicEvent>()
         private val sentControl = ControlFramer()
         val sentDatagrams = mutableListOf<ByteArray>()
@@ -562,8 +603,11 @@ class AnchorSessionRoutingTest {
         var connectCalls = 0
 
         fun enqueue(event: QuicEvent) {
-            incoming.addLast(event)
+            synchronized(incoming) { incoming.addLast(event) }
+            wakeups.trySend(Unit)
         }
+
+        override suspend fun awaitEvents() = if (wakes) wakeups.receive() else super.awaitEvents()
 
         override fun connect(request: QuicConnectRequest) {
             connectCalls++
@@ -617,8 +661,10 @@ class AnchorSessionRoutingTest {
             sentDatagrams += bytes.copyOf()
         }
 
-        override fun poll(): List<QuicEvent> =
+        override fun poll(): List<QuicEvent> = synchronized(incoming) {
+            polls++
             if (incoming.isEmpty()) emptyList() else listOf(incoming.removeFirst())
+        }
 
         override fun close() = Unit
     }

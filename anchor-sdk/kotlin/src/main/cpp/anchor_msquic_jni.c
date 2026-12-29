@@ -57,6 +57,9 @@ typedef struct anchor_connection_s {
     uint32_t peer_cert_der_len;
     struct anchor_connection_s *in_flight_next;
     atomic_uint pending_events;
+    /* The Kotlin transport to wake, and whether it was woken since its last poll. */
+    jobject waker;
+    atomic_int woken;
     atomic_ullong close_code;
     pthread_mutex_t lock;
     pthread_cond_t shutdown_complete;
@@ -101,6 +104,8 @@ struct anchor_listener_s {
     anchor_connection_t *in_flight_head;
     anchor_accepted_node_t *accepted_head;
     anchor_accepted_node_t *accepted_tail;
+    /* The Kotlin listener to wake when a connection is ready to accept. */
+    jobject waker;
 };
 
 typedef struct anchor_stream_s {
@@ -140,6 +145,58 @@ static void anchor_listener_release(anchor_listener_t *listener);
 static void anchor_connection_close_and_free(anchor_connection_t *anchor, QUIC_CONNECTION_SHUTDOWN_FLAGS flags);
 static QUIC_STATUS QUIC_API anchor_stream_callback(HQUIC stream, void *context,
     QUIC_STREAM_EVENT *event);
+
+static JavaVM *anchor_vm;
+static jmethodID anchor_wake_method;
+static jmethodID anchor_listener_wake_method;
+static pthread_key_t anchor_detach_key;
+
+static void anchor_detach_thread(void *unused) {
+    (void)unused;
+    (*anchor_vm)->DetachCurrentThread(anchor_vm);
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    anchor_vm = vm;
+    if (pthread_key_create(&anchor_detach_key, anchor_detach_thread) != 0) return JNI_ERR;
+    return JNI_VERSION_1_6;
+}
+
+/* MsQuic's threads stay attached until they exit. */
+static JNIEnv *anchor_env(void) {
+    JNIEnv *env = NULL;
+    if ((*anchor_vm)->GetEnv(anchor_vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK) return env;
+    if ((*anchor_vm)->AttachCurrentThreadAsDaemon(anchor_vm, &env, NULL) != JNI_OK) return NULL;
+    pthread_setspecific(anchor_detach_key, env);
+    return env;
+}
+
+static void anchor_call_waker(jobject waker, jmethodID method) {
+    JNIEnv *env = waker != NULL ? anchor_env() : NULL;
+    if (env == NULL) return;
+    (*env)->CallVoidMethod(env, waker, method);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+static void anchor_drop_waker(jobject waker) {
+    JNIEnv *env = waker != NULL ? anchor_env() : NULL;
+    if (env != NULL) (*env)->DeleteGlobalRef(env, waker);
+}
+
+/* Tells Kotlin there is something to poll, once until it polls. */
+static void anchor_wake(anchor_connection_t *anchor) {
+    if (atomic_exchange(&anchor->woken, 1) != 0) return;
+    pthread_mutex_lock(&anchor->lock);
+    jobject waker = anchor->waker;
+    pthread_mutex_unlock(&anchor->lock);
+    anchor_call_waker(waker, anchor_wake_method);
+}
+
+static void anchor_raise(anchor_connection_t *anchor, unsigned int event) {
+    atomic_fetch_or(&anchor->pending_events, event);
+    anchor_wake(anchor);
+}
 
 static void anchor_unlink_in_flight_locked(anchor_listener_t *listener, anchor_connection_t *conn) {
     anchor_connection_t **cursor = &listener->in_flight_head;
@@ -208,7 +265,9 @@ static void anchor_maybe_enqueue_inbound(anchor_connection_t *anchor) {
     }
     listener->accepted_tail = node;
     pthread_cond_broadcast(&listener->cond);
+    jobject waker = listener->waker;
     pthread_mutex_unlock(&listener->lock);
+    anchor_call_waker(waker, anchor_listener_wake_method);
 }
 
 static void anchor_push_event(anchor_connection_t *anchor, anchor_event_t *event) {
@@ -230,6 +289,7 @@ static void anchor_push_event(anchor_connection_t *anchor, anchor_event_t *event
     anchor->enqueued_event_count++;
     anchor->enqueued_event_bytes += event->length;
     pthread_mutex_unlock(&anchor->lock);
+    anchor_wake(anchor);
 }
 
 static void anchor_push_payload(anchor_connection_t *anchor, anchor_event_kind_t kind,
@@ -271,7 +331,7 @@ static void anchor_push_payload(anchor_connection_t *anchor, anchor_event_kind_t
 static void anchor_set_error(anchor_connection_t *anchor, const char *message, QUIC_STATUS status) {
     snprintf(anchor->error, sizeof(anchor->error), "%s: 0x%08x", message, (unsigned int)status);
     __android_log_print(ANDROID_LOG_ERROR, ANCHOR_LOG_TAG, "%s", anchor->error);
-    atomic_fetch_or(&anchor->pending_events, ANCHOR_EVENT_FAILED);
+    anchor_raise(anchor, ANCHOR_EVENT_FAILED);
 }
 
 /*
@@ -319,7 +379,7 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
             anchor_set_error(anchor, "peer negotiated an unexpected ALPN", QUIC_STATUS_ALPN_NEG_FAILURE);
             anchor->api->ConnectionShutdown(connection, QUIC_CONNECTION_SHUTDOWN_FLAG_NONE, 0);
         } else {
-            atomic_fetch_or(&anchor->pending_events, ANCHOR_EVENT_CONNECTED);
+            anchor_raise(anchor, ANCHOR_EVENT_CONNECTED);
             if (anchor->is_inbound) {
                 pthread_mutex_lock(&anchor->lock);
                 anchor->connected = 1;
@@ -423,7 +483,7 @@ static QUIC_STATUS QUIC_API anchor_connection_callback(
         __android_log_print(ANDROID_LOG_WARN, ANCHOR_LOG_TAG, "peer shutdown error_code=%llu",
             (unsigned long long)event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode);
         atomic_store(&anchor->close_code, event->SHUTDOWN_INITIATED_BY_PEER.ErrorCode);
-        atomic_fetch_or(&anchor->pending_events, ANCHOR_EVENT_CLOSED);
+        anchor_raise(anchor, ANCHOR_EVENT_CLOSED);
         break;
     default:
         break;
@@ -657,6 +717,18 @@ error:
     return 0;
 }
 
+JNIEXPORT void JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativeSetWaker(JNIEnv *env, jobject instance, jlong handle) {
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    jclass type = (*env)->GetObjectClass(env, instance);
+    anchor_wake_method = (*env)->GetMethodID(env, type, "onNativeEvents", "()V");
+    if (anchor_wake_method == NULL) return;
+    jobject waker = (*env)->NewGlobalRef(env, instance);
+    pthread_mutex_lock(&anchor->lock);
+    anchor->waker = waker;
+    pthread_mutex_unlock(&anchor->lock);
+}
+
 JNIEXPORT jobject JNICALL
 Java_org_anchor_sdk_MsQuicTransport_nativePoll(JNIEnv *env, jobject instance, jlong handle) {
     (void)instance;
@@ -665,6 +737,8 @@ Java_org_anchor_sdk_MsQuicTransport_nativePoll(JNIEnv *env, jobject instance, jl
     jmethodID list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "()V");
     jmethodID list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
     jobject events = (*env)->NewObject(env, list_class, list_constructor);
+    // Before draining, so anything that arrives meanwhile wakes Kotlin again.
+    atomic_store(&anchor->woken, 0);
     uint32_t pending = atomic_exchange(&anchor->pending_events, 0);
     uint64_t poll_events = 0;
     uint64_t poll_bytes = 0;
@@ -925,6 +999,7 @@ static void anchor_connection_close_and_free(anchor_connection_t *anchor, QUIC_C
         stream = next;
     }
     free(anchor->peer_cert_der);
+    anchor_drop_waker(anchor->waker);
     anchor_listener_t *listener = anchor->listener;
     if (listener == NULL) {
         if (anchor->configuration != NULL) anchor->api->ConfigurationClose(anchor->configuration);
@@ -1186,6 +1261,18 @@ Java_org_anchor_sdk_MsQuicListener_nativeLocalPort(JNIEnv *env, jobject instance
     return (jint)listener->local_port;
 }
 
+JNIEXPORT void JNICALL
+Java_org_anchor_sdk_MsQuicListener_nativeSetWaker(JNIEnv *env, jobject instance, jlong handle) {
+    anchor_listener_t *listener = (anchor_listener_t *)(uintptr_t)handle;
+    jclass type = (*env)->GetObjectClass(env, instance);
+    anchor_listener_wake_method = (*env)->GetMethodID(env, type, "onNativeEvents", "()V");
+    if (anchor_listener_wake_method == NULL) return;
+    jobject waker = (*env)->NewGlobalRef(env, instance);
+    pthread_mutex_lock(&listener->lock);
+    listener->waker = waker;
+    pthread_mutex_unlock(&listener->lock);
+}
+
 JNIEXPORT jobject JNICALL
 Java_org_anchor_sdk_MsQuicListener_nativePollAccepted(JNIEnv *env, jobject instance, jlong handle) {
     (void)instance;
@@ -1289,7 +1376,10 @@ Java_org_anchor_sdk_MsQuicListener_nativeClose(JNIEnv *env, jobject instance, jl
     while (listener->in_flight > 0) {
         (void)pthread_cond_wait(&listener->cond, &listener->lock);
     }
+    jobject waker = listener->waker;
+    listener->waker = NULL;
     pthread_mutex_unlock(&listener->lock);
+    anchor_drop_waker(waker);
 
     anchor_listener_release(listener);
 }

@@ -171,18 +171,17 @@ pub fn bluez_card_name(mac: [u8; 6]) -> String {
     )
 }
 
-/// Parse `rfkill list bluetooth` output to detect soft-block status.
-pub fn parse_rfkill_soft_blocked(output: &str) -> bool {
-    let mut in_bt = false;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !line.starts_with('\t') && !line.starts_with(' ') {
-            in_bt = trimmed.to_ascii_lowercase().contains("bluetooth");
-        } else if in_bt && trimmed.to_ascii_lowercase().starts_with("soft blocked:") {
-            return trimmed.to_ascii_lowercase().contains("yes");
-        }
-    }
-    false
+/// Whether Bluetooth is switched off in software, from a folder like `/sys/class/rfkill`.
+fn bluetooth_soft_blocked(rfkill: &std::path::Path) -> bool {
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    std::fs::read_dir(rfkill)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|switch| {
+            read(switch.path().join("type")).trim() == "bluetooth"
+                && read(switch.path().join("soft")).trim() == "1"
+        })
 }
 
 /// Parse `pactl list cards` output to find the `Active Profile:` of `bluez_card.<MAC>`.
@@ -398,13 +397,7 @@ pub fn select_wpctl_profile_index(output: &str, route_to_pc: bool) -> Option<u32
 
 impl BluetoothBackend for LinuxBluetoothBackend {
     fn probe_adapter(&self) -> BluetoothAdapterStatus {
-        let soft_blocked = Command::new("rfkill")
-            .args(["list", "bluetooth"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_rfkill_soft_blocked(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or(false);
+        let soft_blocked = bluetooth_soft_blocked("/sys/class/rfkill".as_ref());
 
         let Ok(objects) = Self::get_managed_objects() else {
             return BluetoothAdapterStatus {
@@ -801,12 +794,20 @@ mod tests {
     }
 
     #[test]
-    fn parse_rfkill_detects_soft_blocked_bluetooth() {
-        let blocked = "0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n1: phy0: Wireless LAN\n\tSoft blocked: no\n";
-        assert!(parse_rfkill_soft_blocked(blocked));
-
-        let unblocked = "0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no\n";
-        assert!(!parse_rfkill_soft_blocked(unblocked));
+    fn soft_blocked_bluetooth_is_read_from_its_own_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let switch = |name: &str, kind: &str, soft: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(path.join("soft"), format!("{soft}\n")).unwrap();
+        };
+        assert!(!bluetooth_soft_blocked(&dir.path().join("missing")));
+        switch("rfkill0", "wlan", "1");
+        switch("rfkill1", "bluetooth", "0");
+        assert!(!bluetooth_soft_blocked(dir.path()));
+        switch("rfkill1", "bluetooth", "1");
+        assert!(bluetooth_soft_blocked(dir.path()));
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::{net::SocketAddr, sync::Arc};
 
+use quinn_proto::HashedConnectionIdGenerator;
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -71,6 +72,20 @@ impl EndpointIdentity {
         Ok((certs, key))
     }
 
+    /// The same after every restart, so a peer that still holds a connection to
+    /// the last run is told it's gone instead of waiting for its timeout.
+    fn quic_config(&self) -> Result<quinn::EndpointConfig, EndpointError> {
+        let (_, key) = self.cert_and_key()?;
+        let derive = |purpose: &str| -> [u8; SHA256_BYTES] {
+            Sha256::new_with_prefix(purpose).chain_update(key.secret_der()).finalize().into()
+        };
+        let mut config = quinn::EndpointConfig::new(Arc::new(ResetKey(derive("anchor reset key"))));
+        let id_seed = derive("anchor connection ids");
+        let id_key = u64::from_le_bytes(id_seed[..8].try_into().expect("8 bytes"));
+        config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(id_key)));
+        Ok(config)
+    }
+
     fn server_config(&self) -> Result<rustls::ServerConfig, EndpointError> {
         let (certs, key) = self.cert_and_key()?;
         rustls::ServerConfig::builder()
@@ -91,6 +106,26 @@ impl EndpointIdentity {
             )))
             .with_client_auth_cert(certs, key)
             .map_err(|_| EndpointError::InvalidIdentity("certificate and private key do not match"))
+    }
+}
+
+struct ResetKey([u8; SHA256_BYTES]);
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        let inner = Sha256::new_with_prefix(self.0).chain_update(data).finalize();
+        let outer = Sha256::new_with_prefix(self.0).chain_update(inner).finalize();
+        signature_out.copy_from_slice(&outer);
+    }
+
+    fn signature_len(&self) -> usize {
+        SHA256_BYTES
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        let mut expected = [0; SHA256_BYTES];
+        self.sign(data, &mut expected);
+        if expected == signature { Ok(()) } else { Err(quinn::crypto::CryptoError) }
     }
 }
 
@@ -156,7 +191,7 @@ impl AnchorEndpoint {
         let runtime = quinn::default_runtime()
             .ok_or_else(|| EndpointError::Bind(std::io::Error::other("no async runtime")))?;
         let endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+            config.identity.quic_config()?,
             Some(server_config),
             socket,
             runtime,
@@ -234,6 +269,11 @@ impl AnchorEndpoint {
 
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"endpoint closed");
+    }
+
+    /// Waits until closed connections have said so to the other side.
+    pub(crate) async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
     }
 }
 

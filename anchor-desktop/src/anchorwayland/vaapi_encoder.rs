@@ -103,21 +103,8 @@ unsafe extern "C" fn drm_desc_free(_opaque: *mut std::ffi::c_void, data: *mut u8
 /// single `/dev/dri/renderD128` file descriptor — for the lifetime of the
 /// capture session.
 ///
-/// Why this exists: `av_hwdevice_ctx_create` opens the DRM render node
-/// on every call. Under IDR churn we recreate the encoder often (dropped
-/// frames, resolution changes, output switches) — if each encoder created
-/// its own device context, `av_buffer_unref` on encoder teardown would
-/// *sometimes* fail to close the underlying DRM fd (VAAPI internals hold
-/// implicit refs via the encoder's filter graph). Empirically ~0.67 fds
-/// leaked per recreate; over hours of runtime the process hits
-/// `RLIMIT_NOFILE` and every subsequent open (network sockets, database
-/// wal files, etc.) fails.
-///
-/// Sharing one device context across encoder recreations fixes it by
-/// construction: only one `av_hwdevice_ctx_create` ever runs, so only one
-/// fd is ever open. Whatever internal ref shenanigans FFmpeg does when we
-/// unref `hw_frames_ref` on encoder drop can leak refcounts against this
-/// single AVBufferRef, but it can't spawn a new fd.
+/// The encoder is recreated often (resolution, quality and output changes).
+/// Sharing one device means the render node is only opened once per session.
 pub struct VaapiDeviceCtx {
     hw_device_ref: *mut ffi::AVBufferRef,
 }
@@ -970,8 +957,8 @@ impl VaapiEncoder {
             // av_buffer_ref increments the refcount — we still own import_frames_ref.
             (*par).hw_frames_ctx = ffi::av_buffer_ref(import_frames_ref);
             let ret = ffi::av_buffersrc_parameters_set(src_ctx, par);
-            // av_free releases the AVBufferSrcParameters struct itself. The hw_frames_ctx
-            // reference inside is now owned by the filter's private state.
+            // The filter took its own reference, and av_free doesn't release ours.
+            ffi::av_buffer_unref(&mut (*par).hw_frames_ctx);
             ffi::av_free(par as *mut _);
             if ret < 0 {
                 ffi::avfilter_graph_free(&mut (graph as *mut _));

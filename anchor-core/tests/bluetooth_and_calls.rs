@@ -20,6 +20,7 @@ struct MockBtState {
     a2dp_active: bool,
     mic_muted: bool,
     call_volume: f32,
+    audio_probes: usize,
 }
 
 #[derive(Clone)]
@@ -44,6 +45,7 @@ impl MockBluetoothBackend {
                 a2dp_active: false,
                 mic_muted: false,
                 call_volume: 0.8,
+                audio_probes: 0,
             })),
         }
     }
@@ -100,7 +102,8 @@ impl BluetoothBackend for MockBluetoothBackend {
     }
 
     fn probe_call_audio(&self, mac: Option<[u8; 6]>) -> CallAudioProbe {
-        let s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap();
+        s.audio_probes += 1;
         let any_conn = s.adapter.powered
             && mac.is_some_and(|m| s.devices.iter().any(|d| d.address == m && d.connected));
         CallAudioProbe {
@@ -821,4 +824,47 @@ async fn auto_route_applies_to_phones_that_connect_later_and_respects_manual_cha
     }
     bt.set_auto_route_audio(false).await;
     assert!(!on_pc(), "a phone Anchor hasn't noticed yet is included");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshing_does_no_more_than_it_has_to() {
+    let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x31];
+    let backend = Arc::new(MockBluetoothBackend::new(
+        true,
+        false,
+        vec![phone_bt_device(mac, "Phone", false)],
+    ));
+    let (identity, _) = make_cert();
+    let peers = PeersHandle::start(EndpointConfig {
+        bind_address: "127.0.0.1:0".parse().unwrap(),
+        identity,
+        session_identity: SessionIdentity {
+            node_id: [0xD3; NODE_ID_BYTES],
+            display_name: "PC".into(),
+            device_kind: v2::DeviceKind::Desktop as i32,
+            endpoints: vec![],
+        },
+    })
+    .unwrap();
+    let bt = anchor_core::BluetoothHandle::start(peers, backend.clone());
+    let probes = || backend.inner.lock().unwrap().audio_probes;
+    bt.refresh().await;
+    let mut watch = bt.watch();
+    watch.mark_unchanged();
+
+    for _ in 0..3 {
+        bt.refresh().await;
+    }
+    assert_eq!(probes(), 0, "audio isn't looked at with nothing connected");
+    assert!(!watch.has_changed().unwrap(), "nothing new is announced");
+
+    bt.connect_device(mac).await.unwrap();
+    assert!(probes() > 0);
+    assert!(watch.has_changed().unwrap());
+    watch.mark_unchanged();
+
+    bt.disconnect_device(mac).await.unwrap();
+    assert!(watch.has_changed().unwrap());
+    let state = bt.state();
+    assert!(!state.call_audio.hfp_active && !state.call_audio.a2dp_active);
 }

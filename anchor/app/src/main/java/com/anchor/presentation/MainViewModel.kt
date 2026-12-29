@@ -37,8 +37,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -47,8 +49,8 @@ import kotlinx.serialization.json.jsonPrimitive
 /** Sent whenever tethering starts or stops. Android has no public name for it. */
 private const val TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
 
-/** Seconds between reconnect attempts, which stop after about two minutes. */
-private val RECONNECT_WAITS = listOf<Long>(5, 5, 10, 15, 25, 30, 30)
+/** Milliseconds from the end of one attempt to the next. They stop after about two minutes. */
+private val RECONNECT_WAITS = listOf<Long>(300, 300, 500, 500, 1_000, 1_000, 2_000, 3_000, 5_000, 10_000, 15_000, 20_000, 30_000)
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -222,6 +224,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var lastDesktop: String? = prefs.getString("last_connected_device_id", null)
     private var reconnectJob: Job? = null
+    /** A connection was just lost, so there is nothing to wait for before the first attempt. */
+    private var dropped = false
 
     private fun lastWifiIps() = trustedStore.devices.mapNotNull { (id, device) ->
         device.lastIp?.takeIf { it.isNotEmpty() }?.let { id to it }
@@ -256,14 +260,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!link.mayAutoConnect || reconnectJob?.isActive == true ||
             connectionState.value.status != ConnectionStatus.DISCONNECTED
         ) return
+        val atOnce = dropped
+        dropped = false
         reconnectJob = viewModelScope.launch {
-            delay(1000)
+            if (!atOnce) delay(1000)
             // USB answers sooner than Wi-Fi does.
             for (i in 1..6) {
                 if (!ReconnectPolicy.shouldWaitForWifi(link.usable(allDiscovered()))) break
                 delay(500)
             }
-            for (seconds in RECONNECT_WAITS) {
+            for (wait in RECONNECT_WAITS) {
                 if (!link.mayAutoConnect) return@launch
                 val target = ReconnectPolicy.pickTarget(
                     discovered = link.usable(allDiscovered()),
@@ -277,11 +283,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.i("anchor", "Auto-connect to $target")
                     dialByItself(LinkPath(target, isUsbAddress(target)), lastDesktop!!)
                 }
-                delay(seconds * 1000)
+                canTakeOver.first { trying -> !trying }
+                withTimeoutOrNull(wait) { lastDesktopAppears() }
             }
             Log.i("anchor", "Auto-connect gave up")
             onLink(LinkEvent.GiveUp)
         }
+    }
+
+    private suspend fun lastDesktopAppears() {
+        val addresses = combine(mdnsDiscovery.devices, wiredDiscovery.devices) { wifi, usb ->
+            (wifi + usb).filter { it.deviceId == lastDesktop }.map { it.ip }.toSet()
+        }
+        val known = addresses.first()
+        addresses.first { it.isNotEmpty() && it != known }
     }
 
     /** A live session is only moved when nothing would be interrupted. */
@@ -411,7 +426,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             status != "disconnected" -> onLink(LinkEvent.Connecting)
                             // Already handled when it was asked for.
                             json["reason"]?.jsonPrimitive?.content in setOf("user_disconnect", "cancelled") -> {}
-                            else -> onLink(LinkEvent.Disconnected)
+                            else -> {
+                                if (link.deviceId != null) dropped = true
+                                onLink(LinkEvent.Disconnected)
+                                if (dropped) reconnectIfWanted()
+                            }
                         }
                         refreshPairedDevices()
                     }
@@ -461,6 +480,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     mdnsDiscovery.start()
                 }
+                // This and the event above can come in either order.
+                if (dropped) reconnectIfWanted()
             }
         }
     }

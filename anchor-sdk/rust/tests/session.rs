@@ -572,3 +572,52 @@ async fn concurrent_camera_and_bidirectional_audio_flows_demux_cleanly() {
     session_a.close(v2::ErrorCode::ConnectionClosing).await;
     session_b.close(v2::ErrorCode::ConnectionClosing).await;
 }
+
+#[test]
+fn a_restarted_peer_says_it_lost_the_connection() {
+    let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
+    let identity = EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
+    let fingerprint = identity.certificate_fingerprint().unwrap();
+    let start = |port: u16| {
+        AnchorEndpoint::bind(EndpointConfig {
+            bind_address: SocketAddr::from(([127, 0, 0, 1], port)),
+            identity: identity.clone(),
+            session_identity: SessionIdentity {
+                node_id: [0xAA; NODE_ID_BYTES],
+                display_name: "Desktop".into(),
+                device_kind: v2::DeviceKind::Desktop as i32,
+                endpoints: vec![],
+            },
+        })
+    };
+
+    // Dropping its runtime stops it without a goodbye, like a crash.
+    let first_run = tokio::runtime::Runtime::new().unwrap();
+    let phone_run = tokio::runtime::Runtime::new().unwrap();
+    let (phone, _, _) = phone_run.block_on(async { make_endpoint("Phone", 0xBB, v2::DeviceKind::Phone) });
+    let desktop = first_run.block_on(async { start(0).unwrap() });
+    let addr = desktop.local_addr().unwrap();
+    first_run.spawn(async move {
+        let accepted = desktop.accept().await.unwrap().accept().await;
+        std::future::pending::<()>().await;
+        drop(accepted);
+    });
+    let session = phone_run
+        .block_on(phone.connect(addr, "anchor.local", fingerprint))
+        .unwrap();
+    first_run.shutdown_background();
+
+    phone_run.block_on(async {
+        let restarted = loop {
+            match start(addr.port()) {
+                Ok(endpoint) => break endpoint,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        };
+        let lost = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while session.ping(1).await.is_ok() && session.next_event().await.is_ok() {}
+        });
+        lost.await.expect("the phone should learn that its connection is gone");
+        drop(restarted);
+    });
+}

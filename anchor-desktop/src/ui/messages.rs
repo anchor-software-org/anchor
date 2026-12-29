@@ -18,7 +18,7 @@ use anchor_sdk::PeerId;
 use gpui::{
     AnyElement, Context, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Render, ScrollHandle, ScrollWheelEvent, SharedString,
+    ParentElement, Render, ScrollHandle, ScrollEvent, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window, div, img,
     prelude::FluentBuilder, uniform_list,
 };
@@ -358,7 +358,7 @@ impl MessagesPanel {
             } else if let (Some(old_last), Some(new_last)) = (old_newest, new_newest)
                 && new_last != old_last
             {
-                let max_h = self.message_scroll.max_offset().height;
+                let max_h = self.message_scroll.max_offset().y;
                 let offset_y = self.message_scroll.offset().y;
                 let dist_from_bottom = max_h + offset_y;
                 if max_h <= px(0.0) || dist_from_bottom <= px(140.0) {
@@ -473,7 +473,7 @@ impl MessagesPanel {
         {
             self.read_watermarks.insert((peer, thread_id), ts);
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
 
         if changed {
             self.pending_scroll_to_bottom = true;
@@ -804,7 +804,7 @@ impl MessagesPanel {
                             |this, _, window, cx| {
                                 this.ui.composing_new = true;
                                 this.ui.active_field = ActiveField::Recipient;
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             },
                         )),
@@ -843,7 +843,7 @@ impl MessagesPanel {
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 this.ui.active_field = ActiveField::Search;
                                 this.ui.search_query.handle_mouse_down(event);
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }),
                         )
@@ -912,7 +912,7 @@ impl MessagesPanel {
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .track_scroll(self.thread_list_scroll.clone())
+                        .track_scroll(&self.thread_list_scroll)
                         .into_any_element()
                     }),
             )
@@ -1003,7 +1003,7 @@ impl MessagesPanel {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.ui.active_field = ActiveField::Recipient;
                             this.ui.new_recipient.handle_mouse_down(event);
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }),
                     )
@@ -1226,7 +1226,7 @@ impl MessagesPanel {
         if !just_adjusted_scroll
             && has_more
             && !loading
-            && self.message_scroll.max_offset().height > px(0.0)
+            && self.message_scroll.max_offset().y > px(0.0)
             && self.message_scroll.offset().y >= px(LOAD_OLDER_THRESHOLD_PX)
         {
             self.maybe_load_older_messages();
@@ -1239,12 +1239,12 @@ impl MessagesPanel {
             .w_full()
             .overflow_y_scroll()
             .track_scroll(&self.message_scroll)
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, _cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, _cx| {
                 if this.pending_scroll_to_bottom || this.pending_prepend_anchor.is_some() {
                     return;
                 }
                 let delta_y = event.delta.pixel_delta(px(20.0)).y;
-                let max_h = this.message_scroll.max_offset().height;
+                let max_h = this.message_scroll.max_offset().y;
                 if delta_y > px(0.0) || max_h > px(0.0) {
                     let projected_y = (this.message_scroll.offset().y + delta_y).min(px(0.0));
                     if projected_y >= px(LOAD_OLDER_THRESHOLD_PX) {
@@ -1374,7 +1374,7 @@ impl MessagesPanel {
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         this.ui.active_field = ActiveField::Composer;
                         this.ui.draft_body.handle_mouse_down(event);
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }),
                 )

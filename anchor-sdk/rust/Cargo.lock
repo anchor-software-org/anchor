@@ -32,6 +32,7 @@ dependencies = [
  "prost",
  "prost-build",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustc-hash",
  "rustls",

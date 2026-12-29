@@ -198,7 +198,7 @@ pub enum ClipboardChoice {
 /// Chosen window hide/show behavior for the desktop shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowControlChoice {
-    SwayScratchpad,
+    Sway,
     Generic,
 }
 
@@ -219,7 +219,7 @@ impl BackendSelection {
         let input = select_input(probe);
         let clipboard = select_clipboard(probe);
         let window_control = if probe.has_sway_socket && probe.tools.swaymsg {
-            WindowControlChoice::SwayScratchpad
+            WindowControlChoice::Sway
         } else {
             WindowControlChoice::Generic
         };
@@ -595,29 +595,18 @@ impl PlatformPlan {
     }
 }
 
-/// Compositor-aware main window hide/show helper, isolating `swaymsg` from `main.rs`.
+/// Compositor-aware main window focus helper, isolating `swaymsg` from `main.rs`.
 #[derive(Clone, Copy, Debug)]
 pub struct WindowControl {
     choice: WindowControlChoice,
 }
 
 impl WindowControl {
-    pub fn hide(&self, app_id: &str) {
-        if self.choice == WindowControlChoice::SwayScratchpad {
+    pub fn focus(&self, app_id: &str) {
+        if self.choice == WindowControlChoice::Sway {
             let _ = Command::new("swaymsg")
-                .args([format!(r#"[app_id="{app_id}"] move scratchpad"#)])
+                .arg(format!(r#"[app_id="{app_id}"] focus"#))
                 .spawn();
-        }
-    }
-
-    pub fn show(&self, app_id: &str, was_hidden: bool) {
-        if self.choice == WindowControlChoice::SwayScratchpad {
-            let cmd = if was_hidden {
-                format!(r#"[app_id="{app_id}"] scratchpad show; [app_id="{app_id}"] focus"#)
-            } else {
-                format!(r#"[app_id="{app_id}"] focus"#)
-            };
-            let _ = Command::new("swaymsg").arg(cmd).spawn();
         }
     }
 }
@@ -949,7 +938,7 @@ mod tests {
         assert_eq!(sway.selection.outputs, OutputChoice::Sway);
         assert_eq!(sway.selection.input, InputChoice::WlrVirtualInput { keyboard: true });
         assert_eq!(sway.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "wlr-data-control" });
-        assert_eq!(sway.selection.window_control, WindowControlChoice::SwayScratchpad);
+        assert_eq!(sway.selection.window_control, WindowControlChoice::Sway);
         assert!(sway.capture_factory.is_some() && sway.input_factory.is_some());
 
         let mut hypr = sway_probe();

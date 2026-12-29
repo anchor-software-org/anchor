@@ -467,3 +467,39 @@ async fn stale_mdns_cert_fingerprint_never_creates_duplicate_peer() {
 
     desktop.handle.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_tells_the_other_device_before_it_returns() {
+    let desktop = TestNode::start(
+        0x72,
+        "Desktop",
+        v2::DeviceKind::Desktop,
+        vec![clipboard::advertisement()],
+    );
+    let phone = TestNode::start(
+        0x73,
+        "Phone",
+        v2::DeviceKind::Phone,
+        vec![clipboard::advertisement()],
+    );
+    desktop.pair_with(&phone).await;
+    phone.pair_with(&desktop).await;
+    let mut events = phone.handle.subscribe();
+    desktop.handle.connect(phone.id).await.unwrap();
+    wait_connected(&phone.handle, desktop.id).await;
+
+    let gone = tokio::spawn(async move {
+        while !matches!(events.recv().await, Ok(PeerEvent::Disconnected { .. })) {}
+    });
+    let start = std::time::Instant::now();
+    desktop.handle.shutdown().await;
+    assert!(start.elapsed() < Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_millis(500), gone)
+        .await
+        .expect("the phone heard at once")
+        .unwrap();
+
+    // Quitting twice, or with nothing connected, doesn't wait for anyone.
+    desktop.handle.shutdown().await;
+    phone.handle.shutdown().await;
+}

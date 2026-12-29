@@ -1,6 +1,7 @@
 mod chrome;
 mod display_view;
 mod extensions_view;
+pub mod fonts;
 mod global_views;
 pub mod icons;
 pub mod messages;
@@ -194,6 +195,8 @@ enum VirtualOrientation {
 }
 
 pub struct AnchorApp {
+    /// What had the keyboard, for when the window is opened again.
+    focused: Option<FocusHandle>,
     core: AnchorCore,
     rt: TokioHandle,
     route: Route,
@@ -311,6 +314,7 @@ impl AnchorApp {
         let messages_panel = cx.new(|cx| messages::MessagesPanel::new(core.clone(), rt.clone(), cx));
         let themes_panel = cx.new(|cx| themes_view::ThemesPanel::new(core.clone(), rt.clone(), cx));
         Self {
+            focused: None,
             core,
             rt,
             route: Route::Global(GlobalView::Devices),
@@ -341,6 +345,10 @@ impl AnchorApp {
             messages_panel,
             themes_panel,
         }
+    }
+
+    pub fn focused(&self) -> Option<&FocusHandle> {
+        self.focused.as_ref()
     }
 
     fn open_global(&mut self, view: GlobalView) {
@@ -568,6 +576,7 @@ impl AnchorApp {
 
 impl Render for AnchorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.focused = window.focused(cx);
         let peers = self.core.peers.peers();
 
         let right = match self.route.clone() {

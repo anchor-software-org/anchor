@@ -767,7 +767,7 @@ pub fn text_input_box(
 
                 // Shaped text line.
                 if !is_empty {
-                    let _ = line.paint(text_origin, line_height, window, cx);
+                    let _ = line.paint(text_origin, line_height, gpui::TextAlign::Left, None, window, cx);
                 }
 
                 // Crisp 1.5px caret when focused.

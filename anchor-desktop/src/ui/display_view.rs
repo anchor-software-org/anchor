@@ -541,7 +541,7 @@ impl AnchorApp {
                                                                 ActiveInput::VirtualWidth;
                                                             this.virtual_width_draft
                                                                 .handle_mouse_down(event);
-                                                            window.focus(&this.focus_handle);
+                                                            window.focus(&this.focus_handle, cx);
                                                             cx.notify();
                                                         },
                                                     ),
@@ -583,7 +583,7 @@ impl AnchorApp {
                                                                 ActiveInput::VirtualHeight;
                                                             this.virtual_height_draft
                                                                 .handle_mouse_down(event);
-                                                            window.focus(&this.focus_handle);
+                                                            window.focus(&this.focus_handle, cx);
                                                             cx.notify();
                                                         },
                                                     ),

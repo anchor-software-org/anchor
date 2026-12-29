@@ -622,7 +622,7 @@ class AudioPlugin(
                     channels = channels,
                 )
                 while (isActive && playbackFlow === flow) {
-                    val raw = flow.receive(1) { true }
+                    val raw = flow.receive()
                     val pkt = VideoFrameProtocol.decode(raw) ?: continue
                     if (pkt.header.kind != VideoFrameProtocol.KIND_AUDIO ||
                         pkt.header.capabilitySessionId != capSessionId ||

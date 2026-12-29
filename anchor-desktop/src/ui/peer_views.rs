@@ -1339,7 +1339,7 @@ impl AnchorApp {
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 this.active_input = ActiveInput::CmdName;
                                 this.cmd_name_draft.handle_mouse_down(event);
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }),
                         )
@@ -1365,7 +1365,7 @@ impl AnchorApp {
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 this.active_input = ActiveInput::CmdShell;
                                 this.cmd_shell_draft.handle_mouse_down(event);
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }),
                         )
@@ -1515,7 +1515,7 @@ impl AnchorApp {
                                                 this.cmd_shell_draft.set(shell_edit.clone());
                                                 this.cmd_detach_draft = detach_edit;
                                                 this.active_input = ActiveInput::CmdShell;
-                                                window.focus(&this.focus_handle);
+                                                window.focus(&this.focus_handle, cx);
                                                 cx.notify();
                                             },
                                         )),
