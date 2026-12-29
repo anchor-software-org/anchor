@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::{
     AcceptedSession, PairingSession, SHA256_BYTES, Session, SessionError, SessionIdentity,
-    quinn_transport,
+    quinn_transport, session::DialSeqs,
 };
 
 /// Local TLS leaf certificate + private key material for an `AnchorEndpoint`.
@@ -118,6 +118,7 @@ pub enum EndpointError {
 pub struct IncomingConnection {
     incoming: quinn::Incoming,
     session_identity: SessionIdentity,
+    dial_seqs: DialSeqs,
 }
 
 impl IncomingConnection {
@@ -131,7 +132,7 @@ impl IncomingConnection {
     /// Callers MUST verify `session.peer_certificate_fingerprint()` against
     /// their trusted peer store before exposing any capabilities.
     pub async fn accept(self) -> Result<AcceptedSession, EndpointError> {
-        Ok(Session::accept_classified(self.incoming, self.session_identity).await?)
+        Ok(Session::accept_classified(self.incoming, self.session_identity, &self.dial_seqs).await?)
     }
 }
 
@@ -142,6 +143,7 @@ pub struct AnchorEndpoint {
     endpoint: quinn::Endpoint,
     identity: EndpointIdentity,
     session_identity: SessionIdentity,
+    dial_seqs: DialSeqs,
 }
 
 impl AnchorEndpoint {
@@ -164,6 +166,7 @@ impl AnchorEndpoint {
             endpoint,
             identity: config.identity,
             session_identity: config.session_identity,
+            dial_seqs: DialSeqs::default(),
         })
     }
 
@@ -177,6 +180,7 @@ impl AnchorEndpoint {
         Some(IncomingConnection {
             incoming,
             session_identity: self.session_identity.clone(),
+            dial_seqs: self.dial_seqs.clone(),
         })
     }
 
@@ -198,7 +202,7 @@ impl AnchorEndpoint {
             .map_err(SessionError::Connect)?
             .await
             .map_err(SessionError::Connection)?;
-        Ok(Session::connect_on(connection, self.session_identity.clone()).await?)
+        Ok(Session::connect_on(connection, self.session_identity.clone(), &self.dial_seqs).await?)
     }
 
     /// Dial a peer for a pairing-only session. Pass `Some(fingerprint)` when
@@ -220,6 +224,12 @@ impl AnchorEndpoint {
             .await
             .map_err(SessionError::Connection)?;
         Ok(PairingSession::connect_on(connection).await?)
+    }
+
+    /// Record that the link to this peer dropped, so its next session replaces
+    /// one the peer may still think is alive.
+    pub(crate) fn bump_dial_seq(&self, peer: [u8; SHA256_BYTES]) {
+        self.dial_seqs.bump(peer);
     }
 
     pub fn close(&self) {
