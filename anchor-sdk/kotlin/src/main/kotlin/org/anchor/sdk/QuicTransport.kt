@@ -3,6 +3,8 @@ package org.anchor.sdk
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 
 /**
  * The byte-oriented QUIC boundary used by the generated protocol layer.
@@ -20,6 +22,12 @@ interface QuicTransport : AutoCloseable {
     fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean = false)
     fun sendDatagram(bytes: ByteArray)
     fun poll(): List<QuicEvent>
+
+    /**
+     * Suspends until [poll] may have something new. It can return early, and
+     * only one caller may wait at a time. The default checks every millisecond.
+     */
+    suspend fun awaitEvents() = delay(1)
 
     /**
      * Return native ingress-queue counters without consuming any events.
@@ -51,6 +59,9 @@ interface QuicListener : AutoCloseable {
     fun listen(request: QuicListenRequest)
     fun localPort(): Int
     fun accept(): AcceptedQuicConnection?
+
+    /** Suspends until [accept] may have a connection. It can return early. */
+    suspend fun awaitConnection() = delay(50)
 }
 
 data class QuicConnectRequest(
@@ -126,11 +137,13 @@ class MsQuicTransport : QuicTransport {
     /** MsQuic is thread-safe, but keeping JNI calls serialized gives every
      * platform adapter the same ordering guarantees for a stream's writes. */
     private val nativeLock = Any()
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
 
     internal constructor(acceptedHandle: Long) {
         require(acceptedHandle != 0L) { "acceptedHandle must not be zero" }
         loaded = true
         handle = acceptedHandle
+        nativeSetWaker(acceptedHandle)
     }
 
     constructor()
@@ -152,6 +165,7 @@ class MsQuicTransport : QuicTransport {
                 request.interfaceIndex,
             )
             check(handle != 0L) { "MsQuic could not create a connection" }
+            nativeSetWaker(handle)
         }
     }
 
@@ -175,6 +189,14 @@ class MsQuicTransport : QuicTransport {
 
     override fun poll(): List<QuicEvent> = synchronized(nativeLock) {
         nativePoll(requireHandle())
+    }
+
+    override suspend fun awaitEvents() = wakeups.receive()
+
+    /** Called by JNI on one of MsQuic's threads, so it must not block. */
+    @Suppress("unused")
+    private fun onNativeEvents() {
+        wakeups.trySend(Unit)
     }
 
     override fun metrics(): QuicTransportMetrics = synchronized(nativeLock) {
@@ -251,6 +273,7 @@ class MsQuicTransport : QuicTransport {
     private external fun nativeOpenBidirectionalStream(handle: Long): Long
     private external fun nativeSendStream(handle: Long, streamId: Long, bytes: ByteArray, finish: Boolean)
     private external fun nativeSendDatagram(handle: Long, bytes: ByteArray)
+    private external fun nativeSetWaker(handle: Long)
     private external fun nativePoll(handle: Long): List<QuicEvent>
     private external fun nativeMetrics(handle: Long): LongArray
     private external fun nativeClose(handle: Long, notify: Boolean)
@@ -268,6 +291,15 @@ class MsQuicTransport : QuicTransport {
 class MsQuicListener : QuicListener {
     private var handle = 0L
     private val nativeLock = Any()
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
+
+    override suspend fun awaitConnection() = wakeups.receive()
+
+    /** Called by JNI on one of MsQuic's threads, so it must not block. */
+    @Suppress("unused")
+    private fun onNativeEvents() {
+        wakeups.trySend(Unit)
+    }
 
     override fun listen(request: QuicListenRequest) {
         synchronized(nativeLock) {
@@ -280,6 +312,7 @@ class MsQuicListener : QuicListener {
                 request.localIdentity.privateKeyPemPath,
             )
             check(handle != 0L) { "MsQuic could not start a listener on ${request.bindHost}:${request.port}" }
+            nativeSetWaker(handle)
         }
     }
 
@@ -332,6 +365,7 @@ class MsQuicListener : QuicListener {
         privateKeyPemPath: String,
     ): Long
     private external fun nativeLocalPort(handle: Long): Int
+    private external fun nativeSetWaker(handle: Long)
     private external fun nativePollAccepted(handle: Long): NativeAccepted?
     private external fun nativeClose(handle: Long)
 

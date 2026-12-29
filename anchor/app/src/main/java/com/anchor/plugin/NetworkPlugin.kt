@@ -63,6 +63,9 @@ private const val TAG = "anchor"
 private const val LATENCY_PROBE_INTERVAL_MS = 2_000L
 private const val SESSION_HEARTBEAT_TIMEOUT_MS = 8_000L
 
+/** A connection this new may be one half of both devices connecting at once. */
+private const val SETTLE_MS = 3_000L
+
 /** Anchor's single network client: a pinned QUIC SDK session on UDP 5027. */
 class NetworkPlugin(
     private val broker: MessageBroker,
@@ -105,6 +108,8 @@ class NetworkPlugin(
     private var listenerJob: Job? = null
     @Volatile private var quicListener: MsQuicListener? = null
     @Volatile private var activeSession: AnchorSession? = null
+    @Volatile private var activeDesktopId: String? = null
+    @Volatile private var connectedAtMs = 0L
     private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
     /** Prevent teardown from an old QUIC session affecting a reconnect. */
     private val sdkSessionGeneration = AtomicLong(0)
@@ -161,7 +166,7 @@ class NetworkPlugin(
                 while (isActive) {
                     val accepted = runCatching { listener.accept() }.getOrNull()
                     if (accepted == null) {
-                        delay(50)
+                        listener.awaitConnection()
                         continue
                     }
                     handleInboundConnection(accepted)
@@ -182,7 +187,12 @@ class NetworkPlugin(
             runCatching { accepted.transport.close() }
             return
         }
-        if (sdkSessionJob?.isActive == true || sdkEventJob?.isActive == true) {
+        val settled = SystemClock.elapsedRealtime() - connectedAtMs > SETTLE_MS
+        if (isConnected && activeDesktopId == desktopId && settled) {
+            // It only connects when it has no connection, so ours is dead.
+            Log.i(TAG, "Replacing the connection to $desktopId with its new one")
+            closeSession()
+        } else if (sdkSessionJob?.isActive == true || isConnected) {
             Log.i(TAG, "Ignoring inbound QUIC connection from $desktopId: session already active")
             runCatching { accepted.transport.close() }
             return
@@ -787,6 +797,8 @@ class NetworkPlugin(
             onSdkClipboardReady(session, clipboardCapability, nodeId)
             Log.i(TAG, "SDK clipboard session connected to $desktopId")
         }
+        activeDesktopId = desktopId
+        connectedAtMs = SystemClock.elapsedRealtime()
         startSdkEventRouter(session)
         startSdkLatencyProbe(session)
     }
@@ -925,9 +937,7 @@ class NetworkPlugin(
         sdkEventJob = processScope.launch(Dispatchers.IO) {
             val streamJob = launch {
                 while (isActive) {
-                    val accepted = runCatching {
-                        session.acceptStream(1, videoPlugin.pollingBackoffActive)
-                    }.getOrNull() ?: break
+                    val accepted = runCatching { session.acceptStream() }.getOrNull() ?: break
                     onSdkStreamAccepted(accepted)
                 }
             }
@@ -943,7 +953,7 @@ class NetworkPlugin(
                             if (event.payloadTypeUrl == AudioProtocol.FRAME_TYPE_URL) {
                                 onSdkRecord(event)
                             } else {
-                                session.queueEvent(event)
+                                Log.w(TAG, "Ignoring a datagram flow for ${event.payloadTypeUrl}")
                             }
                         }
                         is AnchorSessionEvent.DatagramFlowClosed -> onSdkRecord(event)
@@ -954,7 +964,7 @@ class NetworkPlugin(
                         }
                         is AnchorSessionEvent.Ping -> session.sendPong(event.nonce)
                         is AnchorSessionEvent.Pong -> reportLatency(event.nonce)
-                        else -> session.queueEvent(event)
+                        else -> Log.d(TAG, "Ignoring $event")
                     }
                 }
             } catch (error: Exception) {

@@ -1,7 +1,6 @@
 package org.anchor.sdk
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.anchor.sdk.v2.ControlEnvelope
 
@@ -37,7 +36,7 @@ class AnchorPairingSession private constructor(
                 }
             }
             framer.next()?.let { return@withContext decodeResolution(it) }
-            delay(2)
+            transport.awaitEventsUntil(deadline)
         }
         throw AnchorSessionException("pairing approval timed out")
     }
@@ -67,7 +66,7 @@ class AnchorPairingSession private constructor(
                         else -> Unit
                     }
                 }
-                if (!connected) delay(2)
+                if (!connected) transport.awaitEventsUntil(deadline)
             }
             if (!connected) throw AnchorSessionException("QUIC connection timed out")
             val streamId = transport.openBidirectionalStream()

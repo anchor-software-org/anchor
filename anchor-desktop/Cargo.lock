@@ -137,6 +137,7 @@ dependencies = [
  "prost",
  "prost-build",
  "quinn",
+ "quinn-proto",
  "rustc-hash 2.1.2",
  "rustls",
  "rustls-pemfile",
