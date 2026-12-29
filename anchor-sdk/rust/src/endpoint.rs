@@ -235,6 +235,11 @@ impl AnchorEndpoint {
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"endpoint closed");
     }
+
+    /// Waits until closed connections have said so to the other side.
+    pub(crate) async fn wait_idle(&self) {
+        self.endpoint.wait_idle().await;
+    }
 }
 
 /// Requires every connecting peer to present a leaf certificate and prove

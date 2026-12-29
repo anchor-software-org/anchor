@@ -401,17 +401,35 @@ impl BluetoothHandle {
                     .as_ref()
                     .and_then(|c| state.peer_bindings.get(&c.peer).copied())
                     .or(connected_mac);
-                let b2 = backend.clone();
-                let probe = tokio::task::spawn_blocking(move || b2.probe_call_audio(active_mac))
-                    .await
-                    .unwrap_or_default();
+                // Asking PipeWire starts several programs, so only with something connected.
+                let in_use = state.call_audio.active_call.is_some()
+                    || state.devices.iter().any(|d| d.connected);
+                let probe = if in_use {
+                    let b2 = backend.clone();
+                    tokio::task::spawn_blocking(move || b2.probe_call_audio(active_mac))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    CallAudioProbe {
+                        mic_muted: state.call_audio.mic_muted,
+                        call_volume: state.call_audio.call_volume,
+                        ..Default::default()
+                    }
+                };
                 state.call_audio.hfp_active = probe.hfp_active;
                 state.call_audio.a2dp_active = probe.a2dp_active;
                 state.call_audio.mic_muted = probe.mic_muted;
                 state.call_audio.call_volume = probe.call_volume.clamp(0.0, 1.0);
                 state.call_audio.active_device_mac = probe.active_device_mac;
 
-                let _ = state_tx.send(state.clone());
+                // This runs every few seconds: only a change should redraw the window.
+                state_tx.send_if_modified(|sent| {
+                    let changed = *sent != *state;
+                    if changed {
+                        sent.clone_from(state);
+                    }
+                    changed
+                });
             }
 
             // Initial probe on startup.

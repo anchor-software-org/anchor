@@ -21,10 +21,12 @@ use crate::types::{IdGen, OperationId, OperationState};
 const MAX_STREAM_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// Chunk size used for streaming file I/O and QUIC send/recv loops (64 KiB).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-/// Minimum byte delta between live progress publications (128 KiB).
-const PROGRESS_EMIT_BYTES: u64 = 128 * 1024;
-/// Minimum time interval between live progress publications (50 ms).
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+/// Chunk size used for reading a file that's being sent.
+const SEND_CHUNK_BYTES: usize = 256 * 1024;
+/// Chunks read ahead of the network.
+const SEND_AHEAD: usize = 4;
+/// Minimum time interval between live progress publications.
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferDirection {
@@ -501,10 +503,7 @@ async fn run_files_actor(
                 if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied()
                     && let Some(offer) = pending_offers.get(&(peer, tid))
                 {
-                    let should_emit = sink.bytes_received.saturating_sub(sink.last_emitted_bytes)
-                        >= PROGRESS_EMIT_BYTES
-                        || sink.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL;
-                    if should_emit {
+                    if sink.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL {
                         let op_id = offer.op_id;
                         let done = sink.bytes_received;
                         sink.last_emitted_bytes = done;
@@ -785,7 +784,12 @@ async fn run_files_actor(
                     );
                     let _ = state_tx.send(state.clone());
 
-                    let (sha256, actual_size) = match hash_file_streaming(&mut file) {
+                    let hashed = tokio::task::spawn_blocking(move || {
+                        hash_file_streaming(&mut file).map(|(sha, size)| (file, sha, size))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+                    let (file, sha256, actual_size) = match hashed {
                         Ok(res) => res,
                         Err(e) => {
                             if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id) {
@@ -809,7 +813,7 @@ async fn run_files_actor(
                         &session,
                         cap_id,
                         &file_name,
-                        &mut file,
+                        file,
                         actual_size,
                         sha256,
                         |done| update_transfer_progress(&mut state, &state_tx, id, done),
@@ -976,7 +980,7 @@ async fn ensure_files_capability(
 
 fn hash_file_streaming(file: &mut std::fs::File) -> Result<([u8; 32], u64), std::io::Error> {
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut buf = vec![0u8; SEND_CHUNK_BYTES];
     let mut total = 0u64;
     loop {
         let n = file.read(&mut buf)?;
@@ -990,6 +994,30 @@ fn hash_file_streaming(file: &mut std::fs::File) -> Result<([u8; 32], u64), std:
     Ok((hasher.finalize().into(), total))
 }
 
+/// Reads `file` on a thread that may block, so a slow disk holds nothing else up.
+fn read_ahead(mut file: std::fs::File) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel(SEND_AHEAD);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut chunk = vec![0u8; SEND_CHUNK_BYTES];
+            let read = file.read(&mut chunk);
+            let done = !matches!(read, Ok(n) if n > 0);
+            let sent = match read {
+                Ok(0) => return,
+                Ok(n) => {
+                    chunk.truncate(n);
+                    tx.blocking_send(Ok(chunk))
+                }
+                Err(e) => tx.blocking_send(Err(e)),
+            };
+            if done || sent.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
 /// Canonical `org.anchor.files@1` transfer (compatible with Android `FileTransferPlugin.kt`
 /// and Rust peers):
 /// 1. Control record: `FileOffer` (`OFFER_TYPE_URL`)
@@ -1001,7 +1029,7 @@ async fn stream_file_to_peer<F>(
     session: &Session,
     cap_id: u64,
     file_name: &str,
-    file: &mut std::fs::File,
+    file: std::fs::File,
     size_bytes: u64,
     sha256: [u8; 32],
     mut on_progress: F,
@@ -1044,25 +1072,21 @@ where
         .await
         .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
 
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut chunks = read_ahead(file);
     let mut bytes_done = 0u64;
     let mut last_emitted_bytes = 0u64;
     let mut last_emitted_at = Instant::now();
 
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+    while let Some(chunk) = chunks.recv().await {
+        let chunk = chunk?;
+        let n = chunk.len();
         stream
             .send
-            .write_all(&buf[..n])
+            .write_all(&chunk)
             .await
             .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
         bytes_done += n as u64;
-        if bytes_done.saturating_sub(last_emitted_bytes) >= PROGRESS_EMIT_BYTES
-            || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL
-        {
+        if last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL {
             on_progress(bytes_done);
             last_emitted_bytes = bytes_done;
             last_emitted_at = Instant::now();

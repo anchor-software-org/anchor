@@ -780,7 +780,7 @@ enum ActorCmd {
         connected: bool,
         reply: oneshot::Sender<bool>,
     },
-    Shutdown,
+    Shutdown(oneshot::Sender<()>),
 }
 
 /// Cheap-to-clone actor handle for Anchor's peer graph and active links.
@@ -1039,8 +1039,11 @@ impl PeersHandle {
         rx.await.map_err(|_| PeerError::Closed)
     }
 
+    /// Ends every connection and waits until the peers have been told.
     pub async fn shutdown(&self) {
-        let _ = self.cmd_tx.send(ActorCmd::Shutdown).await;
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ActorCmd::Shutdown(tx)).await;
+        let _ = rx.await;
     }
 }
 
@@ -1468,8 +1471,10 @@ async fn run_actor(
                 };
                 let _ = reply.send(changed);
             }
-            ActorCmd::Shutdown => {
+            ActorCmd::Shutdown(reply) => {
                 endpoint.close();
+                let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+                let _ = reply.send(());
                 break;
             }
         }
