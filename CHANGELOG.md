@@ -17,6 +17,8 @@ the PC too.
 
 **Fixed**
 
+- Sending many files to the phone at once no longer loses some of them. If a file can't
+  be received, the phone tells you.
 - Scrolling from the phone works in apps that ignored it.
 - The picture keeps its shape instead of stretching to fill the phone.
 - Taps land on the screen being streamed when the PC has more than one.

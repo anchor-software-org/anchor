@@ -19,19 +19,29 @@ import com.anchor.core.AnchorTarget
 import com.anchor.core.FileTransferProtocol
 import com.anchor.core.MessageBroker
 import com.anchor.core.Plugin
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import org.anchor.sdk.AnchorCapability
 import org.anchor.sdk.AnchorSession
 import org.anchor.sdk.AnchorSessionEvent
@@ -45,6 +55,14 @@ private const val HISTORY_CAP = 50
 /** A transfer with no traffic for this long is dead (desktop vanished
  *  mid-send); its partial temp file is discarded. */
 private const val STALE_AFTER_MS = 60_000L
+
+/** Files read from the network at once, and files copied to Downloads at once.
+ *  They are separate so slow storage never leaves incoming data in memory. */
+private const val MAX_RECEIVING = 16
+private const val MAX_SAVING = 4
+
+/** Files that finish within this long of each other share a notification. */
+private const val NOTIFY_AFTER_MS = 500L
 
 enum class TransferDirection { SENT, RECEIVED }
 
@@ -80,33 +98,49 @@ class FileTransferPlugin(
     override val pluginId = "filetransfer"
 
     private var scope: CoroutineScope? = null
-    @Volatile private var sdkCapability: AnchorCapability? = null
+    @Volatile private var connection: Connection? = null
+    private val sdkCapability: AnchorCapability? get() = connection?.capability
+
+    /** What is still expected on one connection. Stream IDs repeat on the next one. */
+    private class Connection(val capability: AnchorCapability) {
+        val offers = ConcurrentHashMap<String, FilesProtocol.Offer>()
+        val streams = ConcurrentHashMap<Long, CompletableDeferred<AnchorStream>>()
+
+        /** A stream and the record naming it can come in either order, so whichever is first adds it. */
+        fun stream(id: Long): CompletableDeferred<AnchorStream> =
+            streams.computeIfAbsent(id) { CompletableDeferred() }
+    }
 
     fun attachSdkSession(capability: AnchorCapability) {
-        sdkCapability = capability
-        sdkStreams.clear()
+        onTransportStopped()
+        connection = Connection(capability)
         Log.i(TAG, "SDK files capability attached (session=${capability.sessionId})")
     }
 
-    /** Drop stream handles from a dead QUIC session before reconnecting. */
+    /** Fails whatever can no longer arrive. Files that are already here are still saved. */
     fun onTransportStopped() {
-        sdkCapability = null
-        sdkStreams.clear()
+        val ended = connection ?: return
+        connection = null
+        for (id in ended.offers.keys) {
+            ended.offers.remove(id)?.let { reportResult(FileTransferProtocol.sanitize(it.filename), saved = false) }
+        }
+        ended.streams.values.forEach { it.completeExceptionally(IOException("the connection closed")) }
     }
     private var listenJob: Job? = null
     private val incoming = HashMap<String, Incoming>()
-    /** Streams accepted by the SDK router, keyed until FileContentStart binds them. */
-    private val sdkStreams = HashMap<Long, AnchorStream>()
+    private val receivingSlots = Semaphore(MAX_RECEIVING)
+    private val savingSlots = Semaphore(MAX_SAVING)
 
     private val _history = MutableStateFlow<List<TransferRecord>>(emptyList())
     /** Recent transfers, newest first — observed by the Files screen. */
     val history: StateFlow<List<TransferRecord>> = _history.asStateFlow()
 
-    private val sending = java.util.concurrent.atomic.AtomicInteger()
+    private val sending = AtomicInteger()
+    private val receiving = AtomicInteger()
 
     /** True while a file is being sent or received. */
     val isBusy: Boolean
-        get() = sending.get() > 0 || runCatching {
+        get() = sending.get() > 0 || receiving.get() > 0 || runCatching {
             val now = System.currentTimeMillis()
             incoming.values.any { now - it.lastActivityMs < STALE_AFTER_MS }
         }.getOrDefault(true)
@@ -116,7 +150,7 @@ class FileTransferPlugin(
     }
 
     private fun record(rec: TransferRecord) {
-        _history.value = (listOf(rec) + _history.value).take(HISTORY_CAP)
+        _history.update { (listOf(rec) + it).take(HISTORY_CAP) }
     }
 
     private class Incoming(
@@ -154,118 +188,115 @@ class FileTransferPlugin(
         listenJob = null
         incoming.values.forEach { runCatching { it.out.close() }; it.temp.delete() }
         incoming.clear()
-        sdkStreams.clear()
-        sdkExpectedHashes.clear()
+        onTransportStopped()
     }
 
     /** Receives a peer-opened v2 in-band stream already validated by `AnchorSession.acceptStream()`. */
     fun onSdkStreamAccepted(accepted: org.anchor.sdk.AcceptedAnchorStream) {
-        val capability = sdkCapability ?: return
-        if (capability.sessionId != accepted.capabilitySessionId) return
-        sdkStreams[accepted.stream.streamId] = accepted.stream
+        val connection = connection ?: return
+        if (connection.capability.sessionId != accepted.capabilitySessionId) return
+        connection.stream(accepted.stream.streamId).complete(accepted.stream)
     }
 
-    /** Handles typed file metadata and consumes a previously accepted stream. */
     suspend fun handleSdkEvent(event: AnchorSessionEvent) {
-        val capability = sdkCapability ?: return
-        if (event is AnchorSessionEvent.CapabilityRecord &&
-            event.capabilitySessionId == capability.sessionId
-        ) {
-            when (event.typeUrl) {
-                FilesProtocol.OFFER_TYPE_URL -> {
-                    val offer = runCatching { FilesProtocol.decodeOffer(event.payload) }.getOrNull()
-                    val valid = offer != null && offer.transferId.size == 16 &&
-                        offer.sha256.size == 32 && offer.filename.isNotBlank()
-                    val transferId = offer?.transferId?.let(FileTransferProtocol::toHex) ?: ""
-                    if (offer != null && valid) {
-                        val json = JSONObject().apply {
-                            put("name", offer.filename)
-                            put("size", offer.byteLength)
-                            // QUIC stream receive boundaries are transport
-                            // dependent and do not match the legacy 16 KiB
-                            // JSON chunk size. Completion is authenticated by
-                            // the offered SHA-256 instead.
-                            put("chunks", 0)
-                        }
-                        beginIncoming(transferId, json)
-                        sdkExpectedHashes[transferId] = offer.sha256
-                    }
-                    runCatching {
-                        capability.sendRecord(
-                            FilesProtocol.DECISION_TYPE_URL,
-                            FilesProtocol.encodeDecision(offer?.transferId ?: ByteArray(0), valid),
-                        )
-                    }.onFailure { error -> Log.w(TAG, "SDK file decision failed: ${error.message}") }
+        val connection = connection ?: return
+        val capability = connection.capability
+        if (event !is AnchorSessionEvent.CapabilityRecord || event.capabilitySessionId != capability.sessionId) return
+        when (event.typeUrl) {
+            FilesProtocol.OFFER_TYPE_URL -> {
+                val offer = runCatching { FilesProtocol.decodeOffer(event.payload) }.getOrNull()
+                val valid = offer != null && offer.transferId.size == 16 &&
+                    offer.sha256.size == 32 && offer.filename.isNotBlank()
+                if (offer != null && valid) {
+                    connection.offers[FileTransferProtocol.toHex(offer.transferId)] = offer
                 }
-                FilesProtocol.CONTENT_START_TYPE_URL -> {
-                    val start = runCatching { FilesProtocol.decodeContentStart(event.payload) }.getOrNull()
-                    if (start != null && start.transferId.size == 16) {
-                        val transferId = FileTransferProtocol.toHex(start.transferId)
-                        val stream = sdkStreams.remove(start.quicStreamId)
-                        if (stream != null) {
-                            // Launch on its own IO coroutine so draining a large file never
-                            // blocks the control-stream reader or Ping/Pong heartbeats!
-                            val bg = scope
-                            if (bg != null) {
-                                sdkStreamJobs[transferId] = bg.launch(Dispatchers.IO) {
-                                    receiveSdkStream(transferId, stream)
-                                }
-                            } else {
-                                receiveSdkStream(transferId, stream)
-                            }
-                        } else {
-                            Log.w(TAG, "SDK file content has no accepted stream: $transferId")
-                        }
-                    }
-                }
-                FilesProtocol.COMPLETE_TYPE_URL -> {
-                    val complete = runCatching { FilesProtocol.decodeComplete(event.payload) }.getOrNull()
-                    if (complete != null && complete.transferId.size == 16 && complete.sha256.size == 32) {
-                        val transferId = FileTransferProtocol.toHex(complete.transferId)
-                        val offered = sdkExpectedHashes.remove(transferId)
-                        // Finalize in background after the stream reader finishes draining EOF so
-                        // control-stream heartbeats are never blocked even on huge files.
-                        val bg = scope
-                        val finalize: suspend () -> Unit = {
-                            sdkStreamJobs.remove(transferId)?.join()
-                            if (offered == null || offered.contentEquals(complete.sha256)) {
-                                finishIncoming(transferId, JSONObject().put("sha256", FileTransferProtocol.toHex(complete.sha256)))
-                            } else {
-                                Log.w(TAG, "SDK file hash differs from its offer: $transferId")
-                                discardIncoming(transferId)
-                            }
-                        }
-                        if (bg != null) bg.launch(Dispatchers.IO) { finalize() } else finalize()
-                    }
-                }
+                runCatching {
+                    capability.sendRecord(
+                        FilesProtocol.DECISION_TYPE_URL,
+                        FilesProtocol.encodeDecision(offer?.transferId ?: ByteArray(0), valid),
+                    )
+                }.onFailure { error -> Log.w(TAG, "SDK file decision failed: ${error.message}") }
             }
+            FilesProtocol.CONTENT_START_TYPE_URL -> {
+                val start = runCatching { FilesProtocol.decodeContentStart(event.payload) }.getOrNull() ?: return
+                val offer = connection.offers.remove(FileTransferProtocol.toHex(start.transferId))
+                if (offer == null) {
+                    Log.w(TAG, "Ignoring file content that was never offered")
+                    return
+                }
+                // On its own coroutine, so a large file never holds up the control stream.
+                val scope = scope ?: return reportResult(offer.filename, saved = false)
+                receiving.incrementAndGet()
+                scope.launch(Dispatchers.IO) {
+                    receiveSdkFile(connection, offer, start.quicStreamId)
+                }.invokeOnCompletion { receiving.decrementAndGet() }
+            }
+            // FileComplete adds nothing: the stream marks its own end, and the offer has the hash.
         }
     }
 
-    private val sdkExpectedHashes = HashMap<String, ByteArray>()
-    private val sdkStreamJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
-
-    private suspend fun receiveSdkStream(transferId: String, stream: AnchorStream) {
+    private suspend fun receiveSdkFile(connection: Connection, offer: FilesProtocol.Offer, streamId: Long) {
+        val name = FileTransferProtocol.sanitize(offer.filename)
+        var stream: AnchorStream? = null
+        var temp: File? = null
         try {
-            while (true) {
-                val chunk = stream.receive()
-                incoming[transferId]?.let {
-                    it.lastActivityMs = System.currentTimeMillis()
-                    if (chunk.bytes.isNotEmpty()) it.assembler.pushBytes(chunk.bytes)
+            stream = withTimeoutOrNull(STALE_AFTER_MS) { connection.stream(streamId).await() }
+                ?: throw IOException("its data never came")
+            val file = File.createTempFile("anchor-ft-", ".part", context.cacheDir).also { temp = it }
+            val outcome = receivingSlots.withPermit {
+                file.outputStream().use { out ->
+                    val assembler = FileTransferProtocol.Assembler(out, 0)
+                    do {
+                        val chunk = withTimeoutOrNull(STALE_AFTER_MS) { stream.receive() }
+                            ?: throw IOException("its data stopped coming")
+                        assembler.pushBytes(chunk.bytes)
+                    } while (!chunk.finished)
+                    assembler.finish(FileTransferProtocol.toHex(offer.sha256))
                 }
-                if (chunk.finished) break
             }
+            if (outcome != FileTransferProtocol.Outcome.Complete) throw IOException("its checksum is wrong")
+            reportResult(name, saved = savingSlots.withPermit { publish(file, name) })
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
-            Log.w(TAG, "SDK file stream failed for $transferId: ${error.message}")
-            discardIncoming(transferId)
+            Log.w(TAG, "Could not receive \"$name\": ${error.message}")
+            reportResult(name, saved = false)
+        } finally {
+            connection.streams.remove(streamId)
+            stream?.discardIncoming()
+            temp?.delete()
         }
     }
 
-    private fun discardIncoming(transferId: String) {
-        incoming.remove(transferId)?.let {
-            runCatching { it.out.close() }
-            it.temp.delete()
+    private val savedNames = mutableListOf<String>()
+    private val failedNames = mutableListOf<String>()
+    private var notifyJob: Job? = null
+
+    /** Android shows an app's first 50 notifications only, so a burst gets one in total. */
+    private fun reportResult(name: String, saved: Boolean) {
+        synchronized(savedNames) {
+            (if (saved) savedNames else failedNames).add(name)
+            notifyJob?.cancel()
+            notifyJob = scope?.launch {
+                delay(NOTIFY_AFTER_MS)
+                notifyResults()
+            }
         }
+    }
+
+    private fun notifyResults() = synchronized(savedNames) {
+        when (savedNames.size) {
+            0 -> Unit
+            1 -> notify("File received", "${savedNames.single()} saved to Downloads")
+            else -> notify("${savedNames.size} files received", "Saved to Downloads")
+        }
+        when (failedNames.size) {
+            0 -> Unit
+            1 -> notify("File not received", failedNames.single())
+            else -> notify("${failedNames.size} files not received", failedNames.take(20).joinToString())
+        }
+        savedNames.clear()
+        failedNames.clear()
     }
 
     // ── Inbound: desktop → Downloads ─────────────────────────────────────
@@ -345,28 +376,28 @@ class FileTransferPlugin(
                 inc.temp.delete()
             }
             is FileTransferProtocol.Outcome.Complete -> {
-                val size = inc.temp.length()
-                val savedUri = runCatching { saveToDownloads(inc.temp, inc.name) }.getOrElse {
-                    Log.e(TAG, "Cannot save \"${inc.name}\": ${it.message}")
-                    null
-                }
+                reportResult(inc.name, saved = publish(inc.temp, inc.name))
                 inc.temp.delete()
-                if (savedUri != null) {
-                    Log.i(TAG, "Saved \"${inc.name}\" to Downloads")
-                    record(
-                        TransferRecord(
-                            name = inc.name,
-                            direction = TransferDirection.RECEIVED,
-                            sizeBytes = size,
-                            timestamp = System.currentTimeMillis(),
-                            uri = savedUri,
-                            mime = guessMime(inc.name),
-                        )
-                    )
-                    notify("File received", "${inc.name} saved to Downloads")
-                }
             }
         }
+    }
+
+    private fun publish(temp: File, name: String): Boolean {
+        val uri = runCatching { saveToDownloads(temp, name) }
+            .onFailure { Log.e(TAG, "Cannot save \"$name\": ${it.message}") }
+            .getOrNull() ?: return false
+        Log.i(TAG, "Saved \"$name\" to Downloads")
+        record(
+            TransferRecord(
+                name = name,
+                direction = TransferDirection.RECEIVED,
+                sizeBytes = temp.length(),
+                timestamp = System.currentTimeMillis(),
+                uri = uri,
+                mime = guessMime(name),
+            )
+        )
+        return true
     }
 
     /** Writes the temp file into shared Downloads. Returns the MediaStore item
