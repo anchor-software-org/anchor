@@ -27,7 +27,7 @@ use anchor::{
         single_instance::{self, SingleInstanceOutcome},
         tray,
     },
-    ui::AnchorApp,
+    ui::{AnchorApp, fonts},
 };
 
 struct SystemLogBridge(anchor_core::SystemHandle);
@@ -121,6 +121,8 @@ fn main() -> ExitCode {
             None
         }
     };
+
+    let (gpui_app, startup_fonts) = fonts::application();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -434,11 +436,11 @@ fn main() -> ExitCode {
     // Hiding closes the window, which frees its GPU memory. The app behind it
     // stays, so the page and everything typed are there when it's shown again.
     let ui_core = core.clone();
-    gpui_platform::application()
+    gpui_app
         .with_quit_mode(QuitMode::Explicit)
         .with_assets(anchor::ui::icons::AnchorAssets)
         .run(move |cx| {
-            load_bundled_fonts(cx);
+            startup_fonts.load(cx);
             let app = cx.new(|cx| AnchorApp::new(ui_core, rt_handle, cx));
             cx.spawn(async move |cx| {
                 let mut window = open_main_window(app.clone(), cx).await;
@@ -508,52 +510,6 @@ async fn open_main_window(
     .await
     .inspect_err(|err| eprintln!("[anchor] could not open the window: {err}"))
     .ok()
-}
-
-fn load_bundled_fonts(cx: &gpui::App) {
-    let mut fonts = Vec::new();
-    if let Ok(dir) = std::env::var("ANCHOR_FONT_DIR")
-        && let Ok(entries) = fs::read_dir(&dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if (name.starts_with("IBMPlexSans-") || name.starts_with("IBMPlexMono-"))
-                && (name.ends_with(".otf") || name.ends_with(".ttf"))
-                && let Ok(bytes) = fs::read(&path)
-            {
-                fonts.push(std::borrow::Cow::Owned(bytes));
-            }
-        }
-    }
-
-    // Load NotoColorEmoji so GPUI's Linux text_system (`postscript_name == "NotoColorEmoji"`)
-    // renders full-color emojis across Messages, Notifications, Media, and Clipboard.
-    let emoji_candidates: Vec<PathBuf> = std::env::var("ANCHOR_EMOJI_FONT")
-        .ok()
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(
-            [
-                "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-                "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-                "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
-                "/run/current-system/sw/share/fonts/noto/NotoColorEmoji.ttf",
-            ]
-            .into_iter()
-            .map(PathBuf::from),
-        )
-        .collect();
-    for path in emoji_candidates {
-        if let Ok(bytes) = fs::read(&path) {
-            fonts.push(std::borrow::Cow::Owned(bytes));
-            break;
-        }
-    }
-
-    if !fonts.is_empty() {
-        let _ = cx.text_system().add_fonts(fonts);
-    }
 }
 
 fn hostname_or_default() -> String {

@@ -1,6 +1,7 @@
 mod chrome;
 mod display_view;
 mod extensions_view;
+pub mod fonts;
 mod global_views;
 pub mod icons;
 pub mod messages;
