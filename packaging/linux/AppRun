@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+APPDIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+PROGRAM="$HOME/.local/bin/anchor"
+ENTRY="$DATA/applications/io.anchor.desktop.desktop"
+ICON="$DATA/icons/hicolor/256x256/apps/anchor.png"
+MARKER="X-Anchor-AppImage=true"
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+# Only touch files that an earlier `install` created.
+is_ours() {
+    grep -qxF "$MARKER" "$ENTRY" 2>/dev/null
+}
+
+install_anchor() {
+    [[ -f "${APPIMAGE:-}" ]] || fail "Run install from the Anchor AppImage."
+    if [[ "$APPIMAGE" -ef "$PROGRAM" ]]; then
+        fail "This is the installed Anchor. To update, run install from the new AppImage."
+    fi
+    if ! is_ours; then
+        for file in "$PROGRAM" "$ENTRY"; do
+            [[ ! -e "$file" && ! -L "$file" ]] ||
+                fail "$file already exists and wasn't created by this installer. Move it, then try again."
+        done
+    fi
+
+    mkdir -p "${PROGRAM%/*}" "${ENTRY%/*}" "${ICON%/*}"
+    # Write the entry first: it marks the program as ours if copying is interrupted.
+    PROGRAM="$PROGRAM" awk '$0 == "Exec=anchor" { print "Exec=\"" ENVIRON["PROGRAM"] "\""; next } { print }' \
+        "$APPDIR/usr/share/applications/anchor.desktop" > "$ENTRY.new"
+    echo "$MARKER" >> "$ENTRY.new"
+    mv -f "$ENTRY.new" "$ENTRY"
+    cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/anchor.png" "$ICON"
+    # Replace the file in one step, so updating works while Anchor is open.
+    cp "$APPIMAGE" "$PROGRAM.new"
+    chmod 755 "$PROGRAM.new"
+    mv -f "$PROGRAM.new" "$PROGRAM"
+
+    # Up to 2.2.0, starting the AppImage added an entry with the wrong app ID.
+    local old="$DATA/applications/com.anchor.desktop.desktop"
+    if grep -qx 'Exec=".*"' "$old" 2>/dev/null &&
+        grep -qxF "Comment=Phone companion - screen mirroring, SMS, notifications, media control" "$old" &&
+        ! grep -q '^NoDisplay=' "$old"; then
+        rm -f "$old"
+    fi
+
+    echo "Installed Anchor to $PROGRAM and added it to your app menu."
+    echo "You can delete the downloaded file. If Anchor is open, restart it."
+    if [[ "$(command -v anchor)" != "$PROGRAM" ]]; then
+        echo "To use the anchor command, put ${PROGRAM%/*} first in your PATH."
+    fi
+}
+
+uninstall_anchor() {
+    is_ours || fail "Anchor wasn't installed from an AppImage."
+    rm -f "$PROGRAM" "$ICON" "$ENTRY"
+    echo "Removed Anchor. Your settings and paired devices are still in ${XDG_CONFIG_HOME:-$HOME/.config}/anchor."
+}
+
+case "${1:-}" in
+    install) install_anchor; exit ;;
+    uninstall) uninstall_anchor; exit ;;
+esac
+
+export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Prefer the host's libva: an older bundled copy cannot load newer GPU drivers,
+# which silently disables hardware encoding. Fall back if the host lacks it.
+if ! LINKED_LIBS="$(ldd "$APPDIR/usr/bin/anchor" 2>/dev/null)" \
+    || [[ "$LINKED_LIBS" =~ libva(-drm)?\.so\.2\ =\>\ not\ found ]]; then
+    export LD_LIBRARY_PATH="$APPDIR/usr/lib/libva-fallback:$LD_LIBRARY_PATH"
+fi
+exec "$APPDIR/usr/bin/anchor" "$@"

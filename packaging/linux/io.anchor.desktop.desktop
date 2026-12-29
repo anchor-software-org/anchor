@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Anchor
+Comment=Phone companion - screen mirroring, SMS, notifications, media control
+Exec=anchor
+Icon=anchor
+StartupWMClass=io.anchor.desktop
+Categories=Utility;
+Terminal=false

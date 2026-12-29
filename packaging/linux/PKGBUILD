@@ -1,0 +1,47 @@
+# Maintainer: Anchor Software <devs@anchor-software.org>
+pkgname=anchor-desktop
+pkgver=2.2.0
+pkgrel=1
+pkgdesc="Connect an Android phone or tablet to your desktop, and use it as a second monitor"
+arch=('x86_64' 'aarch64')
+url="https://anchor-software.org"
+license=('GPL-3.0-or-later')
+depends=('ffmpeg' 'fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon'
+         'libxkbcommon-x11' 'mesa' 'vulkan-driver' 'vulkan-icd-loader' 'wayland')
+makedepends=('cargo' 'clang' 'git' 'pkgconf' 'protobuf')
+optdepends=('pipewire: phone as a webcam, and screen sharing on KDE and GNOME'
+            'xdg-desktop-portal: screen sharing on KDE and GNOME'
+            'bluez: phone calls and audio over Bluetooth'
+            'wireplumber: phone calls and audio over Bluetooth'
+            'v4l2loopback-dkms: phone as a webcam in apps without PipeWire support')
+# The Solana framework also installs /usr/bin/anchor.
+conflicts=('anchor')
+# Linking the C code in Rust crates fails with makepkg's LTO flags.
+options=('!lto')
+source=("anchor::git+https://github.com/anchor-software-org/anchor.git#tag=v$pkgver"
+        'io.anchor.desktop.desktop')
+sha256sums=('SKIP'
+            '8d244d3fadb04e434678ad293f22ee0e186eaf238fee3f35794fe344b268af7a')
+
+prepare() {
+	cd anchor/anchor-desktop
+	export RUSTUP_TOOLCHAIN=stable
+	cargo fetch --locked
+}
+
+build() {
+	cd anchor/anchor-desktop
+	export RUSTUP_TOOLCHAIN=stable
+	export CARGO_TARGET_DIR=target
+	cargo build --frozen --release --bin anchor
+}
+
+package() {
+	install -Dm644 io.anchor.desktop.desktop -t "$pkgdir/usr/share/applications/"
+	cd anchor
+	install -Dm755 anchor-desktop/target/release/anchor -t "$pkgdir/usr/bin/"
+	for size in 48 64 256; do
+		install -Dm644 "assets/anchor_logo_$size.png" \
+			"$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/anchor.png"
+	done
+}

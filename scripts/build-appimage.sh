@@ -12,6 +12,7 @@ DESKTOP_DIR="$PROJECT_DIR/anchor-desktop"
 APPIMAGE_DIR="$DESKTOP_DIR/target/appimage"
 APPDIR="$APPIMAGE_DIR/AppDir"
 ASSETS_DIR="$PROJECT_DIR/assets"
+PACKAGING_DIR="$PROJECT_DIR/packaging/linux"
 BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
 
 if [[ "$BUILD_TARGET_DIR" != /* ]]; then
@@ -145,12 +146,12 @@ cp "$BUILD_TARGET_DIR/release/anchor" "$APPDIR/usr/bin/anchor"
 # producing an artifact that only starts on the build machine.
 if readelf -l "$APPDIR/usr/bin/anchor" | grep -q '/nix/store'; then
     echo "Refusing to package a Nix-linked executable." >&2
-    echo "Use 'build-image', which builds inside the Ubuntu 22.04 builder." >&2
+    echo "Use 'ci appimage', which builds inside the Ubuntu 22.04 builder." >&2
     exit 1
 fi
 if ldd "$APPDIR/usr/bin/anchor" | grep -q '/nix/store'; then
     echo "Refusing to package an executable with Nix runtime dependencies." >&2
-    echo "Use 'build-image', which builds inside the Ubuntu 22.04 builder." >&2
+    echo "Use 'ci appimage', which builds inside the Ubuntu 22.04 builder." >&2
     exit 1
 fi
 
@@ -174,18 +175,7 @@ for lib_pattern in '^libva\.so\.' '^libva-drm\.so\.'; do
     bundle_lib "$lib_pattern" "$APPDIR/usr/lib/libva-fallback"
 done
 
-# Desktop entry
-cat > "$APPDIR/usr/share/applications/anchor.desktop" << 'EOF'
-[Desktop Entry]
-Type=Application
-Name=Anchor
-Comment=Phone companion - screen mirroring, SMS, notifications, media control
-Exec=anchor
-Icon=anchor
-StartupWMClass=com.anchor.desktop
-Categories=Utility;
-Terminal=false
-EOF
+cp "$PACKAGING_DIR/io.anchor.desktop.desktop" "$APPDIR/usr/share/applications/anchor.desktop"
 
 # Icon (resize to 256x256 for AppImage compliance)
 ICON_SRC="$ASSETS_DIR/anchor_logo_transparent.png"
@@ -206,36 +196,7 @@ fi
 ln -sf usr/share/applications/anchor.desktop "$APPDIR/anchor.desktop"
 ln -sf usr/share/icons/hicolor/256x256/apps/anchor.png "$APPDIR/anchor.png"
 
-cat > "$APPDIR/AppRun" << 'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-APPDIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-
-# AppImages are normally launched directly from a file, so GNOME never sees
-# the embedded desktop entry. Register it in the user's XDG directories on
-# first launch so the Wayland app ID can be matched to Anchor's icon.
-if [[ -n "${APPIMAGE:-}" ]]; then
-    XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
-    DESKTOP_DIR="$XDG_DATA_HOME/applications"
-    ICON_DIR="$XDG_DATA_HOME/icons/hicolor/256x256/apps"
-    mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
-    awk -v appimage="$APPIMAGE" '$0 == "Exec=anchor" { print "Exec=\"" appimage "\""; next } { print }' \
-        "$APPDIR/usr/share/applications/anchor.desktop" > "$DESKTOP_DIR/com.anchor.desktop.desktop"
-    cp "$APPDIR/usr/share/icons/hicolor/256x256/apps/anchor.png" "$ICON_DIR/anchor.png"
-fi
-
-export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
-export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-# Prefer the host's libva: an older bundled copy cannot load newer GPU drivers,
-# which silently disables hardware encoding. Fall back if the host lacks it.
-if ! LINKED_LIBS="$(ldd "$APPDIR/usr/bin/anchor" 2>/dev/null)" \
-    || [[ "$LINKED_LIBS" =~ libva(-drm)?\.so\.2\ =\>\ not\ found ]]; then
-    export LD_LIBRARY_PATH="$APPDIR/usr/lib/libva-fallback:$LD_LIBRARY_PATH"
-fi
-exec "$APPDIR/usr/bin/anchor" "$@"
-EOF
-chmod +x "$APPDIR/AppRun"
+install -m755 "$PACKAGING_DIR/AppRun" "$APPDIR/AppRun"
 
 LD_LIBRARY_PATH="$APPDIR/usr/lib" ldd "$APPDIR/usr/bin/anchor" \
     | grep "libx264.*$APPDIR/usr/lib"
@@ -269,6 +230,22 @@ done
 
 if LD_LIBRARY_PATH="$SQFS/usr/lib" ldd "$SQFS/usr/bin/anchor" | grep "not found"; then
     echo "AppImage verification failed: anchor has unresolved libraries" >&2
+    exit 1
+fi
+
+# Install and uninstall it in a temporary home folder.
+VERIFY_HOME="$VERIFY_DIR/home"
+mkdir -p "$VERIFY_HOME"
+in_verify_home() {
+    (unset XDG_DATA_HOME XDG_CONFIG_HOME
+    export HOME="$VERIFY_HOME" APPIMAGE_EXTRACT_AND_RUN=1
+    run_appimage_tool "$@")
+}
+in_verify_home "$APPIMAGE_DIR/Anchor-$ARCH.AppImage" install
+in_verify_home "$VERIFY_HOME/.local/bin/anchor" --version
+in_verify_home "$VERIFY_HOME/.local/bin/anchor" uninstall
+if [ -n "$(find "$VERIFY_HOME/.local/bin" "$VERIFY_HOME/.local/share/applications" -type f)" ]; then
+    echo "AppImage verification failed: uninstall left files behind" >&2
     exit 1
 fi
 
