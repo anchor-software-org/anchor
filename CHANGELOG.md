@@ -29,6 +29,7 @@ the PC too.
 - A window with nothing changing no longer redraws 60 times a second.
 - Checking Bluetooth starts no programs while no Bluetooth device is connected.
 - Quitting tells connected devices right away.
+- Starting and stopping streams no longer uses up more graphics memory each time.
 
 **Faster and lighter on the phone**
 
