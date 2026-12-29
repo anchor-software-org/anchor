@@ -22,6 +22,21 @@ the PC too.
 - Taps land on the screen being streamed when the PC has more than one.
 - Accents, other alphabets and emoji can be typed on Sway and Hyprland.
 
+**Lighter on the PC**
+
+- Hiding the window closes it, which frees most of its graphics memory. It opens again on the
+  same page, with anything you were typing.
+- A window with nothing changing no longer redraws 60 times a second.
+- Checking Bluetooth starts no programs while no Bluetooth device is connected.
+- Quitting tells connected devices right away.
+
+**Faster and lighter on the phone**
+
+- Anchor does far less work while connected. It waits for the PC instead of
+  checking for news all the time.
+- The phone reconnects in about half a second after Anchor restarts on the PC,
+  instead of ten.
+
 ## 2.3.0 — 2026-12-29
 
 Works with 2.0, 2.1 and 2.2 devices.

@@ -3,17 +3,16 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
+    time::Duration,
 };
 
 use anchor_core::{AnchorCore, CoreConfig};
 use anchor_sdk::{EndpointConfig, EndpointIdentity, SessionIdentity, TrustedPeer, v2};
 use clap::Parser;
 use gpui::{
-    AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds, WindowHandle,
+    WindowOptions, px, size,
 };
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
@@ -22,7 +21,7 @@ use anchor::{
     control::{self, Cli},
     platform::{
         AppCommand, audio as pw_audio, camera as v4l_camera,
-        capabilities::{PlatformPlan, WindowControl},
+        capabilities::PlatformPlan,
         clipboard as wl_clipboard, discovery, display_stream, input as wl_input,
         media as mpris_media, notifications as desktop_notifications,
         single_instance::{self, SingleInstanceOutcome},
@@ -432,84 +431,48 @@ fn main() -> ExitCode {
         });
     }
 
-    let window_hidden = Arc::new(AtomicBool::new(false));
-    let quitting = Arc::new(AtomicBool::new(false));
-
-    Application::new()
+    // Hiding closes the window, which frees its GPU memory. The app behind it
+    // stays, so the page and everything typed are there when it's shown again.
+    let ui_core = core.clone();
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
         .with_assets(anchor::ui::icons::AnchorAssets)
         .run(move |cx| {
-        load_bundled_fonts(cx);
-        let bounds = Bounds::centered(None, size(px(980.0), px(660.0)), cx);
-        let core_clone = core.clone();
-        let rt_clone = rt_handle.clone();
-        let hidden_for_close = window_hidden.clone();
-        let quitting_for_close = quitting.clone();
-
-        let window_handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_decorations: Some(gpui::WindowDecorations::Server),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Anchor".into()),
-                        ..Default::default()
-                    }),
-                    app_id: Some(APP_ID.to_string()),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    window.set_window_title("Anchor");
-                    window.on_window_should_close(cx, move |window, _cx| {
-                        if quitting_for_close.load(Ordering::SeqCst) {
-                            return true;
+            load_bundled_fonts(cx);
+            let app = cx.new(|cx| AnchorApp::new(ui_core, rt_handle, cx));
+            cx.spawn(async move |cx| {
+                let mut window = open_main_window(app.clone(), cx).await;
+                assert!(window.is_some(), "Anchor needs a window to start");
+                while let Some(cmd) = cmd_rx.recv().await {
+                    let open = window.filter(|w| w.update(cx, |_, _, _| ()).is_ok());
+                    window = match (cmd, open) {
+                        (AppCommand::Quit, _) => {
+                            cx.update(|cx| cx.quit());
+                            break;
                         }
-                        hide_main_window(window, &hidden_for_close, window_control);
-                        false
-                    });
-                    cx.new(|cx| AnchorApp::new(core_clone, rt_clone, cx))
-                },
-            )
-            .expect("open Anchor GPUI window");
-
-        let hidden_for_cmd = window_hidden.clone();
-        let quitting_for_cmd = quitting.clone();
-        cx.spawn(async move |cx| {
-            while let Some(cmd) = cmd_rx.recv().await {
-                match cmd {
-                    AppCommand::Show => {
-                        let _ = window_handle.update(cx, |_view, window, cx| {
-                            show_main_window(window, &hidden_for_cmd, window_control);
-                            cx.notify();
-                        });
-                    }
-                    AppCommand::Hide => {
-                        let _ = window_handle.update(cx, |_view, window, _cx| {
-                            hide_main_window(window, &hidden_for_cmd, window_control);
-                        });
-                    }
-                    AppCommand::ToggleVisibility => {
-                        let _ = window_handle.update(cx, |_view, window, cx| {
-                            if hidden_for_cmd.load(Ordering::SeqCst) {
-                                show_main_window(window, &hidden_for_cmd, window_control);
-                                cx.notify();
-                            } else {
-                                hide_main_window(window, &hidden_for_cmd, window_control);
+                        (AppCommand::Show, Some(open)) => {
+                            window_control.focus(APP_ID);
+                            let _ = open.update(cx, |_, window, _| window.activate_window());
+                            Some(open)
+                        }
+                        (AppCommand::Show | AppCommand::ToggleVisibility, None) => {
+                            open_main_window(app.clone(), cx).await
+                        }
+                        (AppCommand::Hide | AppCommand::ToggleVisibility, open) => {
+                            if let Some(open) = open {
+                                let _ = open.update(cx, |_, window, _| window.remove_window());
                             }
-                        });
-                    }
-                    AppCommand::Quit => {
-                        quitting_for_cmd.store(true, Ordering::SeqCst);
-                        let _ = cx.update(|cx| cx.quit());
-                        break;
-                    }
+                            None
+                        }
+                    };
                 }
-            }
-        })
-        .detach();
-    });
+            })
+            .detach();
+        });
 
-    // Cleanly tear down the system tray and single-instance socket before exiting.
+    // Tell connected devices, then tear down the tray and the single-instance socket.
     rt.block_on(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(1), core.shutdown()).await;
         if let Ok(handle) = tray_ready_rx.try_recv() {
             handle.shutdown().await;
         }
@@ -518,16 +481,33 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn hide_main_window(window: &mut gpui::Window, hidden: &AtomicBool, ctl: WindowControl) {
-    hidden.store(true, Ordering::SeqCst);
-    window.minimize_window();
-    ctl.hide(APP_ID);
-}
-
-fn show_main_window(window: &mut gpui::Window, hidden: &AtomicBool, ctl: WindowControl) {
-    let was_hidden = hidden.swap(false, Ordering::SeqCst);
-    ctl.show(APP_ID, was_hidden);
-    window.activate_window();
+async fn open_main_window(
+    app: Entity<AnchorApp>,
+    cx: &mut gpui::AsyncApp,
+) -> Option<WindowHandle<AnchorApp>> {
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(980.0), px(660.0)), cx));
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_decorations: Some(gpui::WindowDecorations::Server),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Anchor".into()),
+                ..Default::default()
+            }),
+            app_id: Some(APP_ID.to_string()),
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title("Anchor");
+            if let Some(focused) = app.read(cx).focused().cloned() {
+                window.focus(&focused, cx);
+            }
+            app
+        },
+    )
+    .await
+    .inspect_err(|err| eprintln!("[anchor] could not open the window: {err}"))
+    .ok()
 }
 
 fn load_bundled_fonts(cx: &gpui::App) {

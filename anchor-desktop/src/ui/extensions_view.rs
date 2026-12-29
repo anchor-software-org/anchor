@@ -63,7 +63,7 @@ impl AnchorApp {
             joined_seg(id, label, browse == to_browse, to_browse).on_click(cx.listener(
                 move |this, _, window, cx| {
                     this.ext_browse = to_browse;
-                    window.focus(&this.focus_handle);
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 },
             ))
@@ -197,8 +197,8 @@ impl AnchorApp {
                 .child(
                     div().flex().child(
                         primary_btn("community-on", "Turn on community extensions").on_click(
-                            cx.listener(|this, _, window, _| {
-                                window.focus(&this.focus_handle);
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.focus_handle, cx);
                                 this.core.community.set_enabled(true);
                             }),
                         ),
@@ -244,7 +244,7 @@ impl AnchorApp {
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 this.ext_search.handle_mouse_down(event);
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }),
                         )
@@ -260,7 +260,7 @@ impl AnchorApp {
                         el.child(quiet_btn("ext-search-clear", "Clear").on_click(cx.listener(
                             |this, _, window, cx| {
                                 this.ext_search.clear();
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             },
                         )))

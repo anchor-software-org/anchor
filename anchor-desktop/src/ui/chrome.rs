@@ -429,7 +429,7 @@ impl AnchorApp {
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(theme::splash()))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        window.focus(&this.focus_handle);
+                                        window.focus(&this.focus_handle, cx);
                                         this.open_global(view);
                                         cx.notify();
                                     }))
@@ -511,7 +511,7 @@ impl AnchorApp {
                                 this.palette_index = 0;
                                 this.palette_scroll.scroll_to_item(0);
                                 this.palette_query.clear();
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child("Ctrl+K"),
