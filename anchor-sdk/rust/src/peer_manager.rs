@@ -1043,7 +1043,11 @@ impl PeersHandle {
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(ActorCmd::Shutdown(tx)).await;
-        let _ = rx.await;
+        // A request sent just as the actor stops is never answered.
+        tokio::select! {
+            _ = rx => {}
+            () = self.cmd_tx.closed() => {}
+        }
     }
 }
 
