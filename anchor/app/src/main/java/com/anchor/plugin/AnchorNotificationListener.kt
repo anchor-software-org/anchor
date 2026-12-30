@@ -3,15 +3,10 @@ package com.anchor.plugin
 import android.app.Notification
 import android.content.ComponentName
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.drawable.BitmapDrawable
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import android.util.Base64
 import android.util.Log
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 private const val TAG = "anchor"
@@ -28,8 +23,8 @@ class AnchorNotificationListener : NotificationListenerService() {
 
     companion object {
         /** Static callback set by NotificationPlugin when it starts.
-         *  Parameters: (packageName, appName, title, body, iconBase64OrNull) */
-        var onNotificationPostedCallback: ((String, String, String, String, String?) -> Unit)? = null
+         *  Parameters: (packageName, appName, title, body, iconPngOrNull) */
+        var onNotificationPostedCallback: ((String, String, String, String, ByteArray?) -> Unit)? = null
 
         @Volatile
         private var activeInstance: AnchorNotificationListener? = null
@@ -81,6 +76,7 @@ class AnchorNotificationListener : NotificationListenerService() {
 
     // Dedup: pkg -> (title, body, sentAt)
     private val lastSent = mutableMapOf<String, Triple<String, String, Long>>()
+    private val appIcons by lazy { AppIconCache(packageManager) }
     private val iconExecutor = Executors.newSingleThreadExecutor()
 
     override fun onCreate() {
@@ -163,33 +159,13 @@ class AnchorNotificationListener : NotificationListenerService() {
         }
 
         iconExecutor.execute {
-            val iconBase64 = try {
-                val drawable = packageManager.getApplicationIcon(sbn.packageName)
-                val bitmap = if (drawable is BitmapDrawable) {
-                    drawable.bitmap
-                } else {
-                    val bmp = Bitmap.createBitmap(
-                        drawable.intrinsicWidth.coerceAtLeast(1),
-                        drawable.intrinsicHeight.coerceAtLeast(1),
-                        Bitmap.Config.ARGB_8888
-                    )
-                    val canvas = Canvas(bmp)
-                    drawable.setBounds(0, 0, canvas.width, canvas.height)
-                    drawable.draw(canvas)
-                    bmp
-                }
-                val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-            } catch (_: Exception) {
-                null
-            }
+            val iconPng = appIcons.png(sbn.packageName)
 
             Log.i(TAG, "Foghorn: local notification from $appName: $title")
             if (onNotificationPostedCallback == null) {
                 Log.w(TAG, "Foghorn: dropping notification because callback is not set")
             }
-            onNotificationPostedCallback?.invoke(sbn.packageName, appName, title, body, iconBase64)
+            onNotificationPostedCallback?.invoke(sbn.packageName, appName, title, body, iconPng)
         }
     }
 }

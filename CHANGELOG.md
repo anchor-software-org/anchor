@@ -43,6 +43,8 @@ the PC too.
   checking for news all the time.
 - The phone reconnects in about half a second after Anchor restarts on the PC,
   instead of ten.
+- The phone prepares each app's icon once instead of for every notification. Icons that were
+  too big to send now show up on the PC.
 
 ## 2.3.0 — 2026-12-29
 
