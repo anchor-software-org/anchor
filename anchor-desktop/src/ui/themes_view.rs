@@ -143,6 +143,8 @@ pub struct ThemesPanel {
     draft_name: TextFieldState,
     draft_id: TextFieldState,
     draft_colors: DraftColors,
+    /// The theme the draft was loaded from, which saving may replace.
+    loaded_id: String,
     status_message: Option<(String, bool)>, // (text, is_error)
 }
 
@@ -152,27 +154,26 @@ impl ThemesPanel {
             .into_iter()
             .find(|t| t.id == theme::active_theme_id())
             .unwrap_or_else(|| theme::builtin_themes().remove(0));
+        let draft = theme::editable_theme(&current);
 
         Self {
             core,
             rt,
             focus_handle: cx.focus_handle(),
             active_field: DraftField::None,
-            draft_name: TextFieldState::new(format!("{} Custom", current.name)),
-            draft_id: TextFieldState::new(format!("{}-custom", current.id)),
+            draft_name: TextFieldState::new(draft.name),
+            draft_id: TextFieldState::new(draft.id),
             draft_colors: DraftColors::from_theme_colors(&current.colors),
+            loaded_id: current.id,
             status_message: None,
         }
     }
 
-    fn load_into_maker(&mut self, cfg: &ThemeConfig, fork_if_builtin: bool) {
-        if fork_if_builtin && theme::is_builtin_id(&cfg.id) {
-            self.draft_name.set(format!("{} Custom", cfg.name));
-            self.draft_id.set(format!("{}-custom", cfg.id));
-        } else {
-            self.draft_name.set(cfg.name.clone());
-            self.draft_id.set(cfg.id.clone());
-        }
+    fn load_into_maker(&mut self, cfg: &ThemeConfig) {
+        let draft = theme::editable_theme(cfg);
+        self.draft_name.set(draft.name);
+        self.draft_id.set(draft.id);
+        self.loaded_id = cfg.id.clone();
         self.draft_colors = DraftColors::from_theme_colors(&cfg.colors);
         self.status_message = Some((format!("Loaded '{}' into theme maker", cfg.name), false));
     }
@@ -218,25 +219,21 @@ impl ThemesPanel {
             name: self.draft_name.text().trim().to_string(),
             colors: self.draft_colors.to_theme_colors(),
         };
-        match theme::upsert_theme(cfg) {
-            Ok(saved) => match theme::apply_theme(&saved.id) {
-                Ok(applied) => {
-                    self.draft_id.set(applied.id.clone());
-                    self.draft_name.set(applied.name.clone());
-                    self.draft_colors = DraftColors::from_theme_colors(&applied.colors);
-                    self.status_message = Some((
-                        format!("Saved and applied '{}' ({})", applied.name, applied.id),
-                        false,
-                    ));
-                    self.core
-                        .system
-                        .push_log(format!("saved and applied theme '{}'", applied.id));
-                    theme::publish(&self.core, &self.rt);
-                }
-                Err(err) => {
-                    self.status_message = Some((err.to_string(), true));
-                }
-            },
+        match theme::save_edited_theme(cfg, &self.loaded_id) {
+            Ok(applied) => {
+                self.draft_id.set(applied.id.clone());
+                self.draft_name.set(applied.name.clone());
+                self.draft_colors = DraftColors::from_theme_colors(&applied.colors);
+                self.loaded_id = applied.id.clone();
+                self.status_message = Some((
+                    format!("Saved and applied '{}' ({})", applied.name, applied.id),
+                    false,
+                ));
+                self.core
+                    .system
+                    .push_log(format!("saved and applied theme '{}'", applied.id));
+                theme::publish(&self.core, &self.rt);
+            }
             Err(err) => {
                 self.status_message = Some((err.to_string(), true));
             }
@@ -700,7 +697,7 @@ impl Render for ThemesPanel {
                                                     "Edit",
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_into_maker(&t_edit, true);
+                                                    this.load_into_maker(&t_edit);
                                                     cx.notify();
                                                 })),
                                             )
@@ -969,7 +966,7 @@ impl Render for ThemesPanel {
                                             .into_iter()
                                             .find(|t| t.id == theme::active_theme_id())
                                         {
-                                            this.load_into_maker(&active, true);
+                                            this.load_into_maker(&active);
                                             cx.notify();
                                         }
                                     }),

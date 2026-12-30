@@ -184,7 +184,7 @@ fn themes(store: &mut ThemeStore, action: Option<ThemeAction>) -> Result<(String
             store.import_json(&raw)
         }
         Some(ThemeAction::Set { color, value }) => {
-            let mut theme = store.editable_theme();
+            let mut theme = store.editable(&store.active_theme());
             let mut colors = json!(theme.colors);
             let known = colors.as_object_mut().expect("colors are an object");
             if !known.contains_key(&color) {
