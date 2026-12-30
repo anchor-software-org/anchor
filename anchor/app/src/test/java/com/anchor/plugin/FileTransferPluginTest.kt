@@ -14,11 +14,13 @@ import com.anchor.core.MessageBroker
 import com.google.protobuf.ByteString
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -185,8 +187,81 @@ class FileTransferPluginTest {
         assertNothingLeftBehind()
     }
 
-    private fun source(name: String, bytes: ByteArray): Uri = Uri.parse("content://test/$name").also {
-        shadowOf(context.contentResolver).registerInputStreamSupplier(it) { bytes.inputStream() }
+    @Test
+    fun filesOfEverySizeAreSentIntact() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        val files = listOf(0, 1, 65_535, 65_536, 65_537, 300_000).associate { "file-$it.bin" to Random(it).nextBytes(it) }
+        for ((name, bytes) in files) plugin.sendFile(source(name, bytes))
+
+        waitUntil { plugin.history.value.size == files.size && !plugin.isBusy }
+
+        assertEquals(files.size, plugin.history.value.size)
+        val sent = transport.sent()
+        for ((name, bytes) in files) assertArrayEquals(name, bytes, sent[name])
+        assertNothingLeftBehind()
+    }
+
+    @Test
+    fun aSourceThatOpensOnceIsStillSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        val bytes = Random(1).nextBytes(300_000)
+        val opened = AtomicLong()
+        plugin.sendFile(source("once.bin") {
+            if (opened.getAndIncrement() > 0) throw java.io.FileNotFoundException("already read")
+            bytes.inputStream()
+        })
+
+        waitUntil { plugin.history.value.isNotEmpty() && !plugin.isBusy }
+
+        assertArrayEquals(bytes, transport.sent()["once.bin"])
+        assertNothingLeftBehind()
+    }
+
+    @Test
+    fun aSourceThatChangesBetweenReadsIsNotSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        val original = ByteArray(200_000)
+        val changes = listOf(ByteArray(200_000) { 1 }, ByteArray(150_000), ByteArray(250_000), ByteArray(0))
+        changes.forEachIndexed { index, changed ->
+            val opened = AtomicLong()
+            plugin.sendFile(source("changed-$index.bin") {
+                (if (opened.getAndIncrement() == 0L) original else changed).inputStream()
+            })
+        }
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+
+        assertEquals(listOf("4 files not sent"), notifications())
+        assertTrue(plugin.history.value.isEmpty())
+        assertTrue(transport.sent().isEmpty())
+        assertEquals(4, transport.aborted.size)
+        assertNothingLeftBehind()
+    }
+
+    @Test
+    fun aSenderWaitingForRoomStopsWhenItsStreamFails() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.room = CompletableDeferred()
+        plugin.sendFile(source("stuck.bin", ByteArray(500_000)))
+        waitUntil { transport.waiting.get() == 1L }
+        assertTrue(plugin.isBusy)
+
+        transport.sendError = "MsQuic stream send failed"
+        transport.room!!.complete(Unit)
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertEquals(1, transport.aborted.size)
+        assertNothingLeftBehind()
+    }
+
+    private fun source(name: String, bytes: ByteArray): Uri = source(name) { bytes.inputStream() }
+
+    private fun source(name: String, open: () -> InputStream): Uri = Uri.parse("content://test/$name").also {
+        shadowOf(context.contentResolver).registerInputStreamSupplier(it, open)
     }
 
     private fun routeLikeNetworkPlugin() {
@@ -222,6 +297,20 @@ private class FakeTransport : QuicTransport {
 
     /** The PC's answer to each file it's offered, if any. */
     @Volatile var decision: Boolean? = null
+
+    /** When set, file data waits for it. */
+    @Volatile var room: CompletableDeferred<Unit>? = null
+    @Volatile var sendError: String? = null
+    val waiting = AtomicLong()
+    val aborted = ConcurrentLinkedQueue<Long>()
+
+    private val names = ConcurrentHashMap<ByteString, String>()
+    private val streams = ConcurrentHashMap<Long, String>()
+    private val content = ConcurrentHashMap<Long, ByteArrayOutputStream>()
+    private val finished = ConcurrentHashMap.newKeySet<Long>()
+
+    /** Files sent to the PC in full. */
+    fun sent(): Map<String, ByteArray> = finished.associate { streams.getValue(it) to content.getValue(it).toByteArray() }
 
     fun control(envelope: ControlEnvelope.Builder, preface: ByteArray = byteArrayOf()) {
         val out = ByteArrayOutputStream().apply { write(preface) }
@@ -260,12 +349,33 @@ private class FakeTransport : QuicTransport {
     override fun connect(request: QuicConnectRequest) = Unit
     override fun openBidirectionalStream(): Long = nextStream.getAndAdd(4)
     override fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean) {
-        val accepted = decision ?: return
-        if (streamId != CONTROL_STREAM) return
+        if (streamId != CONTROL_STREAM) {
+            // The first write is the stream's header.
+            val file = content[streamId] ?: return Unit.also { content[streamId] = ByteArrayOutputStream() }
+            sendError?.let { error(it) }
+            file.write(bytes)
+            if (finish) finished += streamId
+            return
+        }
+        // The handshake starts with a preface.
+        if (bytes.first() == 'A'.code.toByte()) return
         val sent = ControlEnvelope.parseDelimitedFrom(bytes.inputStream()).capabilityRecord
+        if (sent.typeUrl == FilesProtocol.CONTENT_START_TYPE_URL) {
+            val start = FilesProtocol.decodeContentStart(sent.payload.toByteArray())
+            streams[start.quicStreamId] = names.getValue(ByteString.copyFrom(start.transferId))
+        }
         if (sent.typeUrl != FilesProtocol.OFFER_TYPE_URL) return
         val offer = FilesProtocol.decodeOffer(sent.payload.toByteArray())
+        names[ByteString.copyFrom(offer.transferId)] = offer.filename
+        val accepted = decision ?: return
         record(FilesProtocol.DECISION_TYPE_URL, FilesProtocol.encodeDecision(offer.transferId, accepted))
+    }
+    override suspend fun awaitSendRoom(streamId: Long) {
+        waiting.incrementAndGet()
+        room?.await()
+    }
+    override fun abortStream(streamId: Long) {
+        aborted += streamId
     }
     override fun sendDatagram(bytes: ByteArray) = Unit
     override fun close() = Unit
