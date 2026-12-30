@@ -72,7 +72,7 @@ class NotificationPlugin(
         logListenerState("start-before-callback")
 
         // Register callback for local notifications from NotificationListenerService
-        AnchorNotificationListener.onNotificationPostedCallback = cb@{ pkg, appName, title, body, iconBase64 ->
+        AnchorNotificationListener.onNotificationPostedCallback = cb@{ pkg, appName, title, body, iconPng ->
             if (!prefs.getBoolean("notif_send_enabled", true)) {
                 Log.d(TAG, "Foghorn: send disabled, dropping notification from $appName")
                 return@cb
@@ -86,12 +86,6 @@ class NotificationPlugin(
             val sdk = sdkCapability
             if (sdk != null) {
                 val postedAt = System.currentTimeMillis()
-                val iconBytes = if (!iconBase64.isNullOrBlank()) {
-                    runCatching { android.util.Base64.decode(iconBase64, android.util.Base64.DEFAULT) }
-                        .getOrDefault(ByteArray(0))
-                } else {
-                    ByteArray(0)
-                }
                 val posted = NotificationsProtocol.encodePosted(
                     notificationId = "android:${pkg}:${postedAt}",
                     applicationId = pkg,
@@ -99,7 +93,7 @@ class NotificationPlugin(
                     title = title,
                     body = body,
                     postedAtUnixMs = postedAt,
-                    appIconPng = iconBytes,
+                    appIconPng = iconPng ?: ByteArray(0),
                 )
                 sdkScope?.launch(Dispatchers.IO) {
                     runCatching {
@@ -115,7 +109,11 @@ class NotificationPlugin(
                 }
                 return@cb
             }
-            val iconField = if (iconBase64 != null) ""","icon_base64":"$iconBase64"""" else ""
+            val iconField = if (iconPng != null) {
+                ""","icon_base64":"${android.util.Base64.encodeToString(iconPng, android.util.Base64.NO_WRAP)}""""
+            } else {
+                ""
+            }
             val json = """{"plugin_id":"foghorn","type":"notification","source":"android","app_package":"$pkg","app_name":"${appName.replace("\"", "\\\"")}","title":"${title.replace("\"", "\\\"")}","body":"${body.replace("\"", "\\\"")}","timestamp":${System.currentTimeMillis() / 1000}$iconField}"""
             broker.send(
                 AnchorEvent(

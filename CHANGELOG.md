@@ -19,6 +19,7 @@ the PC too.
 
 - Sending many files to the phone at once no longer loses some of them. If a file can't
   be received, the phone tells you.
+- Phone notifications that arrive together all pop up on the PC, not just the newest one.
 - Scrolling from the phone works in apps that ignored it.
 - The picture keeps its shape instead of stretching to fill the phone.
 - Taps land on the screen being streamed when the PC has more than one.
@@ -42,6 +43,8 @@ the PC too.
   checking for news all the time.
 - The phone reconnects in about half a second after Anchor restarts on the PC,
   instead of ten.
+- The phone prepares each app's icon once instead of for every notification. Icons that were
+  too big to send now show up on the PC.
 
 ## 2.3.0 — 2026-12-29
 
