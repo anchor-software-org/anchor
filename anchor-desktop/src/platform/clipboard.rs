@@ -20,7 +20,8 @@ use anchor_wl_clipboard::{ClipboardEvent, ClipboardWatcherBuilder, ClipboardWrit
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle as TokioHandle;
 
-const DEBOUNCE: Duration = Duration::from_millis(120);
+/// How long the clipboard must stay the same after a burst of changes.
+const SETTLE: Duration = Duration::from_millis(120);
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 
 static FILE_OFFER: RwLock<Option<std::sync::Arc<tempfile::NamedTempFile>>> = RwLock::new(None);
@@ -121,6 +122,39 @@ enum PendingLocal {
     Png(Vec<u8>),
 }
 
+/// Some apps set the clipboard several times for one copy. The first is sent at once
+/// and then only the last, once the clipboard has settled.
+struct Burst<T> {
+    last: Option<T>,
+    deadline: Option<Instant>,
+}
+
+impl<T> Default for Burst<T> {
+    fn default() -> Self {
+        Self { last: None, deadline: None }
+    }
+}
+
+impl<T> Burst<T> {
+    /// Returns what to send now, if this is the first change.
+    fn changed(&mut self, content: T, now: Instant) -> Option<T> {
+        let first = self.deadline.is_none_or(|deadline| now >= deadline);
+        self.deadline = Some(now + SETTLE);
+        if first {
+            self.last = None;
+            return Some(content);
+        }
+        self.last = Some(content);
+        None
+    }
+
+    /// Ends the burst. Returns what to send now, if there was more than one change.
+    fn settle(&mut self) -> Option<T> {
+        self.deadline = None;
+        self.last.take()
+    }
+}
+
 /// Spawn both directions of the native clipboard bridge:
 /// 1. Remote peer -> local `anchor_wl_clipboard::ClipboardWriter` (text + `image/png`)
 /// 2. Local `anchor_wl_clipboard::ClipboardWatcher` -> `core.clipboard.on_local_copy` / `publish_local_png`
@@ -197,35 +231,31 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
 
             let mut last_forwarded_text: Option<String> = None;
             let mut last_forwarded_png_hash: Option<[u8; 32]> = None;
-            let mut pending: Option<PendingLocal> = None;
-            let mut deadline: Option<Instant> = None;
+            let mut burst = Burst::default();
+            let mut forward = |local| match local {
+                PendingLocal::Text(text) => {
+                    forward_if_changed(&core, &rt, &mut last_forwarded_text, text);
+                }
+                PendingLocal::Png(png) => {
+                    forward_png_if_changed(&core, &rt, &mut last_forwarded_png_hash, png);
+                }
+            };
 
             loop {
-                let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-                let event = match timeout {
-                    Some(dur) if dur.is_zero() => {
-                        match pending.take() {
-                            Some(PendingLocal::Text(text)) => {
-                                forward_if_changed(&core, &rt, &mut last_forwarded_text, text);
+                let event = match burst.deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        match watcher.rx.recv_timeout(left) {
+                            Ok(ev) => ev,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if let Some(last) = burst.settle() {
+                                    forward(last);
+                                }
+                                continue;
                             }
-                            Some(PendingLocal::Png(png)) => {
-                                forward_png_if_changed(
-                                    &core,
-                                    &rt,
-                                    &mut last_forwarded_png_hash,
-                                    png,
-                                );
-                            }
-                            None => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
-                        deadline = None;
-                        continue;
                     }
-                    Some(dur) => match watcher.rx.recv_timeout(dur) {
-                        Ok(ev) => ev,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    },
                     None => match watcher.rx.recv() {
                         Ok(ev) => ev,
                         Err(_) => break,
@@ -251,14 +281,14 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                             if let Ok(mut guard) = last_local_png_cache().write() {
                                 *guard = None;
                             }
-                            pending = Some(PendingLocal::Text(text));
-                            deadline = Some(Instant::now() + DEBOUNCE);
+                            if let Some(first) = burst.changed(PendingLocal::Text(text), Instant::now()) {
+                                forward(first);
+                            }
                         }
                         MimeType::ImagePng => {
                             *FILE_OFFER.write().unwrap() = None;
                             if content.data.len() > sdk_clipboard::MAX_PNG_BYTES && content.data.starts_with(&sdk_clipboard::PNG_MAGIC) {
-                                pending = None;
-                                deadline = None;
+                                burst = Burst::default();
                                 *last_local_cache().write().unwrap() = None;
                                 *last_local_png_cache().write().unwrap() = None;
                                 let staged = tempfile::Builder::new().prefix("clipboard-").suffix(".png").tempfile()
@@ -285,15 +315,15 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                             if let Ok(mut guard) = last_local_cache().write() {
                                 *guard = None;
                             }
-                            pending = Some(PendingLocal::Png(content.data));
-                            deadline = Some(Instant::now() + DEBOUNCE);
+                            if let Some(first) = burst.changed(PendingLocal::Png(content.data), Instant::now()) {
+                                forward(first);
+                            }
                         }
                         MimeType::Custom(_) => {}
                     },
                     ClipboardEvent::Cleared => {
                         *FILE_OFFER.write().unwrap() = None;
-                        pending = None;
-                        deadline = None;
+                        burst = Burst::default();
                         if let Ok(mut guard) = last_local_cache().write() {
                             *guard = None;
                         }
@@ -396,4 +426,49 @@ fn forward_png_if_changed(
             ));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// Feeds in copies, given as the pause before each, as the watcher thread does.
+    /// Returns what was sent, and how long after it was copied.
+    fn sent(pauses: &[u64]) -> Vec<(usize, Duration)> {
+        let mut now = Instant::now();
+        let (mut burst, mut copied, mut sent) = (Burst::default(), Vec::new(), Vec::new());
+        for (n, pause) in pauses.iter().enumerate() {
+            let next = now + Duration::from_millis(*pause);
+            if let Some(deadline) = burst.deadline.filter(|deadline| *deadline <= next) {
+                sent.extend(burst.settle().map(|n: usize| (n, deadline - copied[n])));
+            }
+            now = next;
+            copied.push(now);
+            sent.extend(burst.changed(n, now).map(|n| (n, Duration::ZERO)));
+        }
+        sent.extend(burst.settle().map(|n| (n, SETTLE)));
+        sent
+    }
+
+    #[test]
+    fn a_single_copy_is_sent_at_once() {
+        assert_eq!(sent(&[0, 500, 121]), [0, 1, 2].map(|n| (n, Duration::ZERO)));
+    }
+
+    #[test]
+    fn a_burst_sends_its_first_and_last_copy() {
+        assert_eq!(sent(&[0, 10, 10, 10]), [(0, Duration::ZERO), (3, SETTLE)]);
+    }
+
+    proptest! {
+        #[test]
+        fn the_last_copy_is_always_sent(pauses in prop::collection::vec(0u64..300, 1..30)) {
+            let sent = sent(&pauses);
+            prop_assert_eq!(sent.last().unwrap().0, pauses.len() - 1);
+            prop_assert!(sent.windows(2).all(|pair| pair[0].0 < pair[1].0), "in order, once each");
+            prop_assert!(sent.iter().all(|(_, wait)| *wait <= SETTLE));
+        }
+    }
 }
