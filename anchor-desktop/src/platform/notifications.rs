@@ -9,7 +9,7 @@
 
 use std::{collections::HashMap, fs, thread};
 
-use anchor_core::AnchorCore;
+use anchor_core::{AnchorCore, NotificationItem};
 use anchor_sdk::PeerConnectionState;
 use tokio::runtime::Handle as TokioHandle;
 use zbus::zvariant::OwnedValue;
@@ -66,6 +66,18 @@ pub fn parse_notify_message(msg: &zbus::Message) -> Option<ParsedDesktopNotifica
     filter_desktop_notification(app_name, summary, body)
 }
 
+/// Notifications newer than `last_seen_id`, oldest first. `list` is newest first.
+/// Several can arrive before the watcher wakes up, so the newest one isn't enough.
+fn arrived_since(list: &[NotificationItem], last_seen_id: u64) -> Vec<NotificationItem> {
+    let mut items: Vec<_> = list
+        .iter()
+        .filter(|item| item.id > last_seen_id)
+        .cloned()
+        .collect();
+    items.reverse();
+    items
+}
+
 pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     // 1. Phone -> Desktop (`notify-rust`, tagged appname("Anchor") so monitor skips it).
     {
@@ -75,10 +87,8 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
         rt.spawn(async move {
             let mut last_seen_id = 0u64;
             while notif_rx.changed().await.is_ok() {
-                let latest = notif_rx.borrow().first().cloned();
-                if let Some(item) = latest
-                    && item.id > last_seen_id
-                {
+                let items = arrived_since(&notif_rx.borrow_and_update(), last_seen_id);
+                for item in items {
                     last_seen_id = item.id;
                     let summary = if item.app_name.is_empty() {
                         item.title.clone()
@@ -182,6 +192,40 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn list(ids: &[u64]) -> Vec<NotificationItem> {
+        ids.iter()
+            .map(|&id| NotificationItem {
+                id,
+                source_peer: anchor_sdk::PeerId([1; 32]),
+                app_id: "app".into(),
+                app_name: "App".into(),
+                title: format!("n{id}"),
+                body: String::new(),
+                timestamp_ms: 0,
+                app_icon_png: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn arrived_ids(newest_first: &[u64], last_seen_id: u64) -> Vec<u64> {
+        arrived_since(&list(newest_first), last_seen_id)
+            .iter()
+            .map(|item| item.id)
+            .collect()
+    }
+
+    #[test]
+    fn every_notification_that_arrived_together_is_shown_in_order() {
+        assert_eq!(arrived_ids(&[5, 4, 3, 2, 1], 2), [3, 4, 5]);
+    }
+
+    #[test]
+    fn dismissing_or_clearing_shows_nothing_again() {
+        assert!(arrived_ids(&[5, 3, 1], 5).is_empty());
+        assert!(arrived_ids(&[], 5).is_empty());
+        assert_eq!(arrived_ids(&[6], 5), [6]);
+    }
 
     #[test]
     fn filter_desktop_notification_skips_anchor_and_empty() {
