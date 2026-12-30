@@ -44,6 +44,11 @@ pub enum Request {
         #[command(subcommand)]
         action: Option<SettingsAction>,
     },
+    /// List themes, or show or change one
+    Theme {
+        #[command(subcommand)]
+        action: Option<ThemeAction>,
+    },
     /// Show the window
     Show,
     /// Hide the window
@@ -70,6 +75,28 @@ pub enum SettingsAction {
     Set { name: String, value: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Subcommand, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeAction {
+    /// Print a theme as JSON, which can be saved and imported
+    Get {
+        /// The active theme if left out
+        id: Option<String>,
+    },
+    /// Use a theme
+    Apply { id: String },
+    /// Add a theme from a JSON file, or replace the one with the same ID
+    Import { file: PathBuf },
+    /// Change a color of the active theme. A built-in theme is copied first
+    Set {
+        color: String,
+        /// Such as #88C0D0
+        value: String,
+    },
+    /// Delete a theme you added
+    Delete { id: String },
+}
+
 impl Request {
     /// The access a command needs. Every command must be listed here.
     pub fn access(&self) -> CliAccess {
@@ -79,6 +106,7 @@ impl Request {
             | Self::Send { .. }
             | Self::Media { .. }
             | Self::Settings { .. }
+            | Self::Theme { .. }
             | Self::Show
             | Self::Hide
             | Self::Quit => CliAccess::Basic,
@@ -110,7 +138,17 @@ mod tests {
                 }),
             })
         );
-        for bad in ["anchor settings set encode_fps", "anchor send", "anchor media louder", "anchor nope"] {
+        assert_eq!(parse("anchor theme").unwrap(), Some(Request::Theme { action: None }));
+        assert_eq!(
+            parse("anchor theme set accent #88C0D0").unwrap(),
+            Some(Request::Theme {
+                action: Some(ThemeAction::Set {
+                    color: "accent".into(),
+                    value: "#88C0D0".into(),
+                }),
+            })
+        );
+        for bad in ["anchor theme set accent", "anchor settings set encode_fps", "anchor send", "anchor media louder", "anchor nope"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

@@ -10,9 +10,12 @@ use serde_json::{Value, json};
 
 use super::{
     Request,
-    request::{MediaAction, SettingsAction},
+    request::{MediaAction, SettingsAction, ThemeAction},
 };
-use crate::platform::AppCommand;
+use crate::{
+    platform::AppCommand,
+    ui::theme::{self, MAX_THEME_JSON_BYTES, ThemeConfig, ThemeStore},
+};
 
 /// Settings that give programs more access, so only the window changes them.
 pub(super) const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
@@ -55,6 +58,14 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
             Ok(Reply::done(None))
         }
         Request::Settings { action } => settings(core, action),
+        Request::Theme { action } => {
+            let changes = !matches!(action, None | Some(ThemeAction::Get { .. }));
+            let (text, data) = theme::with_store(|store| themes(store, action))?;
+            if changes {
+                theme::publish(core, &tokio::runtime::Handle::current());
+            }
+            Ok(Reply { text, data, then: None })
+        }
         Request::Show => Ok(Reply::done(Some(AppCommand::Show))),
         Request::Hide => Ok(Reply::done(Some(AppCommand::Hide))),
         Request::Quit => Ok(Reply::done(Some(AppCommand::Quit))),
@@ -138,6 +149,59 @@ fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, 
         }
     };
     Ok(Reply { text, data, then: None })
+}
+
+fn themes(store: &mut ThemeStore, action: Option<ThemeAction>) -> Result<(String, Value), String> {
+    let theme = match action {
+        None => {
+            let list = store.list();
+            let active = |theme: &ThemeConfig| theme.id == store.active_id();
+            let width = list.iter().map(|t| t.id.len()).max().unwrap_or_default();
+            let lines: Vec<String> = list
+                .iter()
+                .map(|t| format!("{} {:width$}  {}", if active(t) { "*" } else { " " }, t.id, t.name))
+                .collect();
+            let data = list
+                .iter()
+                .map(|t| json!({ "id": t.id, "name": t.name, "active": active(t) }))
+                .collect();
+            return Ok((lines.join("\n"), data));
+        }
+        Some(ThemeAction::Get { id }) => {
+            let id = id.unwrap_or_else(|| store.active_id().into());
+            let theme = store.get(&id).ok_or_else(|| format!("theme '{id}' not found"))?;
+            let text = theme.to_json_pretty().map_err(|e| e.to_string())?;
+            return Ok((text, json!(theme)));
+        }
+        Some(ThemeAction::Apply { id }) => store.apply(&id),
+        Some(ThemeAction::Import { file }) => {
+            let failed = |e| format!("{}: {e}", file.display());
+            let size = std::fs::metadata(&file).map_err(|e| failed(e.to_string()))?.len();
+            if size > MAX_THEME_JSON_BYTES as u64 {
+                return Err(failed("too large for a theme".into()));
+            }
+            let raw = std::fs::read_to_string(&file).map_err(|e| failed(e.to_string()))?;
+            store.import_json(&raw)
+        }
+        Some(ThemeAction::Set { color, value }) => {
+            let mut theme = store.editable_theme();
+            let mut colors = json!(theme.colors);
+            let known = colors.as_object_mut().expect("colors are an object");
+            if !known.contains_key(&color) {
+                let names: Vec<&str> = known.keys().map(String::as_str).collect();
+                return Err(format!("No color \"{color}\". Choose from: {}", names.join(", ")));
+            }
+            known.insert(color, json!(value));
+            theme.colors = serde_json::from_value(colors).map_err(|e| e.to_string())?;
+            store.upsert(theme).and_then(|saved| store.apply(&saved.id))
+        }
+        Some(ThemeAction::Delete { id }) => {
+            store.delete(&id).map_err(|e| e.to_string())?;
+            return Ok((format!("Deleted {id}"), json!({ "active": store.active_id() })));
+        }
+    };
+    let theme = theme.map_err(|e| e.to_string())?;
+    Ok((format!("{} ({})", theme.name, theme.id), json!(theme)))
 }
 
 async fn send(
@@ -363,6 +427,58 @@ mod tests {
             find_media_device(&peers[2..], &HashMap::new(), None).unwrap_err(),
             "No device is connected"
         );
+    }
+
+    #[test]
+    fn themes_can_be_listed_edited_shared_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ThemeStore::load_from_dir(dir.path().into());
+        let mut store = open();
+        let mut run = |action| themes(&mut store, action);
+        let set = |color: &str, value: &str| {
+            Some(ThemeAction::Set { color: color.into(), value: value.into() })
+        };
+
+        assert!(run(None).unwrap().0.starts_with("* anchor-nord "));
+        let (_, built_in) = run(Some(ThemeAction::Get { id: None })).unwrap();
+
+        // Changing a built-in theme makes a copy and uses it; more changes stay in the copy.
+        run(set("accent", "#112233")).unwrap();
+        let (exported, copy) = run(Some(ThemeAction::Get { id: None })).unwrap();
+        run(set("bg", "#000000")).unwrap();
+        assert_eq!(copy["id"], "anchor-nord-custom");
+        assert_eq!(copy["colors"]["accent"], "#112233");
+        assert_eq!(copy["colors"]["bg"], built_in["colors"]["bg"]);
+        assert_eq!(run(None).unwrap().1.as_array().unwrap().len(), 6);
+        let nord = Some(ThemeAction::Get { id: Some("anchor-nord".into()) });
+        assert_eq!(run(nord).unwrap().1, built_in);
+
+        // Going back to the built-in theme and changing it again keeps the first copy.
+        let first = run(Some(ThemeAction::Get { id: None })).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord".into() })).unwrap();
+        assert_eq!(run(set("accent", "#445566")).unwrap().1["id"], "anchor-nord-custom2");
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), first);
+
+        // Mistakes change nothing.
+        let before = run(Some(ThemeAction::Get { id: None })).unwrap();
+        assert!(run(set("acent", "#112233")).unwrap_err().contains("accent_hover"));
+        assert!(run(set("accent", "blue")).is_err());
+        assert!(run(Some(ThemeAction::Apply { id: "nope".into() })).is_err());
+        assert!(run(Some(ThemeAction::Delete { id: "anchor-nord".into() })).is_err());
+        let missing = dir.path().join("missing.json");
+        assert!(run(Some(ThemeAction::Import { file: missing })).is_err());
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), before);
+
+        // What `get` prints can be imported.
+        run(Some(ThemeAction::Delete { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap().1, built_in);
+        let file = dir.path().join("shared.json");
+        std::fs::write(&file, exported).unwrap();
+        run(Some(ThemeAction::Import { file })).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        let restarted = themes(&mut open(), Some(ThemeAction::Get { id: None })).unwrap();
+        assert_eq!(restarted.1, copy);
     }
 
     #[test]

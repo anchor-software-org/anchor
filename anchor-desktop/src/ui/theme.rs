@@ -585,6 +585,24 @@ impl ThemeStore {
         out
     }
 
+    /// The active theme if it can be edited, or an unsaved copy if it's built in.
+    pub fn editable_theme(&self) -> ThemeConfig {
+        let theme = self.active_theme();
+        if !is_builtin_id(&theme.id) {
+            return theme;
+        }
+        let mut copy = theme.clone();
+        for n in 1.. {
+            let number = if n == 1 { String::new() } else { format!("{n}") };
+            copy.id = format!("{}-custom{number}", theme.id);
+            copy.name = format!("{} Custom {number}", theme.name).trim().into();
+            if !self.themes.contains_key(&copy.id) {
+                break;
+            }
+        }
+        copy
+    }
+
     pub fn upsert(&mut self, config: ThemeConfig) -> Result<ThemeConfig, ThemeError> {
         let normalized = config.validate_and_normalize()?;
         let json = normalized.to_json_pretty()?;
@@ -659,6 +677,24 @@ impl ThemeStore {
         }
         changed
     }
+}
+
+/// Reads or changes the themes, then redraws with the active one.
+pub fn with_store<T>(f: impl FnOnce(&mut ThemeStore) -> Result<T, String>) -> Result<T, String> {
+    let mut store = global_store().write().map_err(|_| "theme store lock poisoned")?;
+    let result = f(&mut store);
+    set_active_palette(&store.active_theme());
+    result
+}
+
+/// Tells the window and connected phones that the themes changed.
+pub fn publish(core: &anchor_core::AnchorCore, rt: &tokio::runtime::Handle) {
+    let (entries, active_id) = synced_catalog_snapshot();
+    core.themes.set_local_catalog(entries, active_id);
+    let themes = core.themes.clone();
+    rt.spawn(async move {
+        let _ = themes.push_catalog_to_all().await;
+    });
 }
 
 /// Initialize the global desktop theme store from `~/.config/anchor/v2` and

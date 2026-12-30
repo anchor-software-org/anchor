@@ -177,17 +177,6 @@ impl ThemesPanel {
         self.status_message = Some((format!("Loaded '{}' into theme maker", cfg.name), false));
     }
 
-    fn push_catalog_update(&self, push_to_peers: bool) {
-        let (entries, active_id) = theme::synced_catalog_snapshot();
-        self.core.themes.set_local_catalog(entries, active_id);
-        if push_to_peers {
-            let themes = self.core.themes.clone();
-            self.rt.spawn(async move {
-                let _ = themes.push_catalog_to_all().await;
-            });
-        }
-    }
-
     fn draft_field_mut(&mut self, field: DraftField) -> Option<(&mut TextFieldState, TextFieldOpts)> {
         let name_opts = TextFieldOpts {
             max_chars: Some(64),
@@ -242,7 +231,7 @@ impl ThemesPanel {
                     self.core
                         .system
                         .push_log(format!("saved and applied theme '{}'", applied.id));
-                    self.push_catalog_update(true);
+                    theme::publish(&self.core, &self.rt);
                 }
                 Err(err) => {
                     self.status_message = Some((err.to_string(), true));
@@ -319,7 +308,7 @@ impl ThemesPanel {
                             .core
                             .system
                             .push_log(format!("imported theme '{}'", imported.id));
-                        panel.push_catalog_update(true);
+                        theme::publish(&panel.core, &panel.rt);
                     }
                     Err(msg) => {
                         panel.status_message = Some((msg, true));
@@ -691,7 +680,7 @@ impl Render for ThemesPanel {
                                                                     ),
                                                                     false,
                                                                 ));
-                                                                this.push_catalog_update(true);
+                                                                theme::publish(&this.core, &this.rt);
                                                             }
                                                             Err(e) => {
                                                                 this.status_message =
@@ -745,7 +734,7 @@ impl Render for ThemesPanel {
                                                                     ),
                                                                     false,
                                                                 ));
-                                                                this.push_catalog_update(true);
+                                                                theme::publish(&this.core, &this.rt);
                                                             }
                                                             Err(e) => {
                                                                 this.status_message =

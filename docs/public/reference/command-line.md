@@ -13,6 +13,12 @@ This is off by default. Turn on **Command line** in Anchor's **Settings**. Any p
 | `anchor settings` | Lists the settings and their values |
 | `anchor settings get <name>` | Shows one setting |
 | `anchor settings set <name> <value>` | Changes one setting |
+| `anchor theme` | Lists the themes and marks the active one |
+| `anchor theme apply <id>` | Uses a theme |
+| `anchor theme set <color> <value>` | Changes a color of the active theme |
+| `anchor theme get [id]` | Prints a theme as JSON |
+| `anchor theme import <file>` | Adds a theme from a JSON file |
+| `anchor theme delete <id>` | Deletes a theme you added |
 | `anchor show`, `anchor hide` | Shows or hides the window |
 | `anchor quit` | Quits Anchor |
 
@@ -31,6 +37,14 @@ anchor settings set encode_fps 30
 ```
 
 Changes are saved and apply the same way as in the window; some only affect new streams. If a value isn't allowed, the error says what is. **Command line** and **Community extensions** can only be changed in the window.
+
+## Themes
+
+```sh
+anchor theme set accent "#88C0D0"
+```
+
+Built-in themes can't be changed, so `set` copies the active one first and switches to the copy. Quote the color, as `#` starts a comment in most shells. `anchor theme get` lists the names of the colors, and its output can be saved to a file and imported on another computer. Connected phones get the changes too.
 
 ## Scripts
 

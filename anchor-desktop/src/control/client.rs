@@ -7,7 +7,7 @@ use std::{
 
 use serde_json::json;
 
-use super::{Request, handler::Reply};
+use super::{Request, handler::Reply, request::ThemeAction};
 
 /// Run `request` in the Anchor listening at `socket` and print the result.
 pub fn run(socket: &Path, request: Request, json: bool) -> ExitCode {
@@ -33,10 +33,13 @@ pub fn run(socket: &Path, request: Request, json: bool) -> ExitCode {
 
 pub(super) fn ask(socket: &Path, mut request: Request) -> Result<Reply, String> {
     // Anchor runs in another folder, so relative paths must be resolved here.
-    if let Request::Send { files, .. } = &mut request {
-        for file in files {
-            *file = std::path::absolute(&*file).map_err(|e| e.to_string())?;
-        }
+    let files = match &mut request {
+        Request::Send { files, .. } => files.as_mut_slice(),
+        Request::Theme { action: Some(ThemeAction::Import { file }) } => std::slice::from_mut(file),
+        _ => &mut [],
+    };
+    for file in files {
+        *file = std::path::absolute(&*file).map_err(|e| e.to_string())?;
     }
     let line = serde_json::to_string(&request).map_err(|e| e.to_string())?;
     let stream = UnixStream::connect(socket).map_err(|e| match e.kind() {
