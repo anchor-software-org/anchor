@@ -256,9 +256,11 @@ impl AnchorCore {
         let display = DisplayHandle::spawn(peers.clone(), output_backend);
         let input = InputHandle::spawn(peers.clone());
         let clipboard = ClipboardHandle::spawn(peers.clone());
+        let system = SystemHandle::new(environment);
         let files = FilesHandle::spawn_with_clipboard(
             peers.clone(),
             shared_folder,
+            system.clone(),
             Some(clipboard.clone()),
         );
         let camera = CameraHandle::new();
@@ -269,7 +271,6 @@ impl AnchorCore {
         let commands = CommandsHandle::spawn(peers.clone());
         let themes = ThemesHandle::spawn(peers.clone());
         let bluetooth = BluetoothHandle::start(peers.clone(), bluetooth_backend);
-        let system = SystemHandle::new(environment);
         let (extensions, community) = match extensions_paths {
             Some((dir, enabled_path)) => {
                 let extensions = ExtensionsHandle::spawn(

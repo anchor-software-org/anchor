@@ -171,6 +171,8 @@ pub struct DesktopSettings {
     pub window_controls: WindowControlsMode,
     pub community_extensions: bool,
     pub cli_access: CliAccess,
+    /// Largest file this PC accepts, in GiB.
+    pub max_receive_gib: u32,
 }
 
 impl Default for DesktopSettings {
@@ -188,6 +190,7 @@ impl Default for DesktopSettings {
             window_controls: WindowControlsMode::Auto,
             community_extensions: false,
             cli_access: CliAccess::Off,
+            max_receive_gib: 5,
         }
     }
 }
@@ -234,7 +237,14 @@ impl DesktopSettings {
         if !matches!(self.rate_control.as_str(), "VBR" | "CBR") {
             return Err("rate_control must be VBR or CBR".into());
         }
+        if !(1..=1024).contains(&self.max_receive_gib) {
+            return Err("max_receive_gib must be from 1 to 1024".into());
+        }
         Ok(())
+    }
+
+    pub fn max_receive_bytes(&self) -> u64 {
+        u64::from(self.max_receive_gib) << 30
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {

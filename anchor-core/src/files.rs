@@ -2,7 +2,7 @@
 //! `anchor/2` QUIC with `.anchor-incoming-*` staging and SHA-256 verification.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -15,10 +15,13 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::types::{IdGen, OperationId, OperationState};
+use crate::{
+    services::system::{EnvironmentCapabilities, SystemHandle},
+    types::{IdGen, OperationId, OperationState},
+};
 
-/// Max file size accepted on a single in-band stream in this build (256 MiB).
-const MAX_STREAM_FILE_BYTES: usize = 256 * 1024 * 1024;
+/// Free space a received file must leave on the disk.
+const DISK_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
 /// Chunk size used for streaming file I/O and QUIC send/recv loops (64 KiB).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Chunk size used for reading a file that's being sent.
@@ -84,6 +87,12 @@ enum Cmd {
         expected_sha256: [u8; 32],
         reply: oneshot::Sender<Result<(OperationId, PathBuf), FileError>>,
     },
+    StreamOpened {
+        peer: PeerId,
+        quic_stream_id: u64,
+        /// Dropped when no more data is wanted.
+        reading: oneshot::Sender<()>,
+    },
     StreamChunk {
         peer: PeerId,
         quic_stream_id: u64,
@@ -123,12 +132,14 @@ pub struct FilesHandle {
 
 impl FilesHandle {
     pub fn spawn(peers: PeersHandle, shared_folder: PathBuf) -> Self {
-        Self::spawn_with_clipboard(peers, shared_folder, None)
+        let system = SystemHandle::new(EnvironmentCapabilities::default());
+        Self::spawn_with_clipboard(peers, shared_folder, system, None)
     }
 
     pub(crate) fn spawn_with_clipboard(
         peers: PeersHandle,
         shared_folder: PathBuf,
+        system: SystemHandle,
         clipboard: Option<crate::ClipboardHandle>,
     ) -> Self {
         let initial = FilesState {
@@ -172,7 +183,7 @@ impl FilesHandle {
 
         let self_tx = cmd_tx.clone();
         tokio::spawn(run_files_actor(
-            peers, initial, cmd_rx, self_tx, state_tx, clipboard,
+            peers, initial, cmd_rx, self_tx, state_tx, system, clipboard,
         ));
         Self { cmd_tx, state_rx }
     }
@@ -238,86 +249,167 @@ impl FilesHandle {
 struct PendingFileOffer {
     op_id: OperationId,
     file_name: String,
+    size: u64,
     expected_sha256: [u8; 32],
 }
 
+/// Data arriving on one stream, which can start before its offer does.
 struct InboundStreamSink {
     staging_path: PathBuf,
     file: Option<std::fs::File>,
     hasher: Sha256,
     bytes_received: u64,
+    /// The offered size once known. Until then, the most any file may have.
+    max_bytes: u64,
+    offered: bool,
     last_emitted_bytes: u64,
     last_emitted_at: Instant,
     finished: bool,
     final_sha256: Option<[u8; 32]>,
     failed: Option<String>,
+    /// Dropping this stops the stream.
+    reading: Option<oneshot::Sender<()>>,
 }
 
 impl InboundStreamSink {
-    fn create(shared_folder: &Path, ids: &IdGen) -> Self {
-        let _ = std::fs::create_dir_all(shared_folder);
-        let staging_path = shared_folder.join(format!(".anchor-part-{}", ids.next()));
-        let (file, failed) = match std::fs::File::create(&staging_path) {
-            Ok(f) => (Some(f), None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+    fn new(shared_folder: &Path, ids: &IdGen, limit: u64, reading: oneshot::Sender<()>) -> Self {
         Self {
-            staging_path,
-            file,
+            staging_path: shared_folder.join(format!(".anchor-part-{}", ids.next())),
+            file: None,
             hasher: Sha256::new(),
             bytes_received: 0,
+            max_bytes: limit,
+            offered: false,
             last_emitted_bytes: 0,
             last_emitted_at: Instant::now(),
             finished: false,
             final_sha256: None,
-            failed,
+            failed: None,
+            reading: Some(reading),
         }
     }
 
+    fn file(&mut self) -> std::io::Result<&mut std::fs::File> {
+        if self.file.is_none() {
+            if let Some(folder) = self.staging_path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            self.file = Some(std::fs::File::create(&self.staging_path)?);
+        }
+        Ok(self.file.as_mut().expect("just opened"))
+    }
+
+    fn set_offered_size(&mut self, size: u64) {
+        self.max_bytes = size;
+        self.offered = true;
+        self.check_size(self.bytes_received);
+    }
+
+    fn check_size(&mut self, bytes: u64) -> bool {
+        if bytes <= self.max_bytes {
+            return true;
+        }
+        self.fail(if self.offered {
+            "more data arrived than the sender said".into()
+        } else {
+            format!("larger than the {} limit", size_text(self.max_bytes))
+        });
+        false
+    }
+
     fn write_chunk(&mut self, chunk: &[u8]) {
-        if self.failed.is_some() || self.finished {
+        if self.finished || !self.check_size(self.bytes_received + chunk.len() as u64) {
             return;
         }
-        if let Some(file) = self.file.as_mut() {
-            if let Err(e) = file.write_all(chunk) {
-                self.failed = Some(format!("failed writing staged file: {e}"));
-                self.file = None;
-                return;
-            }
-            self.hasher.update(chunk);
-            self.bytes_received += chunk.len() as u64;
+        if let Err(e) = self.file().and_then(|file| file.write_all(chunk)) {
+            self.fail(format!("couldn't save it: {e}"));
+            return;
         }
+        self.hasher.update(chunk);
+        self.bytes_received += chunk.len() as u64;
     }
 
     fn finish(&mut self) {
         if self.finished {
             return;
         }
-        if let Some(mut file) = self.file.take()
-            && let Err(e) = file.flush()
-            && self.failed.is_none()
-        {
-            self.failed = Some(format!("failed flushing staged file: {e}"));
+        // An empty file has no chunks to create it.
+        if let Err(e) = self.file().and_then(|file| file.flush()) {
+            self.fail(format!("couldn't save it: {e}"));
+            return;
         }
-        if self.failed.is_none() {
-            let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
-            self.final_sha256 = Some(digest);
-        }
-        self.finished = true;
-    }
-
-    fn fail(&mut self, reason: String) {
         self.file = None;
-        if self.failed.is_none() {
-            self.failed = Some(reason);
-        }
+        self.final_sha256 = Some(std::mem::take(&mut self.hasher).finalize().into());
         self.finished = true;
     }
 
-    fn cleanup(&mut self) {
+    /// Stops the stream and removes what was saved of it.
+    fn fail(&mut self, reason: String) {
+        self.failed.get_or_insert(reason);
+        self.finished = true;
+        self.reading = None;
+        self.remove_file();
+    }
+
+    fn remove_file(&mut self) {
         self.file = None;
         let _ = std::fs::remove_file(&self.staging_path);
     }
+}
+
+impl Drop for InboundStreamSink {
+    fn drop(&mut self) {
+        self.remove_file();
+    }
+}
+
+/// Rounded up, so a file just over a limit doesn't look equal to it.
+fn size_text(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= 1024 * MIB {
+        format!("{} GiB", (bytes as f64 / (1024 * MIB) as f64 * 10.0).ceil() / 10.0)
+    } else {
+        format!("{} MiB", bytes.div_ceil(MIB))
+    }
+}
+
+/// Why a file of `size` bytes can't be received, if it can't. `on_disk` of them
+/// are saved already, and other transfers still need `promised` bytes.
+fn refusal(size: u64, limit: u64, on_disk: u64, promised: u64, free: Option<u64>) -> Option<String> {
+    if size > limit {
+        return Some(format!(
+            "it's {}, over the {} limit in Settings",
+            size_text(size),
+            size_text(limit)
+        ));
+    }
+    let needed = size.saturating_sub(on_disk);
+    let free = free?.saturating_sub(promised).saturating_sub(DISK_RESERVE_BYTES);
+    (needed > free).then(|| {
+        format!("not enough disk space: it needs {}, {} is free", size_text(needed), size_text(free))
+    })
+}
+
+/// Free space on the disk holding `folder`, if the system can tell.
+#[cfg(unix)]
+fn free_space(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `folder` ends in NUL, and `disk` is only read once it's filled in.
+    let disk = unsafe {
+        if libc::statvfs(folder.as_ptr(), disk.as_mut_ptr()) != 0 {
+            return None;
+        }
+        disk.assume_init()
+    };
+    // Some network folders report a size of 0.
+    (disk.f_blocks > 0).then(|| (disk.f_bavail as u64).saturating_mul(disk.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_space(_folder: &Path) -> Option<u64> {
+    None
 }
 
 fn update_transfer_progress(
@@ -359,11 +451,7 @@ fn try_finalize_inbound_transfer(
     stream_to_transfer.remove(&(peer, quic_stream_id));
     transfer_to_stream.remove(&(peer, *transfer_id));
 
-    // Ensure the staging file handle is closed before renaming or removing.
-    sink.file = None;
-
     if let Some(reason) = sink.failed.take() {
-        sink.cleanup();
         if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
             rec.bytes_done = sink.bytes_received;
             rec.state = OperationState::Failed { reason };
@@ -374,7 +462,6 @@ fn try_finalize_inbound_transfer(
 
     let hash_matches = sink.final_sha256 == Some(offer.expected_sha256);
     if !hash_matches {
-        sink.cleanup();
         if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
             rec.bytes_done = sink.bytes_received;
             rec.state = OperationState::Failed {
@@ -396,15 +483,12 @@ fn try_finalize_inbound_transfer(
                 rec.state = OperationState::Completed;
             }
             Err(e) => {
-                sink.cleanup();
                 rec.final_path = None;
                 rec.state = OperationState::Failed {
                     reason: e.to_string(),
                 };
             }
         }
-    } else if rename_res.is_err() {
-        sink.cleanup();
     }
     let _ = state_tx.send(state.clone());
 }
@@ -415,6 +499,7 @@ async fn run_files_actor(
     mut cmd_rx: mpsc::Receiver<Cmd>,
     self_tx: mpsc::Sender<Cmd>,
     state_tx: watch::Sender<FilesState>,
+    system: SystemHandle,
     clipboard: Option<crate::ClipboardHandle>,
 ) {
     let ids = IdGen::new();
@@ -423,6 +508,8 @@ async fn run_files_actor(
     let mut inbound_streams: HashMap<(PeerId, u64), InboundStreamSink> = HashMap::new();
     let mut stream_to_transfer: HashMap<(PeerId, u64), [u8; 16]> = HashMap::new();
     let mut transfer_to_stream: HashMap<(PeerId, [u8; 16]), u64> = HashMap::new();
+    let mut refused: HashSet<(PeerId, [u8; 16])> = HashSet::new();
+    let mut refused_streams: HashSet<(PeerId, u64)> = HashSet::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -463,14 +550,9 @@ async fn run_files_actor(
                         true
                     }
                 });
-                inbound_streams.retain(|(p, _), sink| {
-                    if *p == peer {
-                        sink.cleanup();
-                        false
-                    } else {
-                        true
-                    }
-                });
+                inbound_streams.retain(|(p, _), _| *p != peer);
+                refused.retain(|(p, _)| *p != peer);
+                refused_streams.retain(|(p, _)| *p != peer);
                 stream_to_transfer.retain(|(p, _), _| *p != peer);
                 transfer_to_stream.retain(|(p, _), _| *p != peer);
                 for rec in &mut state.transfers {
@@ -490,20 +572,50 @@ async fn run_files_actor(
                     let _ = state_tx.send(state.clone());
                 }
             }
+            Cmd::StreamOpened {
+                peer,
+                quic_stream_id,
+                reading,
+            } => {
+                if refused_streams.remove(&(peer, quic_stream_id)) {
+                    continue;
+                }
+                let limit = system.state().settings.max_receive_bytes();
+                let mut sink = InboundStreamSink::new(&state.shared_folder, &ids, limit, reading);
+                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id))
+                    && let Some(offer) = pending_offers.get(&(peer, *tid))
+                {
+                    sink.set_offered_size(offer.size);
+                }
+                inbound_streams.insert((peer, quic_stream_id), sink);
+            }
             Cmd::StreamChunk {
                 peer,
                 quic_stream_id,
                 chunk,
             } => {
-                let sink = inbound_streams
-                    .entry((peer, quic_stream_id))
-                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                // A stream that was stopped can still have data on the way.
+                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                    continue;
+                };
                 sink.write_chunk(&chunk);
 
                 if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied()
                     && let Some(offer) = pending_offers.get(&(peer, tid))
                 {
-                    if sink.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    if sink.finished {
+                        try_finalize_inbound_transfer(
+                            peer,
+                            &tid,
+                            quic_stream_id,
+                            &mut pending_offers,
+                            &mut inbound_streams,
+                            &mut stream_to_transfer,
+                            &mut transfer_to_stream,
+                            &mut state,
+                            &state_tx,
+                        );
+                    } else if sink.last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL {
                         let op_id = offer.op_id;
                         let done = sink.bytes_received;
                         sink.last_emitted_bytes = done;
@@ -516,9 +628,9 @@ async fn run_files_actor(
                 peer,
                 quic_stream_id,
             } => {
-                let sink = inbound_streams
-                    .entry((peer, quic_stream_id))
-                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                    continue;
+                };
                 sink.finish();
                 if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
                     try_finalize_inbound_transfer(
@@ -539,9 +651,9 @@ async fn run_files_actor(
                 quic_stream_id,
                 reason,
             } => {
-                let sink = inbound_streams
-                    .entry((peer, quic_stream_id))
-                    .or_insert_with(|| InboundStreamSink::create(&state.shared_folder, &ids));
+                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                    continue;
+                };
                 sink.fail(reason);
                 if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
                     try_finalize_inbound_transfer(
@@ -598,6 +710,7 @@ async fn run_files_actor(
                     open_outbound.insert((peer, generation), capability_session_id);
                     if let Ok(offer) = files::decode_offer(&payload) {
                         let safe_name = sanitize_file_name(&offer.filename);
+                        let mut accepted = false;
                         let valid = offer.transfer_id.len() == 16
                             && offer.sha256.len() == 32
                             && safe_name.is_some();
@@ -608,11 +721,26 @@ async fn run_files_actor(
                             sha.copy_from_slice(&offer.sha256);
 
                             let op_id = OperationId(ids.next());
-                            let already_received = transfer_to_stream
-                                .get(&(peer, tid))
-                                .and_then(|sid| inbound_streams.get(&(peer, *sid)))
-                                .map(|s| s.bytes_received)
-                                .unwrap_or(0);
+                            let received = |key: &(PeerId, [u8; 16])| {
+                                transfer_to_stream
+                                    .get(key)
+                                    .and_then(|sid| inbound_streams.get(&(key.0, *sid)))
+                                    .map_or(0, |s| s.bytes_received)
+                            };
+                            let already_received = received(&(peer, tid));
+                            let promised = pending_offers
+                                .iter()
+                                .map(|(key, offer)| offer.size.saturating_sub(received(key)))
+                                .fold(0, u64::saturating_add);
+                            let _ = std::fs::create_dir_all(&state.shared_folder);
+                            let reason = refusal(
+                                offer.byte_length,
+                                system.state().settings.max_receive_bytes(),
+                                already_received,
+                                promised,
+                                free_space(&state.shared_folder),
+                            );
+                            accepted = reason.is_none();
 
                             state.transfers.insert(
                                 0,
@@ -624,31 +752,52 @@ async fn run_files_actor(
                                     size_bytes: offer.byte_length,
                                     bytes_done: already_received,
                                     final_path: None,
-                                    state: OperationState::Accepted,
+                                    state: match &reason {
+                                        None => OperationState::Accepted,
+                                        Some(reason) => OperationState::Failed {
+                                            reason: reason.clone(),
+                                        },
+                                    },
                                 },
                             );
                             let _ = state_tx.send(state.clone());
 
-                            pending_offers.insert(
-                                (peer, tid),
-                                PendingFileOffer {
-                                    op_id,
-                                    file_name: safe_name,
-                                    expected_sha256: sha,
-                                },
-                            );
-                            if let Some(sid) = transfer_to_stream.get(&(peer, tid)).copied() {
-                                try_finalize_inbound_transfer(
-                                    peer,
-                                    &tid,
-                                    sid,
-                                    &mut pending_offers,
-                                    &mut inbound_streams,
-                                    &mut stream_to_transfer,
-                                    &mut transfer_to_stream,
-                                    &mut state,
-                                    &state_tx,
+                            if let Some(reason) = reason {
+                                system.push_log(format!("files: refused {safe_name}: {reason}"));
+                                if let Some(sid) = transfer_to_stream.remove(&(peer, tid)) {
+                                    stream_to_transfer.remove(&(peer, sid));
+                                    if inbound_streams.remove(&(peer, sid)).is_none() {
+                                        refused_streams.insert((peer, sid));
+                                    }
+                                } else {
+                                    refused.insert((peer, tid));
+                                }
+                            } else {
+                                pending_offers.insert(
+                                    (peer, tid),
+                                    PendingFileOffer {
+                                        op_id,
+                                        file_name: safe_name,
+                                        size: offer.byte_length,
+                                        expected_sha256: sha,
+                                    },
                                 );
+                                if let Some(sid) = transfer_to_stream.get(&(peer, tid)).copied() {
+                                    if let Some(sink) = inbound_streams.get_mut(&(peer, sid)) {
+                                        sink.set_offered_size(offer.byte_length);
+                                    }
+                                    try_finalize_inbound_transfer(
+                                        peer,
+                                        &tid,
+                                        sid,
+                                        &mut pending_offers,
+                                        &mut inbound_streams,
+                                        &mut stream_to_transfer,
+                                        &mut transfer_to_stream,
+                                        &mut state,
+                                        &state_tx,
+                                    );
+                                }
                             }
                         }
                         if let Ok(Some((cur_gen, session))) =
@@ -657,7 +806,7 @@ async fn run_files_actor(
                         {
                             let decision = files::encode_decision(files::FileDecision {
                                 transfer_id: offer.transfer_id,
-                                accepted: valid,
+                                accepted,
                                 ..Default::default()
                             });
                             let _ = session
@@ -678,14 +827,21 @@ async fn run_files_actor(
                     {
                         let mut tid = [0u8; 16];
                         tid.copy_from_slice(&start.transfer_id);
+                        if refused.remove(&(peer, tid)) {
+                            let stream = (peer, start.quic_stream_id);
+                            if inbound_streams.remove(&stream).is_none() {
+                                refused_streams.insert(stream);
+                            }
+                            continue;
+                        }
                         stream_to_transfer.insert((peer, start.quic_stream_id), tid);
                         transfer_to_stream.insert((peer, tid), start.quic_stream_id);
 
                         if let Some(offer) = pending_offers.get(&(peer, tid))
                             && let Some(sink) =
                                 inbound_streams.get_mut(&(peer, start.quic_stream_id))
-                            && sink.bytes_received > 0
                         {
+                            sink.set_offered_size(offer.size);
                             let op_id = offer.op_id;
                             let done = sink.bytes_received;
                             sink.last_emitted_bytes = done;
@@ -1159,23 +1315,25 @@ fn spawn_inbound_stream_accepter(
             let quic_stream_id = accepted.stream.stream_id();
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
+                let (reading, mut stopped) = oneshot::channel();
+                let opened = Cmd::StreamOpened {
+                    peer,
+                    quic_stream_id,
+                    reading,
+                };
+                if tx.send(opened).await.is_err() {
+                    return;
+                }
                 let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-                let mut total_read = 0usize;
                 loop {
-                    match accepted.stream.recv.read(&mut buf).await {
+                    let read = tokio::select! {
+                        // Leaving drops the stream, which tells the sender to stop.
+                        _ = &mut stopped => return,
+                        read = accepted.stream.recv.read(&mut buf) => read,
+                    };
+                    match read {
                         Ok(Some(0)) => continue,
                         Ok(Some(n)) => {
-                            total_read = total_read.saturating_add(n);
-                            if total_read > MAX_STREAM_FILE_BYTES {
-                                let _ = tx
-                                    .send(Cmd::StreamFailed {
-                                        peer,
-                                        quic_stream_id,
-                                        reason: "file exceeds maximum stream size".into(),
-                                    })
-                                    .await;
-                                return;
-                            }
                             if tx
                                 .send(Cmd::StreamChunk {
                                     peer,
@@ -1220,4 +1378,82 @@ fn sanitize_file_name(name: &str) -> Option<String> {
         return None;
     }
     Some(base.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn files_over_the_limit_are_refused() {
+        let check = |size| refusal(size, 5 * GIB, 0, 0, Some(100 * GIB));
+        assert_eq!(check(0), None);
+        assert_eq!(check(5 * GIB), None);
+        assert!(check(5 * GIB + 1).unwrap().contains("5.1 GiB, over the 5 GiB limit"));
+        assert!(check(u64::MAX).is_some());
+    }
+
+    #[test]
+    fn files_that_do_not_fit_on_the_disk_are_refused() {
+        let check = |size, on_disk, promised, free| refusal(size, 1024 * GIB, on_disk, promised, free);
+        let free = Some(6 * GIB + DISK_RESERVE_BYTES);
+        assert_eq!(check(6 * GIB, 0, 0, free), None);
+        assert!(check(6 * GIB + 1, 0, 0, free).unwrap().contains("not enough disk space"));
+        // Other transfers still need some of it.
+        assert_eq!(check(4 * GIB, 0, 2 * GIB, free), None);
+        assert!(check(4 * GIB, 0, 2 * GIB + 1, free).is_some());
+        assert!(check(1, 0, u64::MAX, free).is_some());
+        // Part of it is saved already.
+        assert_eq!(check(8 * GIB, 2 * GIB, 0, free), None);
+        assert_eq!(check(6 * GIB, 0, 0, None), None, "unknown free space");
+        assert!(check(1, 0, 0, Some(0)).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_is_read_from_the_disk() {
+        assert!(free_space(&std::env::temp_dir()).is_some());
+        assert_eq!(free_space(Path::new("/no/such/folder")), None);
+    }
+
+    fn sink(folder: &Path, limit: u64) -> (InboundStreamSink, oneshot::Receiver<()>) {
+        let (reading, stopped) = oneshot::channel();
+        (InboundStreamSink::new(folder, &IdGen::new(), limit, reading), stopped)
+    }
+
+    #[test]
+    fn a_stream_stops_when_it_has_too_much_data() {
+        use oneshot::error::TryRecvError::{Closed, Empty};
+        let dir = tempfile::tempdir().unwrap();
+        let files = || std::fs::read_dir(dir.path()).unwrap().count();
+        for offered in [true, false] {
+            let (mut sink, mut stopped) = sink(dir.path(), if offered { 100 } else { 10 });
+            sink.write_chunk(&[1; 6]);
+            if offered {
+                sink.set_offered_size(10);
+            }
+            sink.write_chunk(&[1; 4]);
+            assert!(!sink.finished, "exactly full is fine");
+            assert_eq!((files(), stopped.try_recv()), (1, Err(Empty)));
+            sink.write_chunk(&[1]);
+            let reason = sink.failed.clone().unwrap();
+            assert!(reason.contains(if offered { "sender said" } else { "limit" }), "{reason}");
+            assert_eq!((files(), stopped.try_recv()), (0, Err(Closed)));
+            sink.write_chunk(&[1]);
+            sink.finish();
+            assert_eq!((files(), sink.final_sha256), (0, None));
+        }
+    }
+
+    #[test]
+    fn an_unfinished_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut sink, _stopped) = sink(dir.path(), 10);
+        sink.write_chunk(&[1; 6]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(sink);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }

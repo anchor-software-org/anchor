@@ -19,6 +19,9 @@ the PC too.
 
 - Sending many files to the phone at once no longer loses some of them. If a file can't
   be received, the phone tells you.
+- The PC receives files larger than 256 MB, up to 5 GiB. The limit can be changed in Settings.
+- Files that are too large, or don't fit on the PC's disk, are refused before they're sent,
+  and both devices say so.
 - Phone notifications that arrive together all pop up on the PC, not just the newest one.
 - Scrolling from the phone works in apps that ignored it.
 - The picture keeps its shape instead of stretching to fill the phone.

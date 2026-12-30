@@ -592,6 +592,134 @@ async fn files_of_any_size_arrive_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_that_break_their_offer_or_the_limit_are_stopped() {
+    const GIB: u64 = 1 << 30;
+    let pc = Node::start(0x84, "PC", v2::DeviceKind::Desktop, vec![files::advertisement()]);
+    let phone = Node::start(0x85, "Phone", v2::DeviceKind::Phone, vec![files::advertisement()]);
+    pc.pair_with(&phone).await;
+    phone.pair_with(&pc).await;
+    phone.core.peers.connect(pc.id).await.unwrap();
+    wait_connected(&pc.core.peers, phone.id).await;
+    pc.core.system.update_settings(|s| s.max_receive_gib = 1);
+
+    let (_, session) = phone
+        .core
+        .peers
+        .session_for(pc.id, anchor_sdk::LinkPreference::Fastest)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = phone.core.peers.subscribe();
+    let (_, cap) = session
+        .request_capability_open("io.anchor.node", files::CAPABILITY_NAME, files::CAPABILITY_MAJOR)
+        .await
+        .unwrap();
+    let mut record = async |wanted: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(anchor_sdk::PeerEvent::SessionEvent { event, .. }) = events.recv().await {
+                    match event {
+                        anchor_sdk::SessionEvent::CapabilityOpened { .. } if wanted.is_empty() => {
+                            return Vec::new();
+                        }
+                        anchor_sdk::SessionEvent::CapabilityRecord { type_url, payload, .. }
+                            if type_url == wanted =>
+                        {
+                            return payload;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the PC answers")
+    };
+    record("").await;
+
+    let folder = pc.core.files.state().shared_folder;
+    let data = vec![7u8; 300_000];
+    let cases = [
+        ("over", GIB + 1, "over the 1 GiB limit"),
+        ("longer", 200_000, "more data arrived"),
+        ("fits", 300_000, ""),
+    ];
+    let mut transfer = 0u8;
+    for (name, offered, problem) in cases {
+        for data_first in [false, true] {
+            transfer += 1;
+            let name = format!("{name}-{data_first}.bin");
+            let id = vec![transfer; 16];
+            let offer = files::encode_offer(files::FileOffer {
+                transfer_id: id.clone(),
+                filename: name.clone(),
+                mime_type: String::new(),
+                byte_length: offered,
+                sha256: Sha256::digest(&data).to_vec(),
+            });
+            if !data_first {
+                session.send_record(cap, files::OFFER_TYPE_URL, offer.clone()).await.unwrap();
+            }
+            let mut stream = session.open_stream(cap, files::CONTENT_STREAM_TYPE_URL).await.unwrap();
+            let start = files::encode_content_start(files::FileContentStart {
+                transfer_id: id,
+                quic_stream_id: stream.stream_id(),
+            });
+            if data_first {
+                stream.send.write_all(&data).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                session.send_record(cap, files::OFFER_TYPE_URL, offer).await.unwrap();
+            }
+            session.send_record(cap, files::CONTENT_START_TYPE_URL, start).await.unwrap();
+            let decision = files::decode_decision(&record(files::DECISION_TYPE_URL).await).unwrap();
+            assert_eq!(decision.accepted, offered <= GIB, "{name}");
+
+            if problem.is_empty() {
+                if !data_first {
+                    stream.send.write_all(&data).await.unwrap();
+                }
+                stream.send.finish().unwrap();
+            } else {
+                // The PC stops the stream, so sending can't go on for ever.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while stream.send.write_all(&data).await.is_ok() {}
+                })
+                .await
+                .expect("the PC stops reading");
+            }
+
+            let mut rx = pc.core.files.watch();
+            let state = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found = rx.borrow_and_update().transfers.iter().find(|t| t.file_name == name).cloned();
+                    match found.map(|t| t.state) {
+                        Some(s @ (OperationState::Completed | OperationState::Failed { .. })) => return s,
+                        _ => rx.changed().await.unwrap(),
+                    }
+                }
+            })
+            .await
+            .expect("the transfer ends");
+            match state {
+                OperationState::Failed { reason } if !problem.is_empty() => {
+                    assert!(reason.contains(problem), "{name}: {reason}");
+                }
+                state => assert!(problem.is_empty() && state == OperationState::Completed, "{name}: {state:?}"),
+            }
+        }
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["fits-false.bin", "fits-true.bin"], "no partial files stay");
+
+    phone.core.shutdown().await;
+    pc.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notifications_and_media_round_trip_over_real_quic() {
     let laptop = Node::start(
         0x90,
