@@ -104,7 +104,8 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
         working-directory: .
-        run: bash scripts/ci/appimage.sh
+        # Release tags get the fastest binary. Other builds stay quick.
+        run: bash scripts/ci/appimage.sh ${{ startsWith(github.ref, 'refs/tags/v') && '--perf' || '' }}
 
       - name: Upload AppImage
         uses: actions/upload-artifact@v4

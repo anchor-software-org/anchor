@@ -8,9 +8,10 @@
 #   android  unit tests + debug APK     (verification-artifacts.yml) root env + Android SDK
 #   desktop  release binary             (verification-artifacts.yml) desktop env
 #   appimage AppImage packaging         (appimage.yml)               Ubuntu 22.04 container
+#   appimage-release  the same with the perf profile, as published   Ubuntu 22.04 container
 #
-# `all` runs check, sdk, android, desktop. appimage is opt-in because it is a
-# full release build inside the builder container.
+# `all` runs check, sdk, android, desktop. The appimage jobs are opt-in because
+# they are full builds inside the builder container.
 #
 # The job scripts under scripts/ci/ are the same ones the workflows call, so a
 # green local run means green CI.
@@ -26,7 +27,7 @@ jobs=()
 for arg in "$@"; do
     case "${arg,,}" in
         all) jobs+=(check sdk android desktop) ;;
-        check|sdk|android|desktop|appimage) jobs+=("${arg,,}") ;;
+        check|sdk|android|desktop|appimage|appimage-release) jobs+=("${arg,,}") ;;
         *) die "unknown job: $arg" ;;
     esac
 done
@@ -83,6 +84,8 @@ for job in "${jobs[@]}"; do
             # Env-agnostic: builds inside the Ubuntu 22.04 builder container,
             # which is also what makes it match CI bit-for-bit.
             "$repo_root/scripts/build-appimage-container.sh" ;;
+        appimage-release)
+            "$repo_root/scripts/build-appimage-container.sh" --perf ;;
     esac
 
     case "$job" in
@@ -90,7 +93,7 @@ for job in "${jobs[@]}"; do
             collect "$repo_root"/anchor/app/build/outputs/apk/debug/*.apk ;;
         desktop)
             collect "$repo_root/anchor-desktop/target/release/anchor" ;;
-        appimage)
+        appimage|appimage-release)
             collect "$repo_root"/anchor-desktop/target/appimage/Anchor-*.AppImage ;;
     esac
 done

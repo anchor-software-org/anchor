@@ -90,6 +90,7 @@ Use these commands inside that shell:
 | `dev` | Builds and runs the desktop app. |
 | `check-all` | Runs the SDK, core and desktop tests. |
 | `ci appimage` | Builds the portable AppImage through the Ubuntu 22.04 container builder. |
+| `ci appimage-release` | Builds the same AppImage with the slower, more optimized `perf` profile, as published. |
 
 Run Rust tests and formatting directly when needed:
 
@@ -101,6 +102,10 @@ cargo test
 `ci appimage` uses Docker by default. Set `CONTAINER_ENGINE` to a compatible
 engine if needed. It writes the AppImage under
 `anchor-desktop/target/appimage/`.
+
+It uses the `release` profile, which is quicker to build. `ci appimage-release`
+builds the final image with the `perf` profile, which has full link-time
+optimization. Pushing a `v*` tag does the same on GitHub, with no extra step.
 
 ### How the desktop build is wired
 
@@ -138,11 +143,12 @@ on `PATH`).
 | `android` | Android APK (`verification-artifacts.yml`) | root devenv + Android SDK |
 | `desktop` | Desktop binary (`verification-artifacts.yml`) | `anchor-desktop` devenv |
 | `appimage` | Build AppImage (`appimage.yml`) | Ubuntu 22.04 builder container |
+| `appimage-release` | Build AppImage on a `v*` tag (`appimage.yml`) | Ubuntu 22.04 builder container |
 
 Notes:
 
-- `all` runs `check sdk android desktop`; `appimage` is opt-in because it does
-  a full release build in the container.
+- `all` runs `check sdk android desktop`; the `appimage` jobs are opt-in because
+  they do a full build in the container.
 - `check` links the pinned prebuilt FFmpeg like PR CI. `VENDOR_FFMPEG=1 ci
   check` builds FFmpeg from source instead (release parity).
 - `android` builds MsQuic for the packaged ABIs when missing

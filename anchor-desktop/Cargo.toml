@@ -68,3 +68,9 @@ debug = false
 overflow-checks = false
 lto = "thin"
 opt-level = 3
+
+# Slowest to build, fastest to run: cargo build --profile perf --bin anchor
+[profile.perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
