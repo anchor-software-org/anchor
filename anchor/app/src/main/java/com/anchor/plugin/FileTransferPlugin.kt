@@ -32,7 +32,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
@@ -564,6 +563,7 @@ class FileTransferPlugin(
         connection.decisions[FileTransferProtocol.toHex(id)] = decision
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
+        var unfinished: AnchorStream? = null
         try {
             resolver.openInputStream(uri)?.use { input -> temp.outputStream().use { out ->
                 val buf = ByteArray(FileTransferProtocol.CHUNK_SIZE)
@@ -573,7 +573,7 @@ class FileTransferPlugin(
             Log.i(TAG, "SDK file offer name=$name bytes=$total")
             sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), total, hash))
             Log.i(TAG, "SDK opening file stream")
-            val stream = withTimeout(15_000) { sdk.openStream(FilesProtocol.CONTENT_STREAM_TYPE_URL) }
+            val stream = sdk.openFileStream(FilesProtocol.CONTENT_STREAM_TYPE_URL).also { unfinished = it }
             Log.i(TAG, "SDK file stream opened id=${stream.streamId}")
             sdk.sendRecord(FilesProtocol.CONTENT_START_TYPE_URL, FilesProtocol.encodeContentStart(id, stream.streamId))
             temp.inputStream().buffered().use { input ->
@@ -583,11 +583,12 @@ class FileTransferPlugin(
                     if (decision.isCompleted && !decision.await()) throw IOException("the PC refused it")
                     val next = ByteArray(FileTransferProtocol.CHUNK_SIZE)
                     val nextCount = input.read(next)
-                    stream.send(current.copyOf(count), finish = nextCount < 0)
+                    stream.sendWhenRoom(current.copyOf(count), finish = nextCount < 0)
                     if (nextCount < 0) break
                     current = next; count = nextCount
                 }
             }
+            unfinished = null
             sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, hash))
             if (withTimeoutOrNull(DECISION_WAIT_MS) { decision.await() } == false) {
                 throw IOException("the PC refused it")
@@ -602,6 +603,7 @@ class FileTransferPlugin(
             Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
             reportUnsent(name, refusedByPc)
         } finally {
+            unfinished?.abort()
             connection.decisions.remove(FileTransferProtocol.toHex(id))
             temp.delete()
         }

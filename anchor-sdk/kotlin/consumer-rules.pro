@@ -9,6 +9,7 @@
 # Only native code calls these.
 -keepclassmembers class org.anchor.sdk.MsQuicTransport, org.anchor.sdk.MsQuicListener {
     void onNativeEvents();
+    void onSendRoom();
 }
 
 # Protobuf Lite resolves fields by name when it builds a message schema.
