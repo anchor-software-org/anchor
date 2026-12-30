@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * anchor-desktop `platform/discovery.rs`). Replies are trusted by source address;
  * the certificate is still verified during pairing.
  */
-class WiredDiscovery(private val scope: CoroutineScope) {
+class WiredDiscovery(private val scope: CoroutineScope, private val pluggedIn: () -> Boolean) {
 
     companion object {
         private const val TAG = "anchor.wired"
@@ -42,6 +42,8 @@ class WiredDiscovery(private val scope: CoroutineScope) {
         internal val PROBE_REQUEST = "ANCHOR_PROBE_V1".toByteArray(Charsets.UTF_8)
         internal const val PROBE_RESPONSE_PREFIX = "ANCHOR_HERE_V1\n"
         private const val PROBE_INTERVAL_MS = 2_000L
+        /** Plugging a cable in calls [probeSoon], so this is only for cables that give no power. */
+        private const val UNPLUGGED_INTERVAL_MS = 30_000L
         private const val REPLY_WINDOW_MS = 700L
         private const val DEVICE_EXPIRY_MS = 9_000L
         private const val REPLY_BUFFER_BYTES = 8 * 1024
@@ -78,7 +80,8 @@ class WiredDiscovery(private val scope: CoroutineScope) {
                     pruneStale()
                     _devices.value = seen.values.map { it.first }
                 }
-                withTimeoutOrNull(PROBE_INTERVAL_MS) { probeNow.receive() }
+                val wait = if (interfaces.isEmpty() && !pluggedIn()) UNPLUGGED_INTERVAL_MS else PROBE_INTERVAL_MS
+                withTimeoutOrNull(wait) { probeNow.receive() }
             }
         }
     }

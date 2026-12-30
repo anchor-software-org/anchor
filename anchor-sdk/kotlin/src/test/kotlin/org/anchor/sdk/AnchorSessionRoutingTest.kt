@@ -19,6 +19,7 @@ import org.anchor.sdk.v2.PairingApprove
 import org.anchor.sdk.v2.PeerDisplayInfo
 import org.anchor.sdk.v2.Ping
 import org.anchor.sdk.v2.ProtocolVersion
+import org.anchor.sdk.v2.SessionClose
 import org.anchor.sdk.v2.SessionHello
 import org.anchor.sdk.v2.SessionReady
 import org.junit.Assert.assertArrayEquals
@@ -156,6 +157,23 @@ class AnchorSessionRoutingTest {
             delay(50)
             assertEquals(AnchorSessionEvent.Ping(9), session.nextEvent())
             assertEquals(AnchorSessionEvent.SessionClosed(3), session.nextEvent())
+        }
+    }
+
+    @Test
+    fun nothingWaitsForAnAnswerAfterThePeerSaysItIsClosing() = runBlocking {
+        val transport = ScriptedTransport().apply { answers = false }
+        val session = connectSession(transport)
+        suspend fun open() = expectSessionFailure {
+            session.openCapability(ClipboardProtocol.ENDPOINT_ID, ClipboardProtocol.CAPABILITY_NAME, 1)
+        }
+        withTimeout(2_000) {
+            val waiting = async(start = CoroutineStart.UNDISPATCHED) { open() }
+            val close = ControlEnvelope.newBuilder().setSessionClose(SessionClose.newBuilder().setReasonValue(1)).build()
+            transport.enqueue(QuicEvent.StreamData(1, ControlFraming.encode(close, false), false))
+            waiting.await()
+            open()
+            assertEquals(AnchorSessionEvent.SessionClosed(1), session.nextEvent())
         }
     }
 
@@ -601,6 +619,7 @@ class AnchorSessionRoutingTest {
         val sentDatagrams = mutableListOf<ByteArray>()
         val sentEnvelopes = mutableListOf<ControlEnvelope>()
         var connectCalls = 0
+        @Volatile var answers = true
 
         fun enqueue(event: QuicEvent) {
             synchronized(incoming) { incoming.addLast(event) }
@@ -620,6 +639,7 @@ class AnchorSessionRoutingTest {
             while (true) {
                 val envelope = sentControl.next() ?: return
                 sentEnvelopes += envelope
+                if (!answers) continue
                 if (envelope.bodyCase == ControlEnvelope.BodyCase.CAPABILITY_OPEN) {
                     enqueue(
                         QuicEvent.StreamData(

@@ -295,21 +295,6 @@ class MediaPlugin(
             }
         }
 
-        // Tick the local position while playing so the UI's progress bar moves
-        // every second. MediaController.Callback only fires on metadata / state
-        // changes, so without this the timer would freeze between events. The
-        // per-tick reclassify is cheap (a few field reads); the wire send is
-        // still gated by the position-bucket fingerprint.
-        localTickJob = scope.launch {
-            while (true) {
-                delay(1_000L)
-                val ctrl = mediaController ?: continue
-                if (ctrl.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                    onLocalUpdate()
-                }
-            }
-        }
-
         // Startup grace: if we don't hear from the desktop within
         // STARTUP_GRACE_MS, treat it as idle and proceed. Prevents an
         // indefinitely silent STARTUP state if a phone connects but the
@@ -496,7 +481,29 @@ class MediaPlugin(
      * fire any transition action.
      */
     private fun onLocalUpdate() {
-        synchronized(stateLock) { reclassifyLocked() }
+        synchronized(stateLock) {
+            reclassifyLocked()
+            tickWhilePlayingLocked()
+        }
+    }
+
+    private fun isPlayingLocally() = mediaController?.playbackState?.state == PlaybackState.STATE_PLAYING
+
+    /** Moves the position on every second, as players only report changes. */
+    private fun tickWhilePlayingLocked() {
+        if (localTickJob?.isActive == true || !isPlayingLocally()) return
+        localTickJob = pluginScope?.launch {
+            while (true) {
+                delay(1_000L)
+                synchronized(stateLock) {
+                    if (!isPlayingLocally()) {
+                        localTickJob = null
+                        return@launch
+                    }
+                    reclassifyLocked()
+                }
+            }
+        }
     }
 
     /**
@@ -870,20 +877,22 @@ class MediaPlugin(
         }
     }
 
-    /** Start (or keep) the 1Hz extrapolation tick that advances the desktop
-     *  playback's position locally between anchor messages. The job is idle
-     *  while paused/stopped (cheap — one `continue` per second). */
-    private fun ensureDesktopTick() {
-        if (desktopTickJob?.isActive == true) return
-        val scope = pluginScope ?: return
-        desktopTickJob = scope.launch {
+    /** Moves the desktop's position on every second while it plays. */
+    private fun ensureDesktopTick() = synchronized(stateLock) {
+        if (desktopTickJob?.isActive == true || desktopAnchor?.state?.state != "playing") return
+        desktopTickJob = pluginScope?.launch {
             while (true) {
                 delay(1_000L)
-                val a = desktopAnchor ?: continue
-                if (a.state.state != "playing") continue
-                val elapsed = SystemClock.elapsedRealtime() - a.anchorElapsedRealtime
-                val livePos = (a.state.positionMs + (elapsed * a.speed).toLong()).coerceAtLeast(0)
-                _desktopPlayback.value = a.state.copy(positionMs = livePos)
+                synchronized(stateLock) {
+                    val a = desktopAnchor
+                    if (a?.state?.state != "playing") {
+                        desktopTickJob = null
+                        return@launch
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - a.anchorElapsedRealtime
+                    val livePos = (a.state.positionMs + (elapsed * a.speed).toLong()).coerceAtLeast(0)
+                    _desktopPlayback.value = a.state.copy(positionMs = livePos)
+                }
             }
         }
     }

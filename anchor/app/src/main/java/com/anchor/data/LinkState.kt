@@ -98,6 +98,9 @@ data class LinkState(
 
     val mayAutoConnect get() = mode != AutoConnect.OFF && wanted && !stopped && !takenOver && deviceId == null
 
+    /** Whether another [tick] like this one would change nothing: connected, with nothing to move to. */
+    fun settledAfter(tick: LinkEvent.Tick) = deviceId != null && tick.discovered.isEmpty() && !tick.tethered
+
     fun mayRetry(path: LinkPath) = mayDial(path) && !stopped && !takenOver
 
     fun mayDial(path: LinkPath) = !path.usb || (!usbGone && path.host !in failedUsb)
