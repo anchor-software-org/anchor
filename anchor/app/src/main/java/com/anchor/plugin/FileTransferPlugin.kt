@@ -4,10 +4,14 @@ import androidx.compose.ui.graphics.toArgb
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -40,6 +44,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -61,8 +66,10 @@ private const val STALE_AFTER_MS = 60_000L
 /** Files read from the network at once, and files copied to Downloads at once.
  *  They are separate so slow storage never leaves incoming data in memory. */
 private const val MAX_RECEIVING = 16
-private const val MAX_SAVING = 4
 private const val MAX_SENDING = 16
+
+/** How much of a received file is written at a time. Each write to Downloads is slow, however small. */
+private const val WRITE_BUFFER_SIZE = 512 * 1024
 
 /** How much of a file is read and sent at a time. */
 private const val SEND_CHUNK_SIZE = 64 * 1024
@@ -145,7 +152,6 @@ class FileTransferPlugin(
     private var listenJob: Job? = null
     private val incoming = HashMap<String, Incoming>()
     private val receivingSlots = Semaphore(MAX_RECEIVING)
-    private val savingSlots = Semaphore(MAX_SAVING)
     private val sendingSlots = Semaphore(MAX_SENDING)
 
     private val _history = MutableStateFlow<List<TransferRecord>>(emptyList())
@@ -197,6 +203,7 @@ class FileTransferPlugin(
                 }
             }
         }
+        scope.launch(Dispatchers.IO) { deleteLeftovers() }
         Log.i(TAG, "FileTransferPlugin started")
     }
 
@@ -259,24 +266,25 @@ class FileTransferPlugin(
     private suspend fun receiveSdkFile(connection: Connection, offer: FilesProtocol.Offer, streamId: Long) {
         val name = FileTransferProtocol.sanitize(offer.filename)
         var stream: AnchorStream? = null
-        var temp: File? = null
         try {
             stream = withTimeoutOrNull(STALE_AFTER_MS) { connection.stream(streamId).await() }
                 ?: throw IOException("its data never came")
-            val file = File.createTempFile("anchor-ft-", ".part", context.cacheDir).also { temp = it }
-            val outcome = receivingSlots.withPermit {
-                file.outputStream().use { out ->
+            receivingSlots.withPermit {
+                var size = 0L
+                val uri = saveToDownloads(name) { out ->
                     val assembler = FileTransferProtocol.Assembler(out, 0)
                     do {
                         val chunk = withTimeoutOrNull(STALE_AFTER_MS) { stream.receive() }
                             ?: throw IOException("its data stopped coming")
                         assembler.pushBytes(chunk.bytes)
+                        size += chunk.bytes.size
                     } while (!chunk.finished)
-                    assembler.finish(FileTransferProtocol.toHex(offer.sha256))
+                    val outcome = assembler.finish(FileTransferProtocol.toHex(offer.sha256))
+                    if (outcome != FileTransferProtocol.Outcome.Complete) throw IOException("its checksum is wrong")
                 }
+                recordReceived(name, size, uri)
             }
-            if (outcome != FileTransferProtocol.Outcome.Complete) throw IOException("its checksum is wrong")
-            reportResult(name, saved = savingSlots.withPermit { publish(file, name) })
+            reportResult(name, saved = true)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
@@ -285,7 +293,6 @@ class FileTransferPlugin(
         } finally {
             connection.streams.remove(streamId)
             stream?.discardIncoming()
-            temp?.delete()
         }
     }
 
@@ -421,37 +428,59 @@ class FileTransferPlugin(
     }
 
     private fun publish(temp: File, name: String): Boolean {
-        val uri = runCatching { saveToDownloads(temp, name) }
+        val uri = runCatching { saveToDownloads(name) { out -> temp.inputStream().use { it.copyTo(out) } } }
             .onFailure { Log.e(TAG, "Cannot save \"$name\": ${it.message}") }
             .getOrNull() ?: return false
+        recordReceived(name, temp.length(), uri)
+        return true
+    }
+
+    /** Deletes the hidden, unfinished files of an Anchor that was killed. */
+    private fun deleteLeftovers() {
+        val runningFor = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+        val started = (System.currentTimeMillis() - runningFor) / 1000
+        val unfinished = Bundle().apply {
+            putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_ONLY)
+            putString(
+                ContentResolver.QUERY_ARG_SQL_SELECTION,
+                "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.DATE_ADDED} < ?",
+            )
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(context.packageName, "$started"))
+        }
+        runCatching { context.contentResolver.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI, unfinished) }
+            .onSuccess { if (it > 0) Log.i(TAG, "Deleted $it unfinished files") }
+            .onFailure { Log.w(TAG, "Cannot delete unfinished files: ${it.message}") }
+    }
+
+    private fun recordReceived(name: String, size: Long, uri: Uri) {
         Log.i(TAG, "Saved \"$name\" to Downloads")
         record(
             TransferRecord(
                 name = name,
                 direction = TransferDirection.RECEIVED,
-                sizeBytes = temp.length(),
+                sizeBytes = size,
                 timestamp = System.currentTimeMillis(),
                 uri = uri,
                 mime = guessMime(name),
             )
         )
-        return true
     }
 
-    /** Writes the temp file into shared Downloads. Returns the MediaStore item
-     *  URI (openable via ACTION_VIEW) or null on failure. */
-    private fun saveToDownloads(temp: File, name: String): Uri? {
+    /** Saves what [write] writes in shared Downloads, where it's hidden until it's complete.
+     *  Returns its MediaStore URI, openable via ACTION_VIEW. */
+    private inline fun saveToDownloads(name: String, write: (OutputStream) -> Unit): Uri {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, guessMime(name))
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
-        val item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+        val item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("cannot create it")
         try {
             val out = resolver.openOutputStream(item)
                 ?: throw IllegalStateException("cannot open output stream")
-            out.use { temp.inputStream().use { input -> input.copyTo(it) } }
+            out.buffered(WRITE_BUFFER_SIZE).use { write(it) }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             resolver.update(item, values, null, null)
@@ -586,6 +615,7 @@ class FileTransferPlugin(
                 val stream = sdk.openFileStream(FilesProtocol.CONTENT_STREAM_TYPE_URL).also { unfinished = it }
                 sdk.sendRecord(FilesProtocol.CONTENT_START_TYPE_URL, FilesProtocol.encodeContentStart(id, stream.streamId))
                 sendContent(stream, file, decision)
+                stream.awaitAcknowledged()
                 unfinished = null
             }
             sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, file.sha256))

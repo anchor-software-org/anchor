@@ -39,9 +39,15 @@
 // ACK quickly so the peer's RTT/loss feedback loop tracks LAN conditions
 // instead of MsQuic's 25 ms default delay.
 #define ANCHOR_MAX_ACK_DELAY_MS 5u
-/* How much a file may have waiting to be sent, alone and together with everything else. */
-#define ANCHOR_STREAM_SEND_LIMIT (4u * 1024u * 1024u)
-#define ANCHOR_TOTAL_SEND_LIMIT (16u * 1024u * 1024u)
+/*
+ * How much a file may have on its way, alone and together with everything
+ * else. It counts until the peer confirms it, so too little leaves a busy
+ * Wi-Fi link idle: 4 MiB took up to twice as long as 16 MiB.
+ */
+#define ANCHOR_STREAM_SEND_LIMIT (16u * 1024u * 1024u)
+#define ANCHOR_TOTAL_SEND_LIMIT (32u * 1024u * 1024u)
+/* How much of one stream is handed to Kotlin at a time, when that much is waiting. */
+#define ANCHOR_MAX_JOINED_BYTES (256u * 1024u)
 /* Below MsQuic's default of 0x7FFF, so other streams are sent first. */
 #define ANCHOR_FILE_STREAM_PRIORITY 0x3FFFu
 
@@ -158,6 +164,14 @@ static QUIC_STATUS QUIC_API anchor_stream_callback(HQUIC stream, void *context,
 static JavaVM *anchor_vm;
 static jmethodID anchor_wake_method;
 static jmethodID anchor_send_room_method;
+static jmethodID anchor_stream_sent_method;
+static jclass anchor_list_class;
+static jmethodID anchor_list_constructor;
+static jmethodID anchor_list_add;
+static jclass anchor_stream_data_class;
+static jmethodID anchor_stream_data_constructor;
+static jclass anchor_datagram_class;
+static jmethodID anchor_datagram_constructor;
 static jmethodID anchor_listener_wake_method;
 static pthread_key_t anchor_detach_key;
 
@@ -166,10 +180,31 @@ static void anchor_detach_thread(void *unused) {
     (*anchor_vm)->DetachCurrentThread(anchor_vm);
 }
 
+/* Looks up a class and its constructor once, as every packet needs them. */
+static int anchor_find_method(JNIEnv *env, const char *name, const char *signature,
+    jclass *type, jmethodID *constructor) {
+    jclass found = (*env)->FindClass(env, name);
+    if (found == NULL) return 0;
+    *type = (*env)->NewGlobalRef(env, found);
+    (*env)->DeleteLocalRef(env, found);
+    if (*type == NULL) return 0;
+    *constructor = (*env)->GetMethodID(env, *type, "<init>", signature);
+    return *constructor != NULL;
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     (void)reserved;
     anchor_vm = vm;
     if (pthread_key_create(&anchor_detach_key, anchor_detach_thread) != 0) return JNI_ERR;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK ||
+        !anchor_find_method(env, "java/util/ArrayList", "()V", &anchor_list_class, &anchor_list_constructor) ||
+        !anchor_find_method(env, "org/anchor/sdk/QuicEvent$StreamData", "(J[BZ)V",
+            &anchor_stream_data_class, &anchor_stream_data_constructor) ||
+        !anchor_find_method(env, "org/anchor/sdk/QuicEvent$Datagram", "([B)V",
+            &anchor_datagram_class, &anchor_datagram_constructor)) return JNI_ERR;
+    anchor_list_add = (*env)->GetMethodID(env, anchor_list_class, "add", "(Ljava/lang/Object;)Z");
+    if (anchor_list_add == NULL) return JNI_ERR;
     return JNI_VERSION_1_6;
 }
 
@@ -208,20 +243,35 @@ static void anchor_raise(anchor_connection_t *anchor, unsigned int event) {
     anchor_wake(anchor);
 }
 
-/* Counts bytes that left the queue. Wakes waiting senders when that can have made room. */
+/*
+ * Counts bytes that left the queue, or all of them once the stream has closed.
+ * Wakes waiting senders when that can have made room.
+ */
 static void anchor_sent(anchor_connection_t *anchor, anchor_stream_t *stream, uint64_t bytes, int closed) {
     jobject waker = NULL;
     pthread_mutex_lock(&anchor->lock);
     int was_full = anchor->unsent_bytes >= ANCHOR_TOTAL_SEND_LIMIT;
+    if (closed || bytes > stream->unsent_bytes) bytes = stream->unsent_bytes;
     anchor->unsent_bytes -= bytes;
     stream->unsent_bytes -= bytes;
     if (anchor->sender_waiting && (closed || (anchor->unsent_bytes < ANCHOR_TOTAL_SEND_LIMIT &&
-            (was_full || stream->unsent_bytes <= ANCHOR_STREAM_SEND_LIMIT / 2)))) {
+            (was_full || stream->unsent_bytes <= ANCHOR_STREAM_SEND_LIMIT / 4 * 3)))) {
         anchor->sender_waiting = 0;
         waker = anchor->waker;
     }
     pthread_mutex_unlock(&anchor->lock);
     anchor_call_waker(waker, anchor_send_room_method);
+}
+
+/* Tells Kotlin whether the peer has everything that was sent on a stream. */
+static void anchor_report_sent(anchor_connection_t *anchor, uint64_t stream_id, int all) {
+    pthread_mutex_lock(&anchor->lock);
+    jobject waker = anchor->waker;
+    pthread_mutex_unlock(&anchor->lock);
+    JNIEnv *env = waker != NULL ? anchor_env() : NULL;
+    if (env == NULL) return;
+    (*env)->CallVoidMethod(env, waker, anchor_stream_sent_method, (jlong)stream_id, (jboolean)(all != 0));
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
 static void anchor_unlink_in_flight_locked(anchor_listener_t *listener, anchor_connection_t *conn) {
@@ -545,14 +595,19 @@ static QUIC_STATUS QUIC_API anchor_stream_callback(
             anchor_sent(anchor, stream, length, 0);
         }
         break;
+    case QUIC_STREAM_EVENT_SEND_SHUTDOWN_COMPLETE:
+        anchor_report_sent(anchor, stream->id, event->SEND_SHUTDOWN_COMPLETE.Graceful);
+        break;
     case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
-        anchor->api->StreamClose(stream_handle);
+        anchor_report_sent(anchor, stream->id, 0);
+        // Off the list first: whoever finds it there may use its handle.
         pthread_mutex_lock(&anchor->lock);
         anchor_stream_t **cursor = &anchor->streams;
         while (*cursor != NULL && *cursor != stream) cursor = &(*cursor)->next;
         if (*cursor == stream) *cursor = stream->next;
         pthread_mutex_unlock(&anchor->lock);
-        anchor_sent(anchor, stream, stream->unsent_bytes, 1);
+        anchor->api->StreamClose(stream_handle);
+        anchor_sent(anchor, stream, 0, 1);
         free(stream);
         break;
     default:
@@ -642,6 +697,9 @@ Java_org_anchor_sdk_MsQuicTransport_nativeCreate(
     // to tear down a healthy paired connection.
     settings.IdleTimeoutMs = 120000;
     settings.IsSet.IdleTimeoutMs = TRUE;
+    // Its own buffer reports data as sent while it still waits, which hides it from the send limits.
+    settings.SendBufferingEnabled = FALSE;
+    settings.IsSet.SendBufferingEnabled = TRUE;
     settings.KeepAliveIntervalMs = 10000;
     settings.IsSet.KeepAliveIntervalMs = TRUE;
     settings.DatagramReceiveEnabled = TRUE;
@@ -757,20 +815,61 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSetWaker(JNIEnv *env, jobject instance
     if (anchor_wake_method == NULL) return;
     anchor_send_room_method = (*env)->GetMethodID(env, type, "onSendRoom", "()V");
     if (anchor_send_room_method == NULL) return;
+    anchor_stream_sent_method = (*env)->GetMethodID(env, type, "onStreamSent", "(JZ)V");
+    if (anchor_stream_sent_method == NULL) return;
     jobject waker = (*env)->NewGlobalRef(env, instance);
     pthread_mutex_lock(&anchor->lock);
     anchor->waker = waker;
     pthread_mutex_unlock(&anchor->lock);
 }
 
+/*
+ * Takes the next event, along with the ones right behind it when they continue
+ * the same stream. Nothing changes order, and nothing follows a stream's end.
+ */
+static anchor_event_t *anchor_take_events(anchor_connection_t *anchor, uint64_t *count, uint64_t *length) {
+    *count = 0;
+    *length = 0;
+    pthread_mutex_lock(&anchor->lock);
+    anchor_event_t *first = anchor->event_head;
+    anchor_event_t *last = NULL;
+    for (anchor_event_t *event = first; event != NULL; event = event->next) {
+        if (last != NULL && (event->kind != ANCHOR_EVENT_STREAM_DATA || last->kind != ANCHOR_EVENT_STREAM_DATA ||
+                event->stream_id != first->stream_id || last->finished ||
+                *length + event->length > ANCHOR_MAX_JOINED_BYTES)) break;
+        *length += event->length;
+        (*count)++;
+        last = event;
+    }
+    if (last != NULL) {
+        anchor->event_head = last->next;
+        if (anchor->event_head == NULL) anchor->event_tail = NULL;
+        last->next = NULL;
+        anchor->queued_event_count -= *count;
+        anchor->queued_event_bytes -= *length;
+        anchor->dequeued_event_count += *count;
+        anchor->dequeued_event_bytes += *length;
+    }
+    pthread_mutex_unlock(&anchor->lock);
+    return first;
+}
+
+static void anchor_free_events(anchor_event_t *event) {
+    while (event != NULL) {
+        anchor_event_t *next = event->next;
+        free(event->bytes);
+        free(event);
+        event = next;
+    }
+}
+
 JNIEXPORT jobject JNICALL
 Java_org_anchor_sdk_MsQuicTransport_nativePoll(JNIEnv *env, jobject instance, jlong handle) {
     (void)instance;
     anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
-    jclass list_class = (*env)->FindClass(env, "java/util/ArrayList");
-    jmethodID list_constructor = (*env)->GetMethodID(env, list_class, "<init>", "()V");
-    jmethodID list_add = (*env)->GetMethodID(env, list_class, "add", "(Ljava/lang/Object;)Z");
-    jobject events = (*env)->NewObject(env, list_class, list_constructor);
+    jmethodID list_add = anchor_list_add;
+    jobject events = (*env)->NewObject(env, anchor_list_class, anchor_list_constructor);
+    if (events == NULL) return NULL;
     // Before draining, so anything that arrives meanwhile wakes Kotlin again.
     atomic_store(&anchor->woken, 0);
     uint32_t pending = atomic_exchange(&anchor->pending_events, 0);
@@ -791,46 +890,37 @@ Java_org_anchor_sdk_MsQuicTransport_nativePoll(JNIEnv *env, jobject instance, jl
         (*env)->CallBooleanMethod(env, events, list_add, event);
     }
     for (;;) {
-        pthread_mutex_lock(&anchor->lock);
-        anchor_event_t *event = anchor->event_head;
-        if (event != NULL) {
-            anchor->event_head = event->next;
-            if (anchor->event_head == NULL) anchor->event_tail = NULL;
-            anchor->queued_event_count--;
-            anchor->queued_event_bytes -= event->length;
-            anchor->dequeued_event_count++;
-            anchor->dequeued_event_bytes += event->length;
-        }
-        pthread_mutex_unlock(&anchor->lock);
-        if (event == NULL) break;
+        uint64_t count = 0;
+        uint64_t length = 0;
+        anchor_event_t *taken = anchor_take_events(anchor, &count, &length);
+        if (taken == NULL) break;
+        poll_events += count;
+        poll_bytes += length;
 
-        poll_events++;
-        poll_bytes += event->length;
-
-        if (event->kind == ANCHOR_EVENT_STREAM_DATA) {
-            jclass stream_data = (*env)->FindClass(env, "org/anchor/sdk/QuicEvent$StreamData");
-            jmethodID constructor = (*env)->GetMethodID(env, stream_data, "<init>", "(J[BZ)V");
-            jbyteArray bytes = (*env)->NewByteArray(env, (jsize)event->length);
-            if (event->length != 0) {
-                (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)event->length,
-                    (const jbyte *)event->bytes);
+        jbyteArray bytes = (*env)->NewByteArray(env, (jsize)length);
+        jobject java_event = NULL;
+        if (bytes != NULL) {
+            jsize offset = 0;
+            int finished = 0;
+            for (anchor_event_t *event = taken; event != NULL; event = event->next) {
+                if (event->length != 0) {
+                    (*env)->SetByteArrayRegion(env, bytes, offset, (jsize)event->length,
+                        (const jbyte *)event->bytes);
+                }
+                offset += (jsize)event->length;
+                finished = event->finished;
             }
-            jobject java_event = (*env)->NewObject(env, stream_data, constructor,
-                (jlong)event->stream_id, bytes, (jboolean)event->finished);
-            (*env)->CallBooleanMethod(env, events, list_add, java_event);
-        } else {
-            jclass datagram = (*env)->FindClass(env, "org/anchor/sdk/QuicEvent$Datagram");
-            jmethodID constructor = (*env)->GetMethodID(env, datagram, "<init>", "([B)V");
-            jbyteArray bytes = (*env)->NewByteArray(env, (jsize)event->length);
-            if (event->length != 0) {
-                (*env)->SetByteArrayRegion(env, bytes, 0, (jsize)event->length,
-                    (const jbyte *)event->bytes);
-            }
-            jobject java_event = (*env)->NewObject(env, datagram, constructor, bytes);
-            (*env)->CallBooleanMethod(env, events, list_add, java_event);
+            java_event = taken->kind == ANCHOR_EVENT_STREAM_DATA
+                ? (*env)->NewObject(env, anchor_stream_data_class, anchor_stream_data_constructor,
+                    (jlong)taken->stream_id, bytes, (jboolean)finished)
+                : (*env)->NewObject(env, anchor_datagram_class, anchor_datagram_constructor, bytes);
         }
-        free(event->bytes);
-        free(event);
+        anchor_free_events(taken);
+        // Out of memory. The exception ends the session.
+        if (java_event == NULL) return NULL;
+        (*env)->CallBooleanMethod(env, events, list_add, java_event);
+        (*env)->DeleteLocalRef(env, java_event);
+        (*env)->DeleteLocalRef(env, bytes);
     }
     pthread_mutex_lock(&anchor->lock);
     anchor->poll_event_count += poll_events;
@@ -1222,6 +1312,9 @@ Java_org_anchor_sdk_MsQuicListener_nativeCreate(
     QUIC_SETTINGS settings = {0};
     settings.IdleTimeoutMs = 120000;
     settings.IsSet.IdleTimeoutMs = TRUE;
+    // Its own buffer reports data as sent while it still waits, which hides it from the send limits.
+    settings.SendBufferingEnabled = FALSE;
+    settings.IsSet.SendBufferingEnabled = TRUE;
     settings.KeepAliveIntervalMs = 10000;
     settings.IsSet.KeepAliveIntervalMs = TRUE;
     settings.DatagramReceiveEnabled = TRUE;

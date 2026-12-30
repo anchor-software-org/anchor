@@ -15,7 +15,10 @@ use anchor_sdk::{
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::{
+    sync::{broadcast, mpsc, oneshot, watch},
+    task::JoinSet,
+};
 
 use crate::{
     services::system::{EnvironmentCapabilities, SystemHandle},
@@ -28,6 +31,8 @@ const DISK_RESERVE_BYTES: u64 = 100 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Chunk size used for reading a file that's being sent.
 const SEND_CHUNK_BYTES: usize = 256 * 1024;
+/// Files of one batch sent at the same time.
+const SENDING_AT_ONCE: usize = 4;
 /// Chunks read ahead of the network.
 const SEND_AHEAD: usize = 4;
 /// Minimum time interval between live progress publications.
@@ -975,12 +980,16 @@ async fn run_files_actor(
                 // Apart from this loop, which has to keep answering devices meanwhile.
                 let (tx, ids) = (self_tx.clone(), ids.clone());
                 tokio::spawn(async move {
-                    let mut sent = Vec::with_capacity(paths.len());
-                    for path in paths {
-                        let id = OperationId(ids.next());
-                        sent.push(id);
-                        send_file(&session, cap_id, peer, id, path, &tx).await;
+                    let sent: Vec<_> = paths.iter().map(|_| OperationId(ids.next())).collect();
+                    let mut sending = JoinSet::new();
+                    for (id, path) in sent.iter().copied().zip(paths) {
+                        if sending.len() >= SENDING_AT_ONCE {
+                            sending.join_next().await;
+                        }
+                        let (session, tx) = (session.clone(), tx.clone());
+                        sending.spawn(async move { send_file(&session, cap_id, peer, id, path, &tx).await });
                     }
+                    while sending.join_next().await.is_some() {}
                     let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
                 });
             }

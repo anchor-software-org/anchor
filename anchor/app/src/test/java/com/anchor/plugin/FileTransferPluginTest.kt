@@ -271,6 +271,24 @@ class FileTransferPluginTest {
     }
 
     @Test
+    fun aFileThatNeverFullyArrivesIsNotListedAsSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        transport.acknowledged = CompletableDeferred()
+        plugin.sendFile(source("photo.jpg", ByteArray(1_000)))
+        waitUntil { transport.sent().isNotEmpty() }
+        delay(100)
+        assertTrue(plugin.isBusy)
+        assertTrue(plugin.history.value.isEmpty())
+
+        transport.acknowledged!!.completeExceptionally(IllegalStateException("the connection closed"))
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertTrue(plugin.history.value.isEmpty())
+    }
+
+    @Test
     fun aFileIsOnlyListedAsSentOnceThePcAnswers() = runBlocking {
         routeLikeNetworkPlugin()
         plugin.sendFile(source("late.bin", ByteArray(1_000)))
@@ -390,6 +408,9 @@ private class FakeTransport : QuicTransport {
     /** When set, file data waits for it. */
     @Volatile var room: CompletableDeferred<Unit>? = null
     @Volatile var sendError: String? = null
+
+    /** When set, files are only acknowledged once it completes. */
+    @Volatile var acknowledged: CompletableDeferred<Unit>? = null
     val waiting = AtomicLong()
     val aborted = ConcurrentLinkedQueue<Long>()
 
@@ -471,6 +492,9 @@ private class FakeTransport : QuicTransport {
     override suspend fun awaitSendRoom(streamId: Long) {
         waiting.incrementAndGet()
         room?.await()
+    }
+    override suspend fun awaitAcknowledged(streamId: Long) {
+        acknowledged?.await()
     }
     override fun abortStream(streamId: Long) {
         aborted += streamId
