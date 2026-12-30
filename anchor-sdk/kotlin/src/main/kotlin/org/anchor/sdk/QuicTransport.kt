@@ -30,6 +30,12 @@ interface QuicTransport : AutoCloseable {
     /** Suspends while too much is waiting to be sent. Returns when the stream is gone, so the next send fails. */
     suspend fun awaitSendRoom(streamId: Long) = Unit
 
+    /**
+     * Waits until everything sent on a finished file stream has reached the peer, and throws if it never will.
+     * The peer may still fail to check or save it.
+     */
+    suspend fun awaitAcknowledged(streamId: Long) = Unit
+
     /** Drops what's waiting on a stream and tells the peer it won't be finished. */
     fun abortStream(streamId: Long) = Unit
 
@@ -169,6 +175,8 @@ internal class SendRoom {
 class MsQuicTransport : QuicTransport {
     private var handle = 0L
     private val sendRoom = SendRoom()
+    /** Whether the peer got all of each file stream. */
+    private val acknowledged = ConcurrentHashMap<Long, CompletableDeferred<Boolean>>()
     /** MsQuic is thread-safe, but keeping JNI calls serialized gives every
      * platform adapter the same ordering guarantees for a stream's writes. */
     private val nativeLock = Any()
@@ -209,7 +217,16 @@ class MsQuicTransport : QuicTransport {
     }
 
     override fun openFileStream(): Long = synchronized(nativeLock) {
-        nativeOpenBidirectionalStream(requireHandle(), true)
+        nativeOpenBidirectionalStream(requireHandle(), true).also { acknowledged[it] = CompletableDeferred() }
+    }
+
+    override suspend fun awaitAcknowledged(streamId: Long) {
+        val all = try {
+            acknowledged[streamId]?.await()
+        } finally {
+            acknowledged.remove(streamId)
+        }
+        check(all == true) { "the connection closed before everything was sent" }
     }
 
     override suspend fun awaitSendRoom(streamId: Long) = sendRoom.await {
@@ -217,6 +234,7 @@ class MsQuicTransport : QuicTransport {
     }
 
     override fun abortStream(streamId: Long) {
+        acknowledged.remove(streamId)
         synchronized(nativeLock) { if (handle != 0L) nativeAbortStream(handle, streamId) }
     }
 
@@ -249,6 +267,12 @@ class MsQuicTransport : QuicTransport {
     /** Called by JNI on one of MsQuic's threads, so it must not block. */
     @Suppress("unused")
     private fun onSendRoom() = sendRoom.wake()
+
+    /** Called by JNI on one of MsQuic's threads, so it must not block. The first call for a stream counts. */
+    @Suppress("unused")
+    private fun onStreamSent(streamId: Long, all: Boolean) {
+        acknowledged[streamId]?.complete(all)
+    }
 
     override fun metrics(): QuicTransportMetrics = synchronized(nativeLock) {
         // Existing installed APKs can contain a JNI library from before
@@ -284,6 +308,7 @@ class MsQuicTransport : QuicTransport {
         synchronized(nativeLock) {
             if (handle != 0L) nativeClose(handle, notify)
             handle = 0L
+            acknowledged.values.forEach { it.complete(false) }
         }
         sendRoom.wake()
     }

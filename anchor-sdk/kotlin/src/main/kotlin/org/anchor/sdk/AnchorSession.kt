@@ -855,6 +855,12 @@ class AnchorStream internal constructor(private val session: AnchorSession, val 
         send(bytes, finish)
     }
 
+    /**
+     * Once the stream is finished, waits until all of it has reached the peer, and throws if it never will.
+     * The peer may still fail to check or save it. Only for streams from [AnchorCapability.openFileStream].
+     */
+    suspend fun awaitAcknowledged() = session.transport.awaitAcknowledged(streamId)
+
     /** Gives up on the stream and tells the peer. */
     fun abort() = session.transport.abortStream(streamId)
 

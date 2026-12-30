@@ -6,10 +6,14 @@
 -keep class org.bouncycastle.jcajce.provider.asymmetric.X509$Mappings { *; }
 -keep class org.bouncycastle.jcajce.provider.asymmetric.x509.** { *; }
 -keep class org.anchor.sdk.MsQuicListener$NativeAccepted { *; }
+# Native code creates these.
+-keep class org.anchor.sdk.QuicEvent { *; }
+-keep class org.anchor.sdk.QuicEvent$* { *; }
 # Only native code calls these.
 -keepclassmembers class org.anchor.sdk.MsQuicTransport, org.anchor.sdk.MsQuicListener {
     void onNativeEvents();
     void onSendRoom();
+    void onStreamSent(long, boolean);
 }
 
 # Protobuf Lite resolves fields by name when it builds a message schema.
