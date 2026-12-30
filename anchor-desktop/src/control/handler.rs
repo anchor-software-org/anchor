@@ -1,6 +1,8 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use anchor_core::{AnchorCore, MediaTrack, OperationState, no_setting};
+use anchor_core::{
+    AnchorCore, DisplayError, MediaTrack, OperationState, StartOnDeviceError, no_setting,
+};
 use anchor_sdk::{
     PeerConnectionState, PeerId, PeerSnapshot, TrustState,
     v2::capabilities::media::MediaCommandKind,
@@ -10,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::{
     Request,
-    request::{MediaAction, SettingsAction, ThemeAction},
+    request::{MediaAction, SettingsAction, StreamAction, ThemeAction},
 };
 use crate::{
     platform::AppCommand,
@@ -57,6 +59,12 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
             core.media.send_command(device.id, kind).await?;
             Ok(Reply::done(None))
         }
+        Request::Stream { action: StreamAction::Start { device, display } } => {
+            start_stream(core, device.as_deref(), display.as_deref()).await
+        }
+        Request::Stream { action: StreamAction::Stop { device } } => {
+            stop_stream(core, device.as_deref()).await
+        }
         Request::Settings { action } => settings(core, action),
         Request::Theme { action } => {
             let changes = !matches!(action, None | Some(ThemeAction::Get { .. }));
@@ -74,21 +82,28 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
 
 fn status(core: &AnchorCore) -> Reply {
     let version = env!("CARGO_PKG_VERSION");
-    let connected: Vec<String> = core
-        .peers
-        .peers()
-        .into_iter()
-        .filter(is_connected)
-        .map(|p| p.display_name)
+    let peers: Vec<PeerSnapshot> = core.peers.peers().into_iter().filter(is_connected).collect();
+    let connected: Vec<&str> = peers.iter().map(|p| p.display_name.as_str()).collect();
+    let streams: Vec<(&str, String)> = peers
+        .iter()
+        .filter_map(|p| Some((p.display_name.as_str(), streamed_display(core, p.id)?)))
         .collect();
     let devices = if connected.is_empty() {
         "no devices connected".into()
     } else {
         format!("connected to {}", connected.join(", "))
     };
+    let streaming: String = streams
+        .iter()
+        .map(|(device, display)| format!(", streaming {display} to {device}"))
+        .collect();
+    let streams: Vec<Value> = streams
+        .iter()
+        .map(|(device, display)| json!({ "device": device, "display": display }))
+        .collect();
     Reply {
-        text: format!("Anchor {version}, {devices}"),
-        data: json!({ "version": version, "connected": connected }),
+        text: format!("Anchor {version}, {devices}{streaming}"),
+        data: json!({ "version": version, "connected": connected, "streams": streams }),
         then: None,
     }
 }
@@ -121,6 +136,92 @@ fn devices(core: &AnchorCore) -> Reply {
             .collect(),
         then: None,
     }
+}
+
+/// The display being captured for a device, if any.
+fn streamed_display(core: &AnchorCore, device: PeerId) -> Option<String> {
+    if !core.display.is_capturing(device) {
+        return None;
+    }
+    core.display.state().streamed_output(device).map(|o| o.name.clone())
+}
+
+async fn start_stream(
+    core: &AnchorCore,
+    device: Option<&str>,
+    display: Option<&str>,
+) -> Result<Reply, String> {
+    let device = find_device(&core.peers.peers(), device)?;
+    let name = &device.display_name;
+    let cannot_capture = || {
+        let capture = core.system.state().env.screen_capture;
+        let reason = capture.detail().unwrap_or_default().to_string();
+        (!capture.is_usable()).then(|| format!("This PC can't capture its screen: {reason}"))
+    };
+    if let Some(error) = cannot_capture() {
+        return Err(error);
+    }
+    core.display.start_on_device(device.id, display).await.map_err(|error| match error {
+        StartOnDeviceError::NotConnected => format!("{name} isn't connected"),
+        StartOnDeviceError::UnknownOutput(display) => {
+            let outputs = core.display.state().outputs;
+            let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+            format!("No display \"{display}\". Choose from: {}", names.join(", "))
+        }
+        StartOnDeviceError::NoAnswer => {
+            format!("{name} didn't answer. It may need a newer version of Anchor.")
+        }
+        StartOnDeviceError::NeedsTap => format!(
+            "Anchor isn't open on {name}, and Android doesn't let it open by itself. \
+             Tap its notification there to start the stream."
+        ),
+        StartOnDeviceError::Blocked => format!(
+            "Anchor isn't open on {name}, and it may not open by itself or show a notification. \
+             Open it there and try again."
+        ),
+        StartOnDeviceError::Stopped => "The stream was stopped before it started".into(),
+        StartOnDeviceError::NoPicture => {
+            cannot_capture().unwrap_or_else(|| format!("No picture arrived on {name}"))
+        }
+        StartOnDeviceError::Disconnected => {
+            format!("{name} disconnected before the stream started")
+        }
+        StartOnDeviceError::Failed(reason) => format!("{name} couldn't start the stream: {reason}"),
+    })?;
+    let display = streamed_display(core, device.id)
+        .ok_or_else(|| format!("The stream to {name} ended as soon as it started"))?;
+    Ok(Reply {
+        text: format!("Streaming {display} to {name}"),
+        data: json!({ "device": id_text(device.id), "display": display }),
+        then: None,
+    })
+}
+
+async fn stop_stream(core: &AnchorCore, device: Option<&str>) -> Result<Reply, String> {
+    let mut peers = core.peers.peers();
+    if device.is_none() {
+        let streaming = |p: &PeerSnapshot| streamed_display(core, p.id).is_some();
+        if peers.iter().any(streaming) {
+            peers.retain(streaming);
+        }
+    }
+    let device = find_device(&peers, device)?;
+    let name = &device.display_name;
+    let stopped = core.display.stop_peer(device.id).await.map_err(|error| match error {
+        DisplayError::StillCapturing => {
+            format!("{name} was told to stop, but this PC is still capturing its screen")
+        }
+        error => error.to_string(),
+    })?;
+    Ok(Reply {
+        text: if stopped {
+            format!("Stopped streaming to {name}")
+        } else {
+            format!("Nothing was streaming to {name}")
+        },
+        data: json!({ "device": id_text(device.id), "was_streaming": stopped }),
+        then: None,
+    })
 }
 
 fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, String> {

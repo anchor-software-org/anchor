@@ -23,7 +23,10 @@ mod tests {
     };
     use tokio::sync::mpsc::unbounded_channel;
 
-    use super::{request::SettingsAction, *};
+    use super::{
+        request::{SettingsAction, StreamAction},
+        *,
+    };
     use crate::platform::AppCommand;
 
     fn node(byte: u8, name: &str, folder: &Path) -> (AnchorCore, TrustedPeer) {
@@ -106,6 +109,9 @@ mod tests {
         pc.system.update_settings(|s| s.cli_access = CliAccess::Basic);
         assert!(ask(Request::Status).await.unwrap().text.contains("no devices"));
         assert_eq!(ask(send(&file)).await.unwrap_err(), "No device is connected");
+        let start = StreamAction::Start { device: None, display: None };
+        let start = ask(Request::Stream { action: start }).await;
+        assert_eq!(start.unwrap_err(), "No device is connected");
         assert!(ask(Request::Hide).await.unwrap().data.is_object());
         assert_eq!(window.recv().await, Some(AppCommand::Hide));
 
@@ -140,6 +146,20 @@ mod tests {
             ask(send(&file)).await.unwrap().text,
             "Sent photo.jpg to Tablet"
         );
+        let stream = |action| ask(Request::Stream { action });
+        let start = || StreamAction::Start { device: None, display: None };
+        let stopped = stream(StreamAction::Stop { device: None }).await.unwrap();
+        assert_eq!(stopped.text, "Nothing was streaming to Tablet");
+        assert_eq!(stopped.data["was_streaming"], false);
+        let no_capture = stream(start()).await.unwrap_err();
+        assert!(no_capture.contains("can't capture its screen"), "{no_capture}");
+        pc.system.update_environment(|env| {
+            env.screen_capture = anchor_core::CapabilityStatus::available("test");
+        });
+        // This one never opens the stream feature.
+        let unable = stream(start()).await.unwrap_err();
+        assert!(unable.starts_with("Tablet couldn't start the stream"), "{unable}");
+        assert_eq!(ask(Request::Status).await.unwrap().data["streams"], serde_json::json!([]));
         tokio::time::timeout(Duration::from_secs(5), async {
             while std::fs::read(received.join("photo.jpg")).unwrap_or_default() != b"picture" {
                 tokio::time::sleep(Duration::from_millis(20)).await;

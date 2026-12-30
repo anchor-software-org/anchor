@@ -13,6 +13,10 @@ pub const REQUEST_KEYFRAME_TYPE_URL: &str =
 pub const OUTPUT_LIST_TYPE_URL: &str =
     "type.googleapis.com/anchor.v2.capabilities.screen.ScreenOutputList";
 pub const STATUS_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStatus";
+pub const START_REQUEST_TYPE_URL: &str =
+    "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStartRequest";
+pub const START_REPLY_TYPE_URL: &str =
+    "type.googleapis.com/anchor.v2.capabilities.screen.ScreenStartReply";
 /// The protobuf type URL used to identify the fixed-header datagram payload.
 pub const FRAME_TYPE_URL: &str = "type.googleapis.com/anchor.v2.capabilities.screen.ScreenFrame";
 pub fn advertisement() -> CapabilityAdvertisement {
@@ -27,6 +31,8 @@ pub fn advertisement() -> CapabilityAdvertisement {
             OUTPUT_LIST_TYPE_URL.into(),
             STATUS_TYPE_URL.into(),
             FRAME_TYPE_URL.into(),
+            START_REQUEST_TYPE_URL.into(),
+            START_REPLY_TYPE_URL.into(),
         ],
         // Screen video rides lossy datagrams: parity rebuilds singly-lost
         // fragments, and skipping head-of-line blocking saves ~1 RTT per
@@ -47,6 +53,7 @@ pub fn endpoint_advertisement() -> EndpointAdvertisement {
 pub type ScreenOutput = v2::capabilities::screen::ScreenOutput;
 pub type ScreenOutputList = v2::capabilities::screen::ScreenOutputList;
 pub type ScreenStatus = v2::capabilities::screen::ScreenStatus;
+pub use v2::capabilities::screen::{ScreenStartOutcome, ScreenStartReply, ScreenStartRequest};
 
 pub fn encode_output_list(outputs: Vec<ScreenOutput>) -> Vec<u8> {
     ScreenOutputList { outputs }.encode_to_vec()
@@ -58,6 +65,12 @@ pub fn encode_status(status: ScreenStatus) -> Vec<u8> {
 
 pub fn decode_start(b: &[u8]) -> Result<v2::capabilities::screen::ScreenStart, prost::DecodeError> {
     v2::capabilities::screen::ScreenStart::decode(b)
+}
+pub fn encode_start_request(request_id: u64) -> Vec<u8> {
+    ScreenStartRequest { request_id }.encode_to_vec()
+}
+pub fn decode_start_reply(b: &[u8]) -> Result<ScreenStartReply, prost::DecodeError> {
+    ScreenStartReply::decode(b)
 }
 pub fn decode_select_output(
     b: &[u8],

@@ -6,10 +6,12 @@ This is off by default. Turn on **Command line** in Anchor's **Settings**. Any p
 
 | Command | What it does |
 |---|---|
-| `anchor status` | Shows the version and connected devices |
+| `anchor status` | Shows the version, connected devices and running streams |
 | `anchor devices` | Lists paired devices |
 | `anchor send <files>` | Sends files to a device |
 | `anchor media play` | Controls what a device is playing: `play`, `pause`, `next` or `previous` |
+| `anchor stream start` | Shows this PC's screen on a device |
+| `anchor stream stop` | Stops it |
 | `anchor settings` | Lists the settings and their values |
 | `anchor settings get <name>` | Shows one setting |
 | `anchor settings set <name> <value>` | Changes one setting |
@@ -29,6 +31,20 @@ anchor send photo.jpg --device tablet
 ```
 
 `anchor media` doesn't need `--device` if only one device is playing, or if none are and only one is paused. It fails if there is nothing playing or paused. On Android, Anchor needs notification access to see and control media.
+
+## Streams
+
+```sh
+anchor stream start --device phone --display HDMI-A-1
+```
+
+`start` opens the stream screen on the phone and returns once the picture is there. Without `--display`, it shows the display that was streamed last. A stream that is already running keeps going, and naming another display switches to it. The phone uses the quality chosen in its app.
+
+If Anchor isn't open on the phone, Android usually doesn't let it open by itself. The phone then shows a notification instead, and `start` fails with a message saying so. Tapping the notification within two minutes starts the stream.
+
+`stop` returns once this PC has stopped capturing its screen. Stopping when nothing is streaming isn't an error. Without `--device`, it stops the only stream there is.
+
+`start` needs a version of Anchor on the phone that knows this command. `stop` works with older ones too. The iPhone and iPad app can't be asked to start yet.
 
 ## Settings
 

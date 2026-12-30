@@ -35,8 +35,8 @@ pub use capabilities::{
 pub use clipboard::{ClipboardError, ClipboardHandle, ClipboardItem, ClipboardState};
 pub use display::{
     CaptureMetrics, DisplayError, DisplayHandle, DisplayMode, DisplaySession, DisplaySessionState,
-    DisplayState, DisplayStreamEvent, FrameNumbers, OutputBackend, OutputInfo, PeerDisplayInfo, StreamQuality,
-    VirtualOutputBackend,
+    DisplayState, DisplayStreamEvent, FrameNumbers, OutputBackend, OutputInfo, PeerDisplayInfo,
+    StartOnDeviceError, StreamQuality, VirtualOutputBackend,
 };
 pub use community::{
     CommunityExtension, CommunityHandle, CommunityPackage, CommunitySource, CommunityState,
