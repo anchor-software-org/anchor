@@ -64,6 +64,10 @@ private const val MAX_SENDING = 16
 /** How much of a file is read and sent at a time. */
 private const val SEND_CHUNK_SIZE = 64 * 1024
 
+/** Larger files wait this long for the PC to take them. Older versions may not answer. */
+private const val SEND_AT_ONCE = 4L * 1024 * 1024
+private const val OFFER_WAIT_MS = 2_000L
+
 private const val REFUSED = "the PC refused it"
 
 /** Files that finish within this long of each other share a notification. */
@@ -134,7 +138,9 @@ class FileTransferPlugin(
         for (id in ended.offers.keys) {
             ended.offers.remove(id)?.let { reportResult(FileTransferProtocol.sanitize(it.filename), saved = false) }
         }
-        ended.streams.values.forEach { it.completeExceptionally(IOException("the connection closed")) }
+        val closed = IOException("the connection closed")
+        ended.streams.values.forEach { it.completeExceptionally(closed) }
+        ended.decisions.values.forEach { it.completeExceptionally(closed) }
     }
     private var listenJob: Job? = null
     private val incoming = HashMap<String, Incoming>()
@@ -572,6 +578,9 @@ class FileTransferPlugin(
                 file = openSource(uri).also { source = it }
                 Log.i(TAG, "SDK file offer name=$name bytes=${file.size}")
                 sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), file.size, file.sha256))
+                if (file.size > SEND_AT_ONCE && withTimeoutOrNull(OFFER_WAIT_MS) { decision.await() } == false) {
+                    throw IOException(REFUSED)
+                }
                 val stream = sdk.openFileStream(FilesProtocol.CONTENT_STREAM_TYPE_URL).also { unfinished = it }
                 sdk.sendRecord(FilesProtocol.CONTENT_START_TYPE_URL, FilesProtocol.encodeContentStart(id, stream.streamId))
                 sendContent(stream, file, decision)
@@ -585,7 +594,7 @@ class FileTransferPlugin(
             throw error
         } catch (error: Exception) {
             // The PC also stops the stream when it refuses, which can be noticed first.
-            val refusedByPc = withTimeoutOrNull(1_000) { decision.await() } == false
+            val refusedByPc = runCatching { withTimeoutOrNull(1_000) { decision.await() } }.getOrNull() == false
             Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
             reportUnsent(name, refusedByPc)
         } finally {

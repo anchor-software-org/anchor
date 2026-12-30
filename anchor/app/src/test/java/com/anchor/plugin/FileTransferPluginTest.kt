@@ -242,6 +242,44 @@ class FileTransferPluginTest {
     }
 
     @Test
+    fun aLargeFileIsOnlySentOnceThePcTakesIt() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = false
+        plugin.sendFile(source("huge.bin", ByteArray(5_000_000)))
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertEquals(0, transport.opened())
+
+        transport.decision = true
+        plugin.sendFile(source("large.bin", ByteArray(5_000_000)))
+        waitUntil { plugin.history.value.isNotEmpty() && !plugin.isBusy }
+        assertEquals(5_000_000, transport.sent()["large.bin"]?.size)
+    }
+
+    @Test
+    fun aLargeFileIsSentAnywayWhenThePcDoesNotAnswer() = runBlocking {
+        routeLikeNetworkPlugin()
+        plugin.sendFile(source("large.bin", ByteArray(5_000_000)))
+
+        waitUntil { transport.sent().isNotEmpty() }
+
+        assertEquals(5_000_000, transport.sent()["large.bin"]?.size)
+    }
+
+    @Test
+    fun aLargeFileStopsWaitingWhenTheConnectionEnds() = runBlocking {
+        routeLikeNetworkPlugin()
+        plugin.sendFile(source("large.bin", ByteArray(5_000_000)))
+        waitUntil { transport.offered() == 1 }
+        plugin.onTransportStopped()
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+
+        assertEquals(listOf("File not sent"), notifications())
+        assertEquals(0, transport.opened())
+    }
+
+    @Test
     fun aSenderWaitingForRoomStopsWhenItsStreamFails() = runBlocking {
         routeLikeNetworkPlugin()
         transport.room = CompletableDeferred()
@@ -308,6 +346,9 @@ private class FakeTransport : QuicTransport {
     private val streams = ConcurrentHashMap<Long, String>()
     private val content = ConcurrentHashMap<Long, ByteArrayOutputStream>()
     private val finished = ConcurrentHashMap.newKeySet<Long>()
+
+    fun offered() = names.size
+    fun opened() = content.size
 
     /** Files sent to the PC in full. */
     fun sent(): Map<String, ByteArray> = finished.associate { streams.getValue(it) to content.getValue(it).toByteArray() }
