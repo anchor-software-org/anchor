@@ -947,3 +947,90 @@ async fn sms_commands_input_and_display_all_round_trip_over_real_quic() {
     laptop.core.shutdown().await;
     phone.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_stream_does_not_stop_later_files() {
+    let pc = Node::start(0x86, "PC", v2::DeviceKind::Desktop, vec![files::advertisement()]);
+    let phone = Node::start(0x87, "Phone", v2::DeviceKind::Phone, vec![files::advertisement()]);
+    pc.pair_with(&phone).await;
+    phone.pair_with(&pc).await;
+    phone.core.peers.connect(pc.id).await.unwrap();
+    wait_connected(&pc.core.peers, phone.id).await;
+    let file = phone.core.files.state().shared_folder.join("first.bin");
+    std::fs::write(&file, "first").unwrap();
+    phone.core.files.send_files(pc.id, vec![file.clone()]).await.unwrap();
+    assert!(received(&pc, 1).await);
+
+    let (_, session) = phone
+        .core
+        .peers
+        .session_for(pc.id, anchor_sdk::LinkPreference::Fastest)
+        .await
+        .unwrap()
+        .unwrap();
+    // Stopped at once, a stream can lose its header.
+    let mut broken = 0;
+    for cap in 0..10 {
+        for _ in 0..20 {
+            if let Ok(mut stream) = session.open_stream(cap, files::CONTENT_STREAM_TYPE_URL).await {
+                stream.send.reset(0);
+                broken += 1;
+            }
+        }
+    }
+    assert!(broken > 0);
+
+    phone.core.files.send_files(pc.id, vec![file]).await.unwrap();
+    assert!(received(&pc, 2).await);
+    phone.core.shutdown().await;
+    pc.core.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_arrive_while_another_is_being_sent() {
+    let pc = Node::start(0x88, "PC", v2::DeviceKind::Desktop, vec![files::advertisement()]);
+    let phone = Node::start(0x89, "Phone", v2::DeviceKind::Phone, vec![files::advertisement()]);
+    pc.pair_with(&phone).await;
+    phone.pair_with(&pc).await;
+    phone.core.peers.connect(pc.id).await.unwrap();
+    wait_connected(&pc.core.peers, phone.id).await;
+
+    // Reading a pipe waits until something is written, so this send can't end by itself.
+    let pipe = pc.core.files.state().shared_folder.join("pipe");
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: `name` ends in NUL.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let sending = tokio::spawn({
+        let (files, phone, pipe) = (pc.core.files.clone(), phone.id, pipe.clone());
+        async move { files.send_files(phone, vec![pipe]).await }
+    });
+    let mut rx = pc.core.files.watch();
+    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| !s.transfers.is_empty()))
+        .await
+        .expect("the send starts")
+        .unwrap();
+
+    let file = phone.core.files.state().shared_folder.join("photo.jpg");
+    std::fs::write(&file, "photo").unwrap();
+    phone.core.files.send_files(pc.id, vec![file]).await.unwrap();
+    let arrived = received(&pc, 1).await;
+    let still_sending = !sending.is_finished();
+    drop(std::fs::File::options().write(true).open(&pipe).unwrap());
+    sending.await.unwrap().unwrap();
+    assert!(arrived && still_sending);
+    phone.core.shutdown().await;
+    pc.core.shutdown().await;
+}
+
+/// Whether `count` files arrive in time.
+async fn received(node: &Node, count: usize) -> bool {
+    let mut rx = node.core.files.watch();
+    let all = rx.wait_for(|state| {
+        let arrived = |t: &&anchor_core::TransferRecord| {
+            t.direction == anchor_core::TransferDirection::Receive && t.state == OperationState::Completed
+        };
+        state.transfers.iter().filter(arrived).count() == count
+    });
+    tokio::time::timeout(Duration::from_secs(10), all).await.is_ok()
+}

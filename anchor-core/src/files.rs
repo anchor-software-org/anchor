@@ -5,11 +5,13 @@ use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anchor_sdk::{
-    LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, SessionGen, files,
+    LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionError, SessionEvent, SessionGen,
+    files,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -30,6 +32,13 @@ const SEND_CHUNK_BYTES: usize = 256 * 1024;
 const SEND_AHEAD: usize = 4;
 /// Minimum time interval between live progress publications.
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+/// How long an accepted file can go without its data starting.
+const DATA_WAIT: Duration = Duration::from_secs(30);
+/// Start of the name of a file that's still being received.
+const PART_PREFIX: &str = ".anchor-part-";
+
+/// One connection to a device. Stream ids repeat on the next one.
+type Conn = (PeerId, SessionGen);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferDirection {
@@ -80,6 +89,12 @@ enum Cmd {
         paths: Vec<PathBuf>,
         reply: oneshot::Sender<Result<Vec<OperationId>, FileError>>,
     },
+    /// Adds or updates a file being sent.
+    SendUpdate(TransferRecord),
+    SendsEnded {
+        ids: Vec<OperationId>,
+        reply: oneshot::Sender<Result<Vec<OperationId>, FileError>>,
+    },
     ReceiveStaged {
         peer: PeerId,
         file_name: String,
@@ -87,23 +102,29 @@ enum Cmd {
         expected_sha256: [u8; 32],
         reply: oneshot::Sender<Result<(OperationId, PathBuf), FileError>>,
     },
+    /// `DATA_WAIT` has passed since this offer was accepted.
+    OfferWaited {
+        conn: Conn,
+        transfer_id: [u8; 16],
+        op_id: OperationId,
+    },
     StreamOpened {
-        peer: PeerId,
+        conn: Conn,
         quic_stream_id: u64,
         /// Dropped when no more data is wanted.
         reading: oneshot::Sender<()>,
     },
     StreamChunk {
-        peer: PeerId,
+        conn: Conn,
         quic_stream_id: u64,
         chunk: Vec<u8>,
     },
     StreamFinished {
-        peer: PeerId,
+        conn: Conn,
         quic_stream_id: u64,
     },
     StreamFailed {
-        peer: PeerId,
+        conn: Conn,
         quic_stream_id: u64,
         reason: String,
     },
@@ -274,7 +295,8 @@ struct InboundStreamSink {
 impl InboundStreamSink {
     fn new(shared_folder: &Path, ids: &IdGen, limit: u64, reading: oneshot::Sender<()>) -> Self {
         Self {
-            staging_path: shared_folder.join(format!(".anchor-part-{}", ids.next())),
+            staging_path: shared_folder
+                .join(format!("{PART_PREFIX}{}-{}", std::process::id(), ids.next())),
             file: None,
             hasher: Sha256::new(),
             bytes_received: 0,
@@ -294,7 +316,10 @@ impl InboundStreamSink {
             if let Some(folder) = self.staging_path.parent() {
                 std::fs::create_dir_all(folder)?;
             }
-            self.file = Some(std::fs::File::create(&self.staging_path)?);
+            let file = std::fs::File::create(&self.staging_path)?;
+            // Shows `remove_leftovers` that it's still in use.
+            let _ = file.try_lock();
+            self.file = Some(file);
         }
         Ok(self.file.as_mut().expect("just opened"))
     }
@@ -338,7 +363,6 @@ impl InboundStreamSink {
             self.fail(format!("couldn't save it: {e}"));
             return;
         }
-        self.file = None;
         self.final_sha256 = Some(std::mem::take(&mut self.hasher).finalize().into());
         self.finished = true;
     }
@@ -361,6 +385,47 @@ impl Drop for InboundStreamSink {
     fn drop(&mut self) {
         self.remove_file();
     }
+}
+
+/// Removes partial files left by an Anchor that was killed.
+fn remove_leftovers(folder: &Path) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let is_part = name.to_str().and_then(|n| n.strip_prefix(PART_PREFIX)).is_some_and(|id| {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        });
+        if is_part
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && let Ok(file) = std::fs::File::options().write(true).open(entry.path())
+            && file.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Moves `staged` into `folder` as `name`, or as `name (1)` and so on if that's taken.
+fn save_as(staged: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut path = folder.join(name);
+    for copy in 1u32.. {
+        // Renaming replaces what's there, so the name is claimed first.
+        match std::fs::File::create_new(&path) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                path = folder.join(format!("{stem} ({copy}){extension}"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Err(e) = std::fs::rename(staged, &path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
 }
 
 /// Rounded up, so a file just over a limit doesn't look equal to it.
@@ -426,30 +491,30 @@ fn update_transfer_progress(
 
 #[allow(clippy::too_many_arguments)]
 fn try_finalize_inbound_transfer(
-    peer: PeerId,
+    conn: Conn,
     transfer_id: &[u8; 16],
     quic_stream_id: u64,
-    pending_offers: &mut HashMap<(PeerId, [u8; 16]), PendingFileOffer>,
-    inbound_streams: &mut HashMap<(PeerId, u64), InboundStreamSink>,
-    stream_to_transfer: &mut HashMap<(PeerId, u64), [u8; 16]>,
-    transfer_to_stream: &mut HashMap<(PeerId, [u8; 16]), u64>,
+    pending_offers: &mut HashMap<(Conn, [u8; 16]), PendingFileOffer>,
+    inbound_streams: &mut HashMap<(Conn, u64), InboundStreamSink>,
+    stream_to_transfer: &mut HashMap<(Conn, u64), [u8; 16]>,
+    transfer_to_stream: &mut HashMap<(Conn, [u8; 16]), u64>,
     state: &mut FilesState,
     state_tx: &watch::Sender<FilesState>,
 ) {
     let stream_ready = inbound_streams
-        .get(&(peer, quic_stream_id))
+        .get(&(conn, quic_stream_id))
         .is_some_and(|s| s.finished || s.failed.is_some());
-    if !stream_ready || !pending_offers.contains_key(&(peer, *transfer_id)) {
+    if !stream_ready || !pending_offers.contains_key(&(conn, *transfer_id)) {
         return;
     }
-    let Some(offer) = pending_offers.remove(&(peer, *transfer_id)) else {
+    let Some(offer) = pending_offers.remove(&(conn, *transfer_id)) else {
         return;
     };
-    let Some(mut sink) = inbound_streams.remove(&(peer, quic_stream_id)) else {
+    let Some(mut sink) = inbound_streams.remove(&(conn, quic_stream_id)) else {
         return;
     };
-    stream_to_transfer.remove(&(peer, quic_stream_id));
-    transfer_to_stream.remove(&(peer, *transfer_id));
+    stream_to_transfer.remove(&(conn, quic_stream_id));
+    transfer_to_stream.remove(&(conn, *transfer_id));
 
     if let Some(reason) = sink.failed.take() {
         if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
@@ -472,22 +537,21 @@ fn try_finalize_inbound_transfer(
         return;
     }
 
-    let final_path = state.shared_folder.join(&offer.file_name);
-    let rename_res = std::fs::rename(&sink.staging_path, &final_path);
+    // Beside its partial file, as the folder in Settings may have changed since.
+    let folder = sink.staging_path.parent().unwrap_or(&state.shared_folder);
+    let saved = save_as(&sink.staging_path, folder, &offer.file_name);
     if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id) {
         rec.size_bytes = sink.bytes_received;
         rec.bytes_done = sink.bytes_received;
-        match rename_res {
-            Ok(()) => {
-                rec.final_path = Some(final_path);
+        match saved {
+            Ok(path) => {
+                if let Some(name) = path.file_name() {
+                    rec.file_name = name.to_string_lossy().into_owned();
+                }
+                rec.final_path = Some(path);
                 rec.state = OperationState::Completed;
             }
-            Err(e) => {
-                rec.final_path = None;
-                rec.state = OperationState::Failed {
-                    reason: e.to_string(),
-                };
-            }
+            Err(e) => rec.state = OperationState::Failed { reason: e.to_string() },
         }
     }
     let _ = state_tx.send(state.clone());
@@ -502,19 +566,23 @@ async fn run_files_actor(
     system: SystemHandle,
     clipboard: Option<crate::ClipboardHandle>,
 ) {
-    let ids = IdGen::new();
+    let ids = Arc::new(IdGen::new());
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
-    let mut pending_offers: HashMap<(PeerId, [u8; 16]), PendingFileOffer> = HashMap::new();
-    let mut inbound_streams: HashMap<(PeerId, u64), InboundStreamSink> = HashMap::new();
-    let mut stream_to_transfer: HashMap<(PeerId, u64), [u8; 16]> = HashMap::new();
-    let mut transfer_to_stream: HashMap<(PeerId, [u8; 16]), u64> = HashMap::new();
-    let mut refused: HashSet<(PeerId, [u8; 16])> = HashSet::new();
-    let mut refused_streams: HashSet<(PeerId, u64)> = HashSet::new();
+    let mut pending_offers: HashMap<(Conn, [u8; 16]), PendingFileOffer> = HashMap::new();
+    let mut inbound_streams: HashMap<(Conn, u64), InboundStreamSink> = HashMap::new();
+    let mut stream_to_transfer: HashMap<(Conn, u64), [u8; 16]> = HashMap::new();
+    let mut transfer_to_stream: HashMap<(Conn, [u8; 16]), u64> = HashMap::new();
+    let mut refused: HashSet<(Conn, [u8; 16])> = HashSet::new();
+    let mut refused_streams: HashSet<(Conn, u64)> = HashSet::new();
+    // Their events can still be on the way.
+    let mut ended: HashSet<Conn> = HashSet::new();
+    remove_leftovers(&state.shared_folder);
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             Cmd::SetSharedFolder(path) => {
                 state.shared_folder = path;
+                remove_leftovers(&state.shared_folder);
                 let _ = state_tx.send(state.clone());
             }
             Cmd::PeerConnected { peer, generation } => {
@@ -525,7 +593,7 @@ async fn run_files_actor(
                     && cur_gen == generation
                 {
                     spawn_inbound_stream_accepter(
-                        peer,
+                        (peer, generation),
                         session,
                         self_tx.clone(),
                         clipboard.clone(),
@@ -533,79 +601,89 @@ async fn run_files_actor(
                 }
             }
             Cmd::PeerDisconnected { peer, generation } => {
-                open_outbound.remove(&(peer, generation));
-                let mut changed = false;
-                pending_offers.retain(|(p, _), offer| {
-                    if *p == peer {
-                        if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id)
-                            && matches!(rec.state, OperationState::Accepted | OperationState::Queued)
-                        {
-                            rec.state = OperationState::Failed {
-                                reason: "peer disconnected".into(),
-                            };
-                            changed = true;
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                });
-                inbound_streams.retain(|(p, _), _| *p != peer);
-                refused.retain(|(p, _)| *p != peer);
-                refused_streams.retain(|(p, _)| *p != peer);
-                stream_to_transfer.retain(|(p, _), _| *p != peer);
-                transfer_to_stream.retain(|(p, _), _| *p != peer);
-                for rec in &mut state.transfers {
-                    if rec.peer == peer
-                        && matches!(
-                            rec.state,
-                            OperationState::Queued | OperationState::Sent | OperationState::Accepted
-                        )
+                let conn = (peer, generation);
+                ended.insert(conn);
+                open_outbound.remove(&conn);
+                pending_offers.retain(|(c, _), offer| {
+                    if *c == conn
+                        && let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id)
                     {
                         rec.state = OperationState::Failed {
                             reason: "peer disconnected".into(),
                         };
-                        changed = true;
                     }
+                    *c != conn
+                });
+                inbound_streams.retain(|(c, _), _| *c != conn);
+                refused.retain(|(c, _)| *c != conn);
+                refused_streams.retain(|(c, _)| *c != conn);
+                stream_to_transfer.retain(|(c, _), _| *c != conn);
+                transfer_to_stream.retain(|(c, _), _| *c != conn);
+                let _ = state_tx.send(state.clone());
+            }
+            Cmd::OfferWaited { conn, transfer_id, op_id } => {
+                let key = (conn, transfer_id);
+                if pending_offers.get(&key).is_none_or(|offer| offer.op_id != op_id) {
+                    continue;
                 }
-                if changed {
-                    let _ = state_tx.send(state.clone());
+                let stream = transfer_to_stream.get(&key).copied();
+                if stream.is_some_and(|sid| inbound_streams.contains_key(&(conn, sid))) {
+                    continue;
                 }
+                // Behind other files on a slow connection.
+                if inbound_streams.iter().any(|((c, _), sink)| *c == conn && !sink.finished) {
+                    wait_for_data(self_tx.clone(), conn, transfer_id, op_id);
+                    continue;
+                }
+                pending_offers.remove(&key);
+                transfer_to_stream.remove(&key);
+                if let Some(sid) = stream {
+                    stream_to_transfer.remove(&(conn, sid));
+                    refused_streams.insert((conn, sid));
+                } else {
+                    refused.insert(key);
+                }
+                if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == op_id) {
+                    rec.state = OperationState::Failed {
+                        reason: "its data never arrived".into(),
+                    };
+                }
+                let _ = state_tx.send(state.clone());
             }
             Cmd::StreamOpened {
-                peer,
+                conn,
                 quic_stream_id,
                 reading,
             } => {
-                if refused_streams.remove(&(peer, quic_stream_id)) {
+                if ended.contains(&conn) || refused_streams.remove(&(conn, quic_stream_id)) {
                     continue;
                 }
                 let limit = system.state().settings.max_receive_bytes();
                 let mut sink = InboundStreamSink::new(&state.shared_folder, &ids, limit, reading);
-                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id))
-                    && let Some(offer) = pending_offers.get(&(peer, *tid))
+                if let Some(tid) = stream_to_transfer.get(&(conn, quic_stream_id))
+                    && let Some(offer) = pending_offers.get(&(conn, *tid))
                 {
                     sink.set_offered_size(offer.size);
                 }
-                inbound_streams.insert((peer, quic_stream_id), sink);
+                inbound_streams.insert((conn, quic_stream_id), sink);
             }
             Cmd::StreamChunk {
-                peer,
+                conn,
                 quic_stream_id,
                 chunk,
             } => {
                 // A stream that was stopped can still have data on the way.
-                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                let Some(sink) = inbound_streams.get_mut(&(conn, quic_stream_id)) else {
                     continue;
                 };
                 sink.write_chunk(&chunk);
 
-                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied()
-                    && let Some(offer) = pending_offers.get(&(peer, tid))
+                if let Some(tid) = stream_to_transfer.get(&(conn, quic_stream_id)).copied()
+                    && let Some(offer) = pending_offers.get(&(conn, tid))
                 {
                     if sink.finished {
                         try_finalize_inbound_transfer(
-                            peer,
+                            conn,
                             &tid,
                             quic_stream_id,
                             &mut pending_offers,
@@ -625,16 +703,16 @@ async fn run_files_actor(
                 }
             }
             Cmd::StreamFinished {
-                peer,
+                conn,
                 quic_stream_id,
             } => {
-                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                let Some(sink) = inbound_streams.get_mut(&(conn, quic_stream_id)) else {
                     continue;
                 };
                 sink.finish();
-                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
+                if let Some(tid) = stream_to_transfer.get(&(conn, quic_stream_id)).copied() {
                     try_finalize_inbound_transfer(
-                        peer,
+                        conn,
                         &tid,
                         quic_stream_id,
                         &mut pending_offers,
@@ -647,17 +725,17 @@ async fn run_files_actor(
                 }
             }
             Cmd::StreamFailed {
-                peer,
+                conn,
                 quic_stream_id,
                 reason,
             } => {
-                let Some(sink) = inbound_streams.get_mut(&(peer, quic_stream_id)) else {
+                let Some(sink) = inbound_streams.get_mut(&(conn, quic_stream_id)) else {
                     continue;
                 };
                 sink.fail(reason);
-                if let Some(tid) = stream_to_transfer.get(&(peer, quic_stream_id)).copied() {
+                if let Some(tid) = stream_to_transfer.get(&(conn, quic_stream_id)).copied() {
                     try_finalize_inbound_transfer(
-                        peer,
+                        conn,
                         &tid,
                         quic_stream_id,
                         &mut pending_offers,
@@ -673,7 +751,7 @@ async fn run_files_actor(
                 peer,
                 generation,
                 event,
-            } => match event {
+            } if !ended.contains(&(peer, generation)) => match event {
                 SessionEvent::CapabilityOpenRequested {
                     request_id,
                     capability_session_id,
@@ -707,47 +785,48 @@ async fn run_files_actor(
                     type_url,
                     payload,
                 } if type_url == files::OFFER_TYPE_URL => {
-                    open_outbound.insert((peer, generation), capability_session_id);
+                    let conn = (peer, generation);
+                    open_outbound.insert(conn, capability_session_id);
                     if let Ok(offer) = files::decode_offer(&payload) {
-                        let safe_name = sanitize_file_name(&offer.filename);
                         let mut accepted = false;
-                        let valid = offer.transfer_id.len() == 16
-                            && offer.sha256.len() == 32
-                            && safe_name.is_some();
-                        if valid && let Some(safe_name) = safe_name {
-                            let mut tid = [0u8; 16];
-                            tid.copy_from_slice(&offer.transfer_id);
-                            let mut sha = [0u8; 32];
-                            sha.copy_from_slice(&offer.sha256);
-
+                        if let Ok(tid) = <[u8; 16]>::try_from(offer.transfer_id.as_slice())
+                            && !pending_offers.contains_key(&(conn, tid))
+                        {
+                            let sha256 = <[u8; 32]>::try_from(offer.sha256.as_slice());
+                            let safe_name = sanitize_file_name(&offer.filename);
                             let op_id = OperationId(ids.next());
-                            let received = |key: &(PeerId, [u8; 16])| {
+                            let received = |key: &(Conn, [u8; 16])| {
                                 transfer_to_stream
                                     .get(key)
                                     .and_then(|sid| inbound_streams.get(&(key.0, *sid)))
                                     .map_or(0, |s| s.bytes_received)
                             };
-                            let already_received = received(&(peer, tid));
+                            let already_received = received(&(conn, tid));
                             let promised = pending_offers
                                 .iter()
                                 .map(|(key, offer)| offer.size.saturating_sub(received(key)))
                                 .fold(0, u64::saturating_add);
                             let _ = std::fs::create_dir_all(&state.shared_folder);
-                            let reason = refusal(
-                                offer.byte_length,
-                                system.state().settings.max_receive_bytes(),
-                                already_received,
-                                promised,
-                                free_space(&state.shared_folder),
-                            );
+                            let reason = if safe_name.is_none() || sha256.is_err() {
+                                Some("its name or checksum isn't valid".into())
+                            } else {
+                                refusal(
+                                    offer.byte_length,
+                                    system.state().settings.max_receive_bytes(),
+                                    already_received,
+                                    promised,
+                                    free_space(&state.shared_folder),
+                                )
+                            };
                             accepted = reason.is_none();
+                            let file_name = safe_name.unwrap_or_else(|| "unnamed".into());
 
                             state.transfers.insert(
                                 0,
                                 TransferRecord {
                                     id: op_id,
                                     peer,
-                                    file_name: safe_name.clone(),
+                                    file_name: file_name.clone(),
                                     direction: TransferDirection::Receive,
                                     size_bytes: offer.byte_length,
                                     bytes_done: already_received,
@@ -763,31 +842,32 @@ async fn run_files_actor(
                             let _ = state_tx.send(state.clone());
 
                             if let Some(reason) = reason {
-                                system.push_log(format!("files: refused {safe_name}: {reason}"));
-                                if let Some(sid) = transfer_to_stream.remove(&(peer, tid)) {
-                                    stream_to_transfer.remove(&(peer, sid));
-                                    if inbound_streams.remove(&(peer, sid)).is_none() {
-                                        refused_streams.insert((peer, sid));
+                                system.push_log(format!("files: refused {file_name}: {reason}"));
+                                if let Some(sid) = transfer_to_stream.remove(&(conn, tid)) {
+                                    stream_to_transfer.remove(&(conn, sid));
+                                    if inbound_streams.remove(&(conn, sid)).is_none() {
+                                        refused_streams.insert((conn, sid));
                                     }
                                 } else {
-                                    refused.insert((peer, tid));
+                                    refused.insert((conn, tid));
                                 }
                             } else {
                                 pending_offers.insert(
-                                    (peer, tid),
+                                    (conn, tid),
                                     PendingFileOffer {
                                         op_id,
-                                        file_name: safe_name,
+                                        file_name,
                                         size: offer.byte_length,
-                                        expected_sha256: sha,
+                                        expected_sha256: sha256.unwrap_or_default(),
                                     },
                                 );
-                                if let Some(sid) = transfer_to_stream.get(&(peer, tid)).copied() {
-                                    if let Some(sink) = inbound_streams.get_mut(&(peer, sid)) {
+                                wait_for_data(self_tx.clone(), conn, tid, op_id);
+                                if let Some(sid) = transfer_to_stream.get(&(conn, tid)).copied() {
+                                    if let Some(sink) = inbound_streams.get_mut(&(conn, sid)) {
                                         sink.set_offered_size(offer.byte_length);
                                     }
                                     try_finalize_inbound_transfer(
-                                        peer,
+                                        conn,
                                         &tid,
                                         sid,
                                         &mut pending_offers,
@@ -825,21 +905,22 @@ async fn run_files_actor(
                     if let Ok(start) = files::decode_content_start(&payload)
                         && start.transfer_id.len() == 16
                     {
+                        let conn = (peer, generation);
                         let mut tid = [0u8; 16];
                         tid.copy_from_slice(&start.transfer_id);
-                        if refused.remove(&(peer, tid)) {
-                            let stream = (peer, start.quic_stream_id);
+                        if refused.remove(&(conn, tid)) {
+                            let stream = (conn, start.quic_stream_id);
                             if inbound_streams.remove(&stream).is_none() {
                                 refused_streams.insert(stream);
                             }
                             continue;
                         }
-                        stream_to_transfer.insert((peer, start.quic_stream_id), tid);
-                        transfer_to_stream.insert((peer, tid), start.quic_stream_id);
+                        stream_to_transfer.insert((conn, start.quic_stream_id), tid);
+                        transfer_to_stream.insert((conn, tid), start.quic_stream_id);
 
-                        if let Some(offer) = pending_offers.get(&(peer, tid))
+                        if let Some(offer) = pending_offers.get(&(conn, tid))
                             && let Some(sink) =
-                                inbound_streams.get_mut(&(peer, start.quic_stream_id))
+                                inbound_streams.get_mut(&(conn, start.quic_stream_id))
                         {
                             sink.set_offered_size(offer.size);
                             let op_id = offer.op_id;
@@ -850,7 +931,7 @@ async fn run_files_actor(
                         }
 
                         try_finalize_inbound_transfer(
-                            peer,
+                            conn,
                             &tid,
                             start.quic_stream_id,
                             &mut pending_offers,
@@ -891,110 +972,27 @@ async fn run_files_actor(
                     }
                 };
 
-                let mut op_ids = Vec::with_capacity(paths.len());
-                for path in paths {
-                    let id = OperationId(ids.next());
-                    let file_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("unnamed")
-                        .to_string();
-                    let mut file = match std::fs::File::open(&path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            state.transfers.insert(
-                                0,
-                                TransferRecord {
-                                    id,
-                                    peer,
-                                    file_name,
-                                    direction: TransferDirection::Send,
-                                    size_bytes: 0,
-                                    bytes_done: 0,
-                                    final_path: Some(path),
-                                    state: OperationState::Failed {
-                                        reason: e.to_string(),
-                                    },
-                                },
-                            );
-                            let _ = state_tx.send(state.clone());
-                            op_ids.push(id);
-                            continue;
-                        }
-                    };
-                    let size_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-
-                    // Immediately publish the in-progress transfer record before hashing/streaming.
-                    state.transfers.insert(
-                        0,
-                        TransferRecord {
-                            id,
-                            peer,
-                            file_name: file_name.clone(),
-                            direction: TransferDirection::Send,
-                            size_bytes,
-                            bytes_done: 0,
-                            final_path: Some(path.clone()),
-                            state: OperationState::Sent,
-                        },
-                    );
-                    let _ = state_tx.send(state.clone());
-
-                    let hashed = tokio::task::spawn_blocking(move || {
-                        hash_file_streaming(&mut file).map(|(sha, size)| (file, sha, size))
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-                    let (file, sha256, actual_size) = match hashed {
-                        Ok(res) => res,
-                        Err(e) => {
-                            if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id) {
-                                rec.state = OperationState::Failed {
-                                    reason: e.to_string(),
-                                };
-                            }
-                            let _ = state_tx.send(state.clone());
-                            op_ids.push(id);
-                            continue;
-                        }
-                    };
-                    if actual_size != size_bytes
-                        && let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id)
-                    {
-                        rec.size_bytes = actual_size;
-                        let _ = state_tx.send(state.clone());
+                // Apart from this loop, which has to keep answering devices meanwhile.
+                let (tx, ids) = (self_tx.clone(), ids.clone());
+                tokio::spawn(async move {
+                    let mut sent = Vec::with_capacity(paths.len());
+                    for path in paths {
+                        let id = OperationId(ids.next());
+                        sent.push(id);
+                        send_file(&session, cap_id, peer, id, path, &tx).await;
                     }
-
-                    let transfer_res = stream_file_to_peer(
-                        &session,
-                        cap_id,
-                        &file_name,
-                        file,
-                        actual_size,
-                        sha256,
-                        |done| update_transfer_progress(&mut state, &state_tx, id, done),
-                    )
-                    .await;
-
-                    if let Some(rec) = state.transfers.iter_mut().find(|t| t.id == id) {
-                        match transfer_res {
-                            Ok(()) => {
-                                rec.size_bytes = actual_size;
-                                rec.bytes_done = actual_size;
-                                rec.final_path = Some(path);
-                                rec.state = OperationState::Completed;
-                            }
-                            Err(e) => {
-                                rec.state = OperationState::Failed {
-                                    reason: e.to_string(),
-                                };
-                            }
-                        }
-                    }
-                    let _ = state_tx.send(state.clone());
-                    op_ids.push(id);
+                    let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
+                });
+            }
+            Cmd::SendUpdate(update) => {
+                match state.transfers.iter_mut().find(|t| t.id == update.id) {
+                    Some(rec) => *rec = update,
+                    None => state.transfers.insert(0, update),
                 }
-                let _ = reply.send(Ok(op_ids));
+                let _ = state_tx.send(state.clone());
+            }
+            Cmd::SendsEnded { ids, reply } => {
+                let _ = reply.send(Ok(ids));
             }
             Cmd::ReceiveStaged {
                 peer,
@@ -1043,12 +1041,14 @@ async fn run_files_actor(
                     continue;
                 }
 
-                let final_path = state.shared_folder.join(&safe_name);
-                if let Err(e) = std::fs::rename(&temp_path, &final_path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    let _ = reply.send(Err(FileError::Io(e)));
-                    continue;
-                }
+                let final_path = match save_as(&temp_path, &state.shared_folder, &safe_name) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&temp_path);
+                        let _ = reply.send(Err(FileError::Io(e)));
+                        continue;
+                    }
+                };
 
                 state.transfers.insert(
                     0,
@@ -1066,12 +1066,72 @@ async fn run_files_actor(
                 let _ = state_tx.send(state.clone());
                 let _ = reply.send(Ok((id, final_path)));
             }
+            // From a connection that has ended.
+            Cmd::WireEvent { .. } => {}
             Cmd::ClearHistory => {
                 state.transfers.clear();
                 let _ = state_tx.send(state.clone());
             }
         }
     }
+}
+
+/// Checks on an accepted offer after `DATA_WAIT`.
+fn wait_for_data(tx: mpsc::Sender<Cmd>, conn: Conn, transfer_id: [u8; 16], op_id: OperationId) {
+    tokio::spawn(async move {
+        tokio::time::sleep(DATA_WAIT).await;
+        let _ = tx.send(Cmd::OfferWaited { conn, transfer_id, op_id }).await;
+    });
+}
+
+/// Sends one file, and reports how it's going to the service.
+async fn send_file(
+    session: &Session,
+    cap_id: u64,
+    peer: PeerId,
+    id: OperationId,
+    path: PathBuf,
+    tx: &mpsc::Sender<Cmd>,
+) {
+    let mut rec = TransferRecord {
+        id,
+        peer,
+        file_name: path.file_name().and_then(|n| n.to_str()).unwrap_or("unnamed").to_string(),
+        direction: TransferDirection::Send,
+        size_bytes: std::fs::metadata(&path).map_or(0, |m| m.len()),
+        bytes_done: 0,
+        final_path: Some(path.clone()),
+        state: OperationState::Sent,
+    };
+    let _ = tx.send(Cmd::SendUpdate(rec.clone())).await;
+
+    let hashed = tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(path)?;
+        hash_file_streaming(&mut file).map(|(sha, size)| (file, sha, size))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+
+    let result = match hashed {
+        Ok((file, sha256, size)) => {
+            rec.size_bytes = size;
+            let name = rec.file_name.clone();
+            stream_file_to_peer(session, cap_id, &name, file, size, sha256, |done| {
+                rec.bytes_done = done;
+                let _ = tx.try_send(Cmd::SendUpdate(rec.clone()));
+            })
+            .await
+        }
+        Err(e) => Err(e.into()),
+    };
+    rec.state = match result {
+        Ok(()) => {
+            rec.bytes_done = rec.size_bytes;
+            OperationState::Completed
+        }
+        Err(e) => OperationState::Failed { reason: e.to_string() },
+    };
+    let _ = tx.send(Cmd::SendUpdate(rec)).await;
 }
 
 async fn ensure_files_capability(
@@ -1270,14 +1330,20 @@ where
 }
 
 fn spawn_inbound_stream_accepter(
-    peer: PeerId,
+    conn: Conn,
     session: Session,
     cmd_tx: mpsc::Sender<Cmd>,
     clipboard: Option<crate::ClipboardHandle>,
 ) {
     tokio::spawn(async move {
         let image_slot = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-        while let Ok(mut accepted) = session.accept_stream().await {
+        loop {
+            let mut accepted = match session.accept_stream().await {
+                Ok(accepted) => accepted,
+                Err(SessionError::Connection(_)) => break,
+                // Only that stream is broken.
+                Err(_) => continue,
+            };
             if accepted.payload_type_url == anchor_sdk::clipboard::PNG_STREAM_TYPE_URL {
                 if let (Some(handle), Ok(slot)) =
                     (clipboard.clone(), image_slot.clone().try_acquire_owned())
@@ -1302,7 +1368,7 @@ fn spawn_inbound_stream_accepter(
                             tokio::time::timeout(std::time::Duration::from_secs(120), read).await
                         {
                             let _ = handle
-                                .receive_png_from_peer(peer, OperationId(revision), png)
+                                .receive_png_from_peer(conn.0, OperationId(revision), png)
                                 .await;
                         }
                     });
@@ -1317,7 +1383,7 @@ fn spawn_inbound_stream_accepter(
             tokio::spawn(async move {
                 let (reading, mut stopped) = oneshot::channel();
                 let opened = Cmd::StreamOpened {
-                    peer,
+                    conn,
                     quic_stream_id,
                     reading,
                 };
@@ -1336,7 +1402,7 @@ fn spawn_inbound_stream_accepter(
                         Ok(Some(n)) => {
                             if tx
                                 .send(Cmd::StreamChunk {
-                                    peer,
+                                    conn,
                                     quic_stream_id,
                                     chunk: buf[..n].to_vec(),
                                 })
@@ -1349,7 +1415,7 @@ fn spawn_inbound_stream_accepter(
                         Ok(None) => {
                             let _ = tx
                                 .send(Cmd::StreamFinished {
-                                    peer,
+                                    conn,
                                     quic_stream_id,
                                 })
                                 .await;
@@ -1358,7 +1424,7 @@ fn spawn_inbound_stream_accepter(
                         Err(e) => {
                             let _ = tx
                                 .send(Cmd::StreamFailed {
-                                    peer,
+                                    conn,
                                     quic_stream_id,
                                     reason: e.to_string(),
                                 })
@@ -1382,6 +1448,13 @@ fn sanitize_file_name(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        sync::LazyLock,
+    };
+
+    use proptest::prelude::*;
+
     use super::*;
 
     const GIB: u64 = 1 << 30;
@@ -1455,5 +1528,319 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         drop(sink);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str| {
+            let staged = dir.path().join("staged");
+            std::fs::write(&staged, "new").unwrap();
+            save_as(&staged, dir.path(), name).unwrap().file_name().unwrap().to_str().unwrap().to_string()
+        };
+        for name in ["photo.jpg", "notes", ".env"] {
+            std::fs::write(dir.path().join(name), "mine").unwrap();
+        }
+        assert_eq!(save("photo.jpg"), "photo (1).jpg");
+        assert_eq!(save("photo.jpg"), "photo (2).jpg");
+        assert_eq!(save("notes"), "notes (1)");
+        assert_eq!(save(".env"), ".env (1)");
+        assert_eq!(save("new.txt"), "new.txt");
+        assert_eq!(std::fs::read(dir.path().join("photo.jpg")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(dir.path().join("photo (2).jpg")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn only_unused_partial_files_are_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut receiving, _stopped) = sink(dir.path(), 10);
+        receiving.write_chunk(&[1; 6]);
+        let kept = [".anchor-part-", ".anchor-part-notes", ".anchor-part-5.txt", "photo.jpg"];
+        for name in kept.iter().chain(&[".anchor-part-5", ".anchor-part-812-5"]) {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        remove_leftovers(dir.path());
+        assert!(receiving.staging_path.exists(), "still being received");
+        assert!(kept.iter().all(|name| dir.path().join(name).exists()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), kept.len() + 1);
+    }
+
+    /// The first device has two connections, as it does while it reconnects.
+    const CONNS: [Conn; 3] =
+        [(PeerId([1; 32]), SessionGen(1)), (PeerId([1; 32]), SessionGen(2)), (PeerId([2; 32]), SessionGen(3))];
+
+    /// One file as a sender offers it, and what then goes wrong, if anything.
+    #[derive(Clone, Debug)]
+    struct Sent {
+        conn: usize,
+        name: u8,
+        chunks: Vec<u16>,
+        fault: Fault,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        None,
+        /// More or less data than offered.
+        Longer,
+        Shorter,
+        Damaged,
+        OverLimit,
+        /// The stream breaks before its end.
+        Broken,
+        /// The data never starts.
+        NoStream,
+        BadName,
+    }
+
+    fn sent() -> impl Strategy<Value = Sent> {
+        let fault = prop_oneof![
+            4 => Just(Fault::None),
+            1 => Just(Fault::Longer),
+            1 => Just(Fault::Shorter),
+            1 => Just(Fault::Damaged),
+            1 => Just(Fault::OverLimit),
+            1 => Just(Fault::Broken),
+            1 => Just(Fault::NoStream),
+            1 => Just(Fault::BadName),
+        ];
+        (0..CONNS.len(), 0u8..3, prop::collection::vec(1u16..2000, 0..5), fault)
+            .prop_map(|(conn, name, chunks, fault)| Sent { conn, name, chunks, fault })
+    }
+
+    impl Sent {
+        fn name(&self) -> String {
+            if self.fault == Fault::BadName { "..".into() } else { format!("{}.bin", self.name) }
+        }
+
+        /// Different for every file, so mixed up data is noticed.
+        fn data(&self, index: usize) -> Vec<Vec<u8>> {
+            let mut next = index as u8;
+            self.chunks
+                .iter()
+                .map(|len| {
+                    (0..*len)
+                        .map(|_| {
+                            next = next.wrapping_mul(5).wrapping_add(index as u8 * 2 + 1);
+                            next
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// The records and the stream arrive separately, each in its own order.
+        fn events(&self, index: usize, quic_stream_id: u64) -> [VecDeque<Cmd>; 2] {
+            let conn = CONNS[self.conn];
+            let data = self.data(index);
+            let whole = data.concat();
+            let mut sha256 = Sha256::digest(&whole).to_vec();
+            let size = whole.len() as u64;
+            let byte_length = match self.fault {
+                Fault::Longer => size.saturating_sub(1),
+                Fault::Shorter => size + 1,
+                Fault::OverLimit => 6 * GIB,
+                _ => size,
+            };
+            match self.fault {
+                Fault::Damaged => sha256[0] ^= 1,
+                Fault::Shorter => sha256 = Sha256::digest([&whole[..], &[0]].concat()).to_vec(),
+                _ => {}
+            }
+            let record = |type_url: &str, payload| Cmd::WireEvent {
+                peer: conn.0,
+                generation: conn.1,
+                event: SessionEvent::CapabilityRecord {
+                    capability_session_id: 1,
+                    type_url: type_url.into(),
+                    payload,
+                },
+            };
+            let transfer_id = vec![index as u8; 16];
+            let mut records = VecDeque::from([
+                record(
+                    files::OFFER_TYPE_URL,
+                    files::encode_offer(files::FileOffer {
+                        transfer_id: transfer_id.clone(),
+                        filename: self.name(),
+                        mime_type: String::new(),
+                        byte_length,
+                        sha256,
+                    }),
+                ),
+                record(
+                    files::CONTENT_START_TYPE_URL,
+                    files::encode_content_start(files::FileContentStart { transfer_id, quic_stream_id }),
+                ),
+            ]);
+            if self.fault == Fault::NoStream {
+                records.truncate(1);
+                return [records, VecDeque::new()];
+            }
+            let mut stream = VecDeque::from([Cmd::StreamOpened {
+                conn,
+                quic_stream_id,
+                reading: oneshot::channel().0,
+            }]);
+            stream.extend(data.into_iter().map(|chunk| Cmd::StreamChunk { conn, quic_stream_id, chunk }));
+            stream.push_back(if self.fault == Fault::Broken {
+                Cmd::StreamFailed { conn, quic_stream_id, reason: "broken".into() }
+            } else {
+                Cmd::StreamFinished { conn, quic_stream_id }
+            });
+            [records, stream]
+        }
+
+        fn is_good(&self) -> bool {
+            match self.fault {
+                Fault::None => true,
+                // There's nothing to leave out of an empty file.
+                Fault::Longer => self.chunks.is_empty(),
+                _ => false,
+            }
+        }
+    }
+
+    static NETWORK: LazyLock<(tokio::runtime::Runtime, PeersHandle)> = LazyLock::new(|| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
+        let _guard = rt.enter();
+        let peers = PeersHandle::start(anchor_sdk::EndpointConfig {
+            bind_address: "127.0.0.1:0".parse().unwrap(),
+            identity: anchor_sdk::EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem()),
+            session_identity: anchor_sdk::SessionIdentity {
+                node_id: [9; 32],
+                display_name: "test".into(),
+                device_kind: 1,
+                endpoints: Vec::new(),
+            },
+        })
+        .unwrap();
+        drop(_guard);
+        (rt, peers)
+    });
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// Whatever arrives, in whatever order, and whenever a device disconnects:
+        /// 1. A file listed as received is there, and is what was sent.
+        /// 2. Nothing else is there: no partial, damaged or refused files.
+        /// 3. Files that were already there don't change, and received ones don't replace each other.
+        /// 4. A good file arrives, whatever happens to the others.
+        /// 5. Every transfer ends, without waiting for the device to disconnect.
+        #[test]
+        fn received_files_are_whole_and_nothing_else_is_left(
+            files in prop::collection::vec(sent(), 1..6),
+            order in prop::collection::vec(any::<u8>(), 60),
+            disconnects in prop::collection::vec(prop::option::of(0usize..40), CONNS.len()),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("0.bin"), "mine").unwrap();
+            std::fs::write(dir.path().join(".anchor-part-5"), "left by a crash").unwrap();
+            let (rt, peers) = &*NETWORK;
+            let (listed, good_arrived, found_before) = rt.block_on(async {
+                let handle = FilesHandle::spawn(peers.clone(), dir.path().into());
+                let mut lanes: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, f)| {
+                        // Stream ids repeat on every connection.
+                        let stream = files[..i].iter().filter(|other| other.conn == f.conn).count() as u64 * 4;
+                        f.events(i, stream).map(|events| (i, events))
+                    })
+                    .collect();
+                let mut offered = Vec::new();
+                let mut connected = [true; CONNS.len()];
+                let mut step = 0;
+                loop {
+                    for (conn, at) in disconnects.iter().enumerate() {
+                        if *at == Some(step) {
+                            connected[conn] = false;
+                            handle.disconnect(conn).await;
+                            // Records stop with the connection. A stream can still have data on the way.
+                            for (i, events) in &mut lanes {
+                                if files[*i].conn == conn && matches!(events.front(), Some(Cmd::WireEvent { .. })) {
+                                    events.clear();
+                                }
+                            }
+                        }
+                    }
+                    lanes.retain(|(_, events)| !events.is_empty());
+                    if lanes.is_empty() {
+                        break;
+                    }
+                    let lane = order[step % order.len()] as usize % lanes.len();
+                    let (i, events) = &mut lanes[lane];
+                    let event = events.pop_front().unwrap();
+                    if matches!(&event, Cmd::WireEvent { event: SessionEvent::CapabilityRecord { type_url, .. }, .. } if type_url == files::OFFER_TYPE_URL) {
+                        offered.push(*i);
+                    }
+                    let _ = handle.cmd_tx.send(event).await;
+                    step += 1;
+                }
+                handle.settle().await;
+                for (i, record) in offered.iter().zip(handle.state().transfers.into_iter().rev()) {
+                    let (conn, transfer_id) = (CONNS[files[*i].conn], [*i as u8; 16]);
+                    let _ = handle.cmd_tx.send(Cmd::OfferWaited { conn, transfer_id, op_id: record.id }).await;
+                }
+                handle.settle().await;
+                let records = |state: FilesState| offered.iter().copied().zip(state.transfers.into_iter().rev()).collect::<Vec<_>>();
+                let before = records(handle.state());
+                let good_arrived: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.is_good() && connected[f.conn])
+                    .map(|(i, _)| (i, before.iter().any(|(j, r)| i == *j && r.state == OperationState::Completed)))
+                    .collect();
+                let found_before = contents(dir.path());
+                for conn in (0..CONNS.len()).filter(|conn| connected[*conn]) {
+                    handle.disconnect(conn).await;
+                }
+                handle.settle().await;
+                (before, good_arrived, found_before)
+            });
+
+            let mut expected = BTreeMap::from([(dir.path().join("0.bin"), b"mine".to_vec())]);
+            for (i, record) in &listed {
+                match &record.state {
+                    OperationState::Completed => {
+                        prop_assert!(files[*i].is_good(), "{:?} was received", files[*i]);
+                        let path = record.final_path.clone().unwrap();
+                        let taken = expected.insert(path, files[*i].data(*i).concat());
+                        prop_assert!(taken.is_none(), "{} replaced another file", record.file_name);
+                    }
+                    OperationState::Failed { .. } => {}
+                    state => prop_assert!(false, "{} never ended: {state:?}", record.file_name),
+                }
+            }
+            for (i, arrived) in good_arrived {
+                prop_assert!(arrived, "good file {i} didn't arrive");
+            }
+            for found in [found_before, contents(dir.path())] {
+                prop_assert!(found == expected, "found {:?}, expected {:?}", found.keys(), expected.keys());
+            }
+        }
+    }
+
+    fn contents(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        std::fs::read_dir(folder)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+            .collect()
+    }
+
+    impl FilesHandle {
+        async fn disconnect(&self, conn: usize) {
+            let (peer, generation) = CONNS[conn];
+            let event = Cmd::PeerDisconnected { peer, generation };
+            let _ = self.cmd_tx.send(event).await;
+        }
+
+        /// Waits until everything sent so far is handled.
+        async fn settle(&self) {
+            let _ = self.send_files(PeerId([0; 32]), Vec::new()).await;
+        }
     }
 }
