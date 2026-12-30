@@ -1909,7 +1909,8 @@ fun SettingsScreen(
     viewModel: MainViewModel = viewModel(),
     onBack: () -> Unit = {},
     onMenuClick: () -> Unit = {},
-    onOpenIgnoredApps: () -> Unit = {}
+    onOpenIgnoredApps: () -> Unit = {},
+    protocol: String = BuildConfig.PROTOCOL,
 ) {
     val context = LocalContext.current
     val connectionState by viewModel.connectionState.collectAsState()
@@ -2373,7 +2374,7 @@ fun SettingsScreen(
                 Text("About", style = MaterialTheme.typography.titleMedium, color = NordLight2)
                 Spacer(Modifier.height(10.dp))
                 SettingsRow("Commit", BuildConfig.GIT_HASH)
-                SettingsRow("Protocol", BuildConfig.PROTOCOL)
+                SettingsRow("Protocol", protocol)
             }
 
             Spacer(Modifier.height(24.dp))

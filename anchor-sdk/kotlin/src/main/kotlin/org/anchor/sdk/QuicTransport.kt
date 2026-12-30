@@ -3,6 +3,8 @@ package org.anchor.sdk
 import java.io.FileInputStream
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 
@@ -19,7 +21,18 @@ interface QuicTransport : AutoCloseable {
 
     fun connect(request: QuicConnectRequest)
     fun openBidirectionalStream(): Long
+
+    /** Opens a stream for a file. Everything else is sent ahead of it. */
+    fun openFileStream(): Long = openBidirectionalStream()
+
     fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean = false)
+
+    /** Suspends while too much is waiting to be sent. Returns when the stream is gone, so the next send fails. */
+    suspend fun awaitSendRoom(streamId: Long) = Unit
+
+    /** Drops what's waiting on a stream and tells the peer it won't be finished. */
+    fun abortStream(streamId: Long) = Unit
+
     fun sendDatagram(bytes: ByteArray)
     fun poll(): List<QuicEvent>
 
@@ -128,12 +141,34 @@ sealed interface QuicEvent {
     data class Failed(val reason: String) : QuicEvent
 }
 
+/** Senders waiting until there is room to send more. */
+internal class SendRoom {
+    private val waiting = ConcurrentHashMap.newKeySet<CompletableDeferred<Unit>>()
+
+    /** Waits until [hasRoom]. It must be followed by a [wake] whenever it returned false and that may have changed. */
+    suspend fun await(hasRoom: () -> Boolean) {
+        while (true) {
+            // Added before asking, so a wake in between isn't missed.
+            val waiter = CompletableDeferred<Unit>().also(waiting::add)
+            try {
+                if (hasRoom()) return
+                waiter.await()
+            } finally {
+                waiting.remove(waiter)
+            }
+        }
+    }
+
+    fun wake() = waiting.forEach { it.complete(Unit) }
+}
+
 /**
  * Android's native MsQuic adapter. The library is loaded lazily so protocol and
  * pairing-only consumers do not require native code at class-load time.
  */
 class MsQuicTransport : QuicTransport {
     private var handle = 0L
+    private val sendRoom = SendRoom()
     /** MsQuic is thread-safe, but keeping JNI calls serialized gives every
      * platform adapter the same ordering guarantees for a stream's writes. */
     private val nativeLock = Any()
@@ -170,7 +205,19 @@ class MsQuicTransport : QuicTransport {
     }
 
     override fun openBidirectionalStream(): Long = synchronized(nativeLock) {
-        requireHandle().let(::nativeOpenBidirectionalStream)
+        nativeOpenBidirectionalStream(requireHandle(), false)
+    }
+
+    override fun openFileStream(): Long = synchronized(nativeLock) {
+        nativeOpenBidirectionalStream(requireHandle(), true)
+    }
+
+    override suspend fun awaitSendRoom(streamId: Long) = sendRoom.await {
+        synchronized(nativeLock) { nativeHasSendRoom(requireHandle(), streamId) }
+    }
+
+    override fun abortStream(streamId: Long) {
+        synchronized(nativeLock) { if (handle != 0L) nativeAbortStream(handle, streamId) }
     }
 
     override fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean) {
@@ -198,6 +245,10 @@ class MsQuicTransport : QuicTransport {
     private fun onNativeEvents() {
         wakeups.trySend(Unit)
     }
+
+    /** Called by JNI on one of MsQuic's threads, so it must not block. */
+    @Suppress("unused")
+    private fun onSendRoom() = sendRoom.wake()
 
     override fun metrics(): QuicTransportMetrics = synchronized(nativeLock) {
         // Existing installed APKs can contain a JNI library from before
@@ -234,6 +285,7 @@ class MsQuicTransport : QuicTransport {
             if (handle != 0L) nativeClose(handle, notify)
             handle = 0L
         }
+        sendRoom.wake()
     }
 
     private fun requireHandle(): Long = checkNotNull(handle.takeIf { it != 0L }) { "transport is not connected" }
@@ -270,7 +322,9 @@ class MsQuicTransport : QuicTransport {
         pairingBootstrap: Boolean,
         interfaceIndex: Int,
     ): Long
-    private external fun nativeOpenBidirectionalStream(handle: Long): Long
+    private external fun nativeOpenBidirectionalStream(handle: Long, file: Boolean): Long
+    private external fun nativeHasSendRoom(handle: Long, streamId: Long): Boolean
+    private external fun nativeAbortStream(handle: Long, streamId: Long)
     private external fun nativeSendStream(handle: Long, streamId: Long, bytes: ByteArray, finish: Boolean)
     private external fun nativeSendDatagram(handle: Long, bytes: ByteArray)
     private external fun nativeSetWaker(handle: Long)

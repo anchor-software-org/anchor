@@ -312,9 +312,9 @@ class AnchorSession private constructor(
     }
 
     /** Open a 0-RTT data stream with an in-band `StreamHeader` prefix. */
-    internal fun openStream(capabilitySessionId: Long, payloadTypeUrl: String): AnchorStream {
+    internal fun openStream(capabilitySessionId: Long, payloadTypeUrl: String, file: Boolean = false): AnchorStream {
         requireCapability(capabilitySessionId, payloadTypeUrl, requiresDatagrams = false)
-        val streamId = transport.openBidirectionalStream()
+        val streamId = if (file) transport.openFileStream() else transport.openBidirectionalStream()
         synchronized(queueLock) { knownDataStreams.add(streamId) }
         val header = StreamHeaderFraming.encode(capabilitySessionId, payloadTypeUrl)
         transport.sendStream(streamId, header, finish = false)
@@ -776,6 +776,12 @@ class AnchorCapability internal constructor(
         return session.openStream(sessionId, payloadTypeUrl)
     }
 
+    /** Like [openStream], but everything else is sent ahead of it. */
+    fun openFileStream(payloadTypeUrl: String): AnchorStream {
+        require(allowedTypeUrls.contains(payloadTypeUrl)) { "stream type URL was not advertised" }
+        return session.openStream(sessionId, payloadTypeUrl, file = true)
+    }
+
     suspend fun openDatagramFlow(payloadTypeUrl: String): AnchorDatagramFlow {
         require(supportsDatagrams) { "capability does not advertise datagrams" }
         require(allowedTypeUrls.contains(payloadTypeUrl)) { "datagram type URL was not advertised" }
@@ -842,6 +848,15 @@ class AnchorStream internal constructor(private val session: AnchorSession, val 
     fun discardIncoming() = session.discardStream(streamId)
 
     fun send(bytes: ByteArray, finish: Boolean = false) = session.transport.sendStream(streamId, bytes, finish)
+
+    /** Sends once there is room, so a large file never piles up in memory. [bytes] can be reused afterwards. */
+    suspend fun sendWhenRoom(bytes: ByteArray, finish: Boolean = false) {
+        session.transport.awaitSendRoom(streamId)
+        send(bytes, finish)
+    }
+
+    /** Gives up on the stream and tells the peer. */
+    fun abort() = session.transport.abortStream(streamId)
 
     suspend fun receive(): AnchorStreamData = session.readStream(streamId)
 }

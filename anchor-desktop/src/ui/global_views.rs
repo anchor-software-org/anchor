@@ -855,6 +855,27 @@ impl AnchorApp {
                                         ),
                                     ))
                                     .child(list_row(
+                                        "Largest file to receive".into(),
+                                        "Larger files are refused. So are files that don't fit on the disk.".into(),
+                                        Some(
+                                            seg_group()
+                                                .children([1u32, 5, 20, 100].into_iter().enumerate().map(|(idx, gib)| {
+                                                    joined_seg(
+                                                        SharedString::from(format!("max-receive-{gib}")),
+                                                        &format!("{gib} GiB"),
+                                                        s.max_receive_gib == gib,
+                                                        idx == 3,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        this.core.system.update_settings(|st| {
+                                                            st.max_receive_gib = gib;
+                                                        });
+                                                    }))
+                                                }))
+                                                .into_any_element(),
+                                        ),
+                                    ))
+                                    .child(list_row(
                                         "Shared folder".into(),
                                         files.shared_folder.display().to_string(),
                                         Some(

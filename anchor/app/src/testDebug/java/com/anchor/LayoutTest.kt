@@ -299,7 +299,7 @@ class LayoutTest {
         "main" to { MainContent(vm, {}, {}) },
         "drawer" to { DrawerContent(vm, Screen.Main, drawerState = rememberDrawerState(DrawerValue.Open), onNavigate = {}) },
         "sideboat" to { SideboatScreen(vm, {}, {}) },
-        "settings" to { SettingsScreen(vm) },
+        "settings" to { SettingsScreen(vm, protocol = "Fix the picture on small phones (#123)") },
         "themes" to { ThemesScreen(vm.themeStore, connected, { true }, {}, {}) },
         "notifications" to { NotificationsScreen(vm) },
         "notification list" to {

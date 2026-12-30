@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -32,13 +33,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -60,6 +62,16 @@ private const val STALE_AFTER_MS = 60_000L
  *  They are separate so slow storage never leaves incoming data in memory. */
 private const val MAX_RECEIVING = 16
 private const val MAX_SAVING = 4
+private const val MAX_SENDING = 16
+
+/** How much of a file is read and sent at a time. */
+private const val SEND_CHUNK_SIZE = 64 * 1024
+
+/** Larger files wait this long for the PC to take them. Older versions may not answer. */
+private const val SEND_AT_ONCE = 4L * 1024 * 1024
+private const val OFFER_WAIT_MS = 2_000L
+
+private const val REFUSED = "the PC refused it"
 
 /** Files that finish within this long of each other share a notification. */
 private const val NOTIFY_AFTER_MS = 500L
@@ -105,6 +117,8 @@ class FileTransferPlugin(
     private class Connection(val capability: AnchorCapability) {
         val offers = ConcurrentHashMap<String, FilesProtocol.Offer>()
         val streams = ConcurrentHashMap<Long, CompletableDeferred<AnchorStream>>()
+        /** Whether the PC takes each file being sent. */
+        val decisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
         /** A stream and the record naming it can come in either order, so whichever is first adds it. */
         fun stream(id: Long): CompletableDeferred<AnchorStream> =
@@ -124,12 +138,15 @@ class FileTransferPlugin(
         for (id in ended.offers.keys) {
             ended.offers.remove(id)?.let { reportResult(FileTransferProtocol.sanitize(it.filename), saved = false) }
         }
-        ended.streams.values.forEach { it.completeExceptionally(IOException("the connection closed")) }
+        val closed = IOException("the connection closed")
+        ended.streams.values.forEach { it.completeExceptionally(closed) }
+        ended.decisions.values.forEach { it.completeExceptionally(closed) }
     }
     private var listenJob: Job? = null
     private val incoming = HashMap<String, Incoming>()
     private val receivingSlots = Semaphore(MAX_RECEIVING)
     private val savingSlots = Semaphore(MAX_SAVING)
+    private val sendingSlots = Semaphore(MAX_SENDING)
 
     private val _history = MutableStateFlow<List<TransferRecord>>(emptyList())
     /** Recent transfers, newest first — observed by the Files screen. */
@@ -217,6 +234,10 @@ class FileTransferPlugin(
                     )
                 }.onFailure { error -> Log.w(TAG, "SDK file decision failed: ${error.message}") }
             }
+            FilesProtocol.DECISION_TYPE_URL -> {
+                val decision = runCatching { FilesProtocol.decodeDecision(event.payload) }.getOrNull() ?: return
+                connection.decisions[FileTransferProtocol.toHex(decision.transferId)]?.complete(decision.accepted)
+            }
             FilesProtocol.CONTENT_START_TYPE_URL -> {
                 val start = runCatching { FilesProtocol.decodeContentStart(event.payload) }.getOrNull() ?: return
                 val offer = connection.offers.remove(FileTransferProtocol.toHex(start.transferId))
@@ -270,12 +291,22 @@ class FileTransferPlugin(
 
     private val savedNames = mutableListOf<String>()
     private val failedNames = mutableListOf<String>()
+    private val unsentNames = mutableListOf<String>()
+    private var refused = false
     private var notifyJob: Job? = null
 
+    private fun reportResult(name: String, saved: Boolean) =
+        report { (if (saved) savedNames else failedNames).add(name) }
+
+    private fun reportUnsent(name: String, refusedByPc: Boolean = false) = report {
+        unsentNames.add(name)
+        refused = refused || refusedByPc
+    }
+
     /** Android shows an app's first 50 notifications only, so a burst gets one in total. */
-    private fun reportResult(name: String, saved: Boolean) {
+    private fun report(add: () -> Unit) {
         synchronized(savedNames) {
-            (if (saved) savedNames else failedNames).add(name)
+            add()
             notifyJob?.cancel()
             notifyJob = scope?.launch {
                 delay(NOTIFY_AFTER_MS)
@@ -295,8 +326,15 @@ class FileTransferPlugin(
             1 -> notify("File not received", failedNames.single())
             else -> notify("${failedNames.size} files not received", failedNames.take(20).joinToString())
         }
+        if (unsentNames.isNotEmpty()) {
+            val title = if (unsentNames.size == 1) "File not sent" else "${unsentNames.size} files not sent"
+            val names = unsentNames.take(20).joinToString()
+            notify(title, if (refused) "Too large for the PC, or its disk is full: $names" else names)
+        }
         savedNames.clear()
         failedNames.clear()
+        unsentNames.clear()
+        refused = false
     }
 
     // ── Inbound: desktop → Downloads ─────────────────────────────────────
@@ -439,10 +477,11 @@ class FileTransferPlugin(
             return
         }
         scope.launch(Dispatchers.IO) {
-            if (sdkCapability != null) {
+            val connection = connection
+            if (connection != null) {
                 sending.incrementAndGet()
                 try {
-                    sendFileSdk(uri, sdkCapability!!, smsTransferId)
+                    sendFileSdk(uri, connection, smsTransferId)
                 } finally {
                     sending.decrementAndGet()
                 }
@@ -516,8 +555,8 @@ class FileTransferPlugin(
      *  When [smsTransferId] is set, the offer filename is derived from it (preserving
      *  the original extension) so the desktop's pending-attachment map can claim the
      *  correct SMS row even with concurrent requests. */
-    private suspend fun sendFileSdk(uri: Uri, sdk: AnchorCapability, smsTransferId: String? = null) {
-        val resolver = context.contentResolver
+    private suspend fun sendFileSdk(uri: Uri, connection: Connection, smsTransferId: String? = null) {
+        val sdk = connection.capability
         val rawName = queryName(uri) ?: "file"
         val smsHint = smsTransferId?.let { FileTransferProtocol.sanitize(it) }
         val name = when {
@@ -528,41 +567,113 @@ class FileTransferPlugin(
             }
             else -> FileTransferProtocol.sanitize(rawName)
         }
-        val temp = runCatching { File.createTempFile("anchor-sdk-send-", ".part", context.cacheDir) }.getOrElse {
-            Log.e(TAG, "Cannot stage $name: ${it.message}"); return
-        }
-        val digest = MessageDigest.getInstance("SHA-256")
-        var total = 0L
+        val id = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val decision = CompletableDeferred<Boolean>()
+        connection.decisions[FileTransferProtocol.toHex(id)] = decision
+        var source: Source? = null
+        var unfinished: AnchorStream? = null
         try {
-            resolver.openInputStream(uri)?.use { input -> temp.outputStream().use { out ->
-                val buf = ByteArray(FileTransferProtocol.CHUNK_SIZE)
-                while (true) { val n = input.read(buf); if (n < 0) break; if (n == 0) continue; out.write(buf, 0, n); digest.update(buf, 0, n); total += n }
-            } } ?: run { Log.e(TAG, "Cannot open $uri for reading"); return }
-            val id = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
-            val hash = digest.digest()
-            Log.i(TAG, "SDK file offer name=$name bytes=$total")
-            sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), total, hash))
-            Log.i(TAG, "SDK opening file stream")
-            val stream = withTimeout(15_000) { sdk.openStream(FilesProtocol.CONTENT_STREAM_TYPE_URL) }
-            Log.i(TAG, "SDK file stream opened id=${stream.streamId}")
-            sdk.sendRecord(FilesProtocol.CONTENT_START_TYPE_URL, FilesProtocol.encodeContentStart(id, stream.streamId))
-            temp.inputStream().buffered().use { input ->
-                var current = ByteArray(FileTransferProtocol.CHUNK_SIZE)
-                var count = input.read(current)
-                while (count >= 0) {
-                    val next = ByteArray(FileTransferProtocol.CHUNK_SIZE)
-                    val nextCount = input.read(next)
-                    stream.send(current.copyOf(count), finish = nextCount < 0)
-                    if (nextCount < 0) break
-                    current = next; count = nextCount
+            // Before waiting for a turn: permission to read a shared file ends soon after sharing it.
+            val file = Source(context.contentResolver.openInputStream(uri) ?: throw IOException("cannot open it"))
+            source = file
+            sendingSlots.withPermit {
+                file.prepare(context.cacheDir)
+                Log.i(TAG, "SDK file offer name=$name bytes=${file.size}")
+                sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), file.size, file.sha256))
+                if (file.size > SEND_AT_ONCE && withTimeoutOrNull(OFFER_WAIT_MS) { decision.await() } == false) {
+                    throw IOException(REFUSED)
+                }
+                val stream = sdk.openFileStream(FilesProtocol.CONTENT_STREAM_TYPE_URL).also { unfinished = it }
+                sdk.sendRecord(FilesProtocol.CONTENT_START_TYPE_URL, FilesProtocol.encodeContentStart(id, stream.streamId))
+                sendContent(stream, file, decision)
+                unfinished = null
+            }
+            sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, file.sha256))
+            // A busy PC can take a while to answer. This ends with the connection.
+            if (!decision.await()) throw IOException(REFUSED)
+            Log.i(TAG, "Sent \"$name\" through Anchor SDK (${file.size} bytes)")
+            record(TransferRecord(name, TransferDirection.SENT, file.size, System.currentTimeMillis(), uri, guessMime(name)))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // The PC also stops the stream when it refuses, which can be noticed first.
+            val refusedByPc = runCatching { withTimeoutOrNull(1_000) { decision.await() } }.getOrNull() == false
+            Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
+            reportUnsent(name, refusedByPc)
+        } finally {
+            unfinished?.abort()
+            connection.decisions.remove(FileTransferProtocol.toHex(id))
+            source?.close()
+        }
+    }
+
+    /** A file to send. It's opened once, as some apps make different data each time. */
+    private class Source(var input: InputStream) {
+        private var copy: File? = null
+        var size = 0L
+            private set
+        lateinit var sha256: ByteArray
+            private set
+
+        /** Reads it for its size and checksum, then goes back to the start. What can't go back is copied. */
+        fun prepare(cache: File) {
+            val file = seekable(input)
+            val start = file?.position() ?: 0
+            if (file == null) copy = File.createTempFile("anchor-sdk-send-", ".part", cache)
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(SEND_CHUNK_SIZE)
+            copy?.outputStream().use { out ->
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                    out?.write(buffer, 0, count)
+                    size += count
                 }
             }
-            sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, hash))
-            Log.i(TAG, "Sent \"$name\" through Anchor SDK ($total bytes)")
-            record(TransferRecord(name, TransferDirection.SENT, total, System.currentTimeMillis(), uri, guessMime(name)))
-        } catch (error: Exception) {
-            Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
-        } finally { temp.delete() }
+            sha256 = digest.digest()
+            if (file != null) {
+                file.position(start)
+            } else {
+                input.close()
+                input = copy!!.inputStream()
+            }
+        }
+
+        /** Subclasses can keep a position of their own, so only plain files count. */
+        private fun seekable(input: InputStream): FileChannel? {
+            if (input.javaClass != ParcelFileDescriptor.AutoCloseInputStream::class.java &&
+                input.javaClass != FileInputStream::class.java
+            ) return null
+            return runCatching {
+                (input as FileInputStream).channel.also { it.position(it.position()) }
+            }.getOrNull()
+        }
+
+        fun close() {
+            runCatching { input.close() }
+            copy?.delete()
+        }
+    }
+
+    /** Sends [source], and marks the end only when it's still what was offered. */
+    private suspend fun sendContent(stream: AnchorStream, source: Source, decision: CompletableDeferred<Boolean>) {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(SEND_CHUNK_SIZE)
+        var left = source.size
+        do {
+            if (decision.isCompleted && !decision.await()) throw IOException(REFUSED)
+            val count = readFully(source.input, buffer)
+            digest.update(buffer, 0, count)
+            left -= count
+            val last = left <= 0
+            val unchanged = when {
+                last -> left == 0L && source.input.read() < 0 && digest.digest().contentEquals(source.sha256)
+                else -> count == buffer.size
+            }
+            if (!unchanged) throw IOException("it changed while it was being sent")
+            stream.sendWhenRoom(if (count == buffer.size) buffer else buffer.copyOf(count), finish = last)
+        } while (!last)
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────

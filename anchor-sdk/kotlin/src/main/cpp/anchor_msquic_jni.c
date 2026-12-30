@@ -39,6 +39,11 @@
 // ACK quickly so the peer's RTT/loss feedback loop tracks LAN conditions
 // instead of MsQuic's 25 ms default delay.
 #define ANCHOR_MAX_ACK_DELAY_MS 5u
+/* How much a file may have waiting to be sent, alone and together with everything else. */
+#define ANCHOR_STREAM_SEND_LIMIT (4u * 1024u * 1024u)
+#define ANCHOR_TOTAL_SEND_LIMIT (16u * 1024u * 1024u)
+/* Below MsQuic's default of 0x7FFF, so other streams are sent first. */
+#define ANCHOR_FILE_STREAM_PRIORITY 0x3FFFu
 
 typedef struct anchor_listener_s anchor_listener_t;
 
@@ -65,6 +70,9 @@ typedef struct anchor_connection_s {
     pthread_cond_t shutdown_complete;
     int shutdown_finished;
     struct anchor_stream_s *streams;
+    /* Bytes given to MsQuic that it still holds, and whether a sender waits for them to go. */
+    uint64_t unsent_bytes;
+    int sender_waiting;
     struct anchor_event_s *event_head;
     struct anchor_event_s *event_tail;
     /* All queue accounting is protected by `lock`.  These counters describe
@@ -114,6 +122,7 @@ typedef struct anchor_stream_s {
     uint64_t id;
     int started;
     QUIC_STATUS start_status;
+    uint64_t unsent_bytes;
     struct anchor_stream_s *next;
 } anchor_stream_t;
 
@@ -148,6 +157,7 @@ static QUIC_STATUS QUIC_API anchor_stream_callback(HQUIC stream, void *context,
 
 static JavaVM *anchor_vm;
 static jmethodID anchor_wake_method;
+static jmethodID anchor_send_room_method;
 static jmethodID anchor_listener_wake_method;
 static pthread_key_t anchor_detach_key;
 
@@ -196,6 +206,22 @@ static void anchor_wake(anchor_connection_t *anchor) {
 static void anchor_raise(anchor_connection_t *anchor, unsigned int event) {
     atomic_fetch_or(&anchor->pending_events, event);
     anchor_wake(anchor);
+}
+
+/* Counts bytes that left the queue. Wakes waiting senders when that can have made room. */
+static void anchor_sent(anchor_connection_t *anchor, anchor_stream_t *stream, uint64_t bytes, int closed) {
+    jobject waker = NULL;
+    pthread_mutex_lock(&anchor->lock);
+    int was_full = anchor->unsent_bytes >= ANCHOR_TOTAL_SEND_LIMIT;
+    anchor->unsent_bytes -= bytes;
+    stream->unsent_bytes -= bytes;
+    if (anchor->sender_waiting && (closed || (anchor->unsent_bytes < ANCHOR_TOTAL_SEND_LIMIT &&
+            (was_full || stream->unsent_bytes <= ANCHOR_STREAM_SEND_LIMIT / 2)))) {
+        anchor->sender_waiting = 0;
+        waker = anchor->waker;
+    }
+    pthread_mutex_unlock(&anchor->lock);
+    anchor_call_waker(waker, anchor_send_room_method);
 }
 
 static void anchor_unlink_in_flight_locked(anchor_listener_t *listener, anchor_connection_t *conn) {
@@ -512,7 +538,12 @@ static QUIC_STATUS QUIC_API anchor_stream_callback(
         // second time and can stall subsequent data on this stream.
         break;
     case QUIC_STREAM_EVENT_SEND_COMPLETE:
-        free(event->SEND_COMPLETE.ClientContext);
+        if (event->SEND_COMPLETE.ClientContext != NULL) {
+            anchor_send_t *send = event->SEND_COMPLETE.ClientContext;
+            uint32_t length = send->buffer.Length;
+            free(send);
+            anchor_sent(anchor, stream, length, 0);
+        }
         break;
     case QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE:
         anchor->api->StreamClose(stream_handle);
@@ -521,6 +552,7 @@ static QUIC_STATUS QUIC_API anchor_stream_callback(
         while (*cursor != NULL && *cursor != stream) cursor = &(*cursor)->next;
         if (*cursor == stream) *cursor = stream->next;
         pthread_mutex_unlock(&anchor->lock);
+        anchor_sent(anchor, stream, stream->unsent_bytes, 1);
         free(stream);
         break;
     default:
@@ -723,6 +755,8 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSetWaker(JNIEnv *env, jobject instance
     jclass type = (*env)->GetObjectClass(env, instance);
     anchor_wake_method = (*env)->GetMethodID(env, type, "onNativeEvents", "()V");
     if (anchor_wake_method == NULL) return;
+    anchor_send_room_method = (*env)->GetMethodID(env, type, "onSendRoom", "()V");
+    if (anchor_send_room_method == NULL) return;
     jobject waker = (*env)->NewGlobalRef(env, instance);
     pthread_mutex_lock(&anchor->lock);
     anchor->waker = waker;
@@ -851,7 +885,8 @@ static anchor_stream_t *anchor_find_stream_locked(anchor_connection_t *anchor, u
 }
 
 JNIEXPORT jlong JNICALL
-Java_org_anchor_sdk_MsQuicTransport_nativeOpenBidirectionalStream(JNIEnv *env, jobject instance, jlong handle) {
+Java_org_anchor_sdk_MsQuicTransport_nativeOpenBidirectionalStream(
+    JNIEnv *env, jobject instance, jlong handle, jboolean file) {
     (void)instance;
     anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
     if (anchor == NULL) return 0;
@@ -867,6 +902,10 @@ Java_org_anchor_sdk_MsQuicTransport_nativeOpenBidirectionalStream(JNIEnv *env, j
         free(stream);
         anchor_throw_unsupported(env, "MsQuic could not open a bidirectional stream");
         return 0;
+    }
+    if (file) {
+        uint16_t priority = ANCHOR_FILE_STREAM_PRIORITY;
+        (void)anchor->api->SetParam(stream->handle, QUIC_PARAM_STREAM_PRIORITY, sizeof(priority), &priority);
     }
     pthread_mutex_lock(&anchor->lock);
     stream->next = anchor->streams;
@@ -941,12 +980,45 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSendStream(
     }
     QUIC_STATUS status = anchor->api->StreamSend(stream->handle,
         send == NULL ? NULL : &send->buffer, send == NULL ? 0 : 1, flags, send);
+    if (QUIC_SUCCEEDED(status)) {
+        stream->unsent_bytes += (uint64_t)length;
+        anchor->unsent_bytes += (uint64_t)length;
+    }
     pthread_mutex_unlock(&anchor->lock);
     if (QUIC_FAILED(status)) {
         free(send);
         anchor_throw_unsupported(env, "MsQuic stream send failed");
-    } else {
     }
+}
+
+/*
+ * Whether a file may queue more. If not, the next room is announced with
+ * onSendRoom. A stream that's gone has room, so that its next send fails.
+ */
+JNIEXPORT jboolean JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativeHasSendRoom(JNIEnv *env, jobject instance, jlong handle, jlong stream_id) {
+    (void)env; (void)instance;
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    pthread_mutex_lock(&anchor->lock);
+    anchor_stream_t *stream = anchor_find_stream_locked(anchor, (uint64_t)stream_id);
+    int room = stream == NULL || (stream->unsent_bytes < ANCHOR_STREAM_SEND_LIMIT &&
+        anchor->unsent_bytes < ANCHOR_TOTAL_SEND_LIMIT);
+    if (!room) anchor->sender_waiting = 1;
+    pthread_mutex_unlock(&anchor->lock);
+    return room ? JNI_TRUE : JNI_FALSE;
+}
+
+/* Drops what the stream still holds and tells the peer it won't be finished. */
+JNIEXPORT void JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativeAbortStream(JNIEnv *env, jobject instance, jlong handle, jlong stream_id) {
+    (void)env; (void)instance;
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    pthread_mutex_lock(&anchor->lock);
+    anchor_stream_t *stream = anchor_find_stream_locked(anchor, (uint64_t)stream_id);
+    if (stream != NULL) {
+        anchor->api->StreamShutdown(stream->handle, QUIC_STREAM_SHUTDOWN_FLAG_ABORT, 0);
+    }
+    pthread_mutex_unlock(&anchor->lock);
 }
 
 JNIEXPORT void JNICALL
