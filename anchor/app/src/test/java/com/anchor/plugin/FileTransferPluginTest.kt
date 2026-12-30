@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
 import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -12,6 +13,7 @@ import android.provider.MediaStore
 import androidx.test.platform.app.InstrumentationRegistry
 import com.anchor.core.MessageBroker
 import com.google.protobuf.ByteString
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -30,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.anchor.sdk.AcceptedQuicConnection
+import org.anchor.sdk.AnchorCapability
 import org.anchor.sdk.AnchorSession
 import org.anchor.sdk.FilesProtocol
 import org.anchor.sdk.QuicConnectRequest
@@ -63,12 +66,13 @@ private const val FILES_CAPABILITY = 1L
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class FileTransferPluginTest {
-    private val context: Context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val context = GrantingContext(InstrumentationRegistry.getInstrumentation().targetContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val transport = FakeTransport()
     private val plugin = FileTransferPlugin(MessageBroker(), context)
     private lateinit var downloads: FakeDownloads
     private lateinit var session: AnchorSession
+    private lateinit var capability: AnchorCapability
 
     @Before
     fun connect() = runBlocking {
@@ -91,9 +95,8 @@ class FileTransferPluginTest {
             SessionIdentity(ByteArray(32) { 1 }, "phone", 2, listOf(FilesProtocol.endpointAdvertisement())),
         )
         plugin.start(scope)
-        plugin.attachSdkSession(
-            session.acceptCapability(1, FILES_CAPABILITY, FilesProtocol.ENDPOINT_ID, FilesProtocol.CAPABILITY_NAME, 1),
-        )
+        capability = session.acceptCapability(1, FILES_CAPABILITY, FilesProtocol.ENDPOINT_ID, FilesProtocol.CAPABILITY_NAME, 1)
+        plugin.attachSdkSession(capability)
     }
 
     @After
@@ -271,6 +274,80 @@ class FileTransferPluginTest {
     }
 
     @Test
+    fun aSharedAlbumIsSentAfterTheShareScreenCloses() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        val album = List(100) { shared("$it.jpg", ByteArray(1_000)) }
+
+        // The same photo can be picked twice.
+        plugin.sendShared(album + album.first())
+        context.closeShareScreen()
+
+        waitUntil { transport.opened() == 101 && !plugin.isBusy }
+        assertEquals(emptyList<String>(), notifications())
+        assertEquals(100, transport.sent().size)
+        assertEquals("sent, including the repeated one", 101, transport.opened())
+        assertNothingLeftBehind()
+        assertEquals("still readable", emptySet<Uri>(), context.kept())
+    }
+
+    @Test
+    fun filesThatCannotBeReadAreReportedAndTheRestAreSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        val gone = source("gone.jpg") { throw SecurityException("no access") }
+        plugin.sendShared(listOf(gone, shared("fine.jpg", ByteArray(1_000))))
+        context.closeShareScreen()
+
+        waitUntil { notifications().isNotEmpty() && plugin.history.value.isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertEquals(setOf("fine.jpg"), transport.sent().keys)
+        assertEquals(emptySet<Uri>(), context.kept())
+    }
+
+    @Test
+    fun anAlbumCutOffByADisconnectIsReportedAndTheNextOneIsSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        val closed = AtomicLong()
+        val photo = ByteArray(5_000_000)
+        val album = List(40) { index ->
+            shared("$index.jpg") {
+                object : ByteArrayInputStream(photo) {
+                    override fun close() { closed.incrementAndGet() }
+                }
+            }
+        }
+        plugin.sendShared(album)
+        context.closeShareScreen()
+        waitUntil { transport.offered() >= 16 }
+        plugin.onTransportStopped()
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("40 files not sent"), notifications())
+        assertEquals("closed", 40L, closed.get())
+        assertEquals(emptySet<Uri>(), context.kept())
+        assertNothingLeftBehind()
+
+        plugin.attachSdkSession(capability)
+        transport.decision = true
+        plugin.sendShared(listOf(shared("next.jpg", ByteArray(1_000))))
+        context.closeShareScreen()
+        waitUntil { transport.sent().containsKey("next.jpg") }
+        assertTrue(transport.sent().containsKey("next.jpg"))
+    }
+
+    @Test
+    fun aFileSharedBeforeThePcIsReadyIsReported() = runBlocking {
+        plugin.onTransportStopped()
+        plugin.sendShared(listOf(shared("early.jpg", ByteArray(1_000))))
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertTrue(plugin.history.value.isEmpty())
+        assertEquals(emptySet<Uri>(), context.kept())
+    }
+
+    @Test
     fun aFileThatNeverFullyArrivesIsNotListedAsSent() = runBlocking {
         routeLikeNetworkPlugin()
         transport.decision = true
@@ -359,6 +436,18 @@ class FileTransferPluginTest {
         assertNothingLeftBehind()
     }
 
+    /** A file that can be read only while the share screen is open, or while Anchor keeps its permission. */
+    private fun shared(name: String, open: () -> InputStream): Uri {
+        val uri = Uri.parse("content://test/$name")
+        context.share(uri)
+        return source(name) {
+            if (!context.canRead(uri)) throw SecurityException("no access to $uri")
+            open()
+        }
+    }
+
+    private fun shared(name: String, bytes: ByteArray): Uri = shared(name) { bytes.inputStream() }
+
     private fun source(name: String, bytes: ByteArray): Uri = source(name) { bytes.inputStream() }
 
     private fun onDisk(bytes: ByteArray) = File.createTempFile("source-", null, context.filesDir).apply { writeBytes(bytes) }
@@ -388,6 +477,28 @@ class FileTransferPluginTest {
 
     private suspend fun waitUntil(condition: () -> Boolean) {
         withTimeoutOrNull(15_000) { while (!condition()) delay(20) }
+    }
+}
+
+/** Gives and takes back permission to read shared files as Android does. */
+private class GrantingContext(base: Context) : ContextWrapper(base) {
+    private val shared = mutableSetOf<Uri>()
+    private val kept = mutableSetOf<Uri>()
+
+    @Synchronized fun share(uri: Uri) { shared += uri }
+    @Synchronized fun closeShareScreen() = shared.clear()
+    @Synchronized fun canRead(uri: Uri) = uri in shared || uri in kept
+    @Synchronized fun kept(): Set<Uri> = kept.toSet()
+
+    @Synchronized
+    override fun grantUriPermission(toPackage: String, uri: Uri, modeFlags: Int) {
+        if (!canRead(uri)) throw SecurityException("no access to $uri")
+        kept += uri
+    }
+
+    @Synchronized
+    override fun revokeUriPermission(targetPackage: String, uri: Uri, modeFlags: Int) {
+        kept -= uri
     }
 }
 
