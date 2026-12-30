@@ -95,6 +95,10 @@ impl CommandsHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(CommandsState::default());
 
+        peers.answer_capability(
+            anchor_sdk::commands::CAPABILITY_NAME,
+            anchor_sdk::commands::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
         let disc_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -216,7 +220,6 @@ impl CommandsHandle {
                         };
                         let id = OperationId(ids.next());
                         if let Ok(cid) = crate::wire::ensure_capability_open(
-                            &peers,
                             peer,
                             session_gen,
                             &session,
@@ -267,27 +270,16 @@ impl CommandsHandle {
                         event,
                     } => match event {
                         SessionEvent::CapabilityOpenRequested {
-                            request_id,
                             capability_session_id,
-                            endpoint_id,
                             capability_name,
                             capability_major,
+                            ..
                         } if capability_name == anchor_sdk::commands::CAPABILITY_NAME
                             && capability_major == anchor_sdk::commands::CAPABILITY_MAJOR =>
                         {
                             if let Ok(Some((cur_gen, session))) =
                                 peers.session_for(peer, LinkPreference::Fastest).await
                                 && cur_gen == generation
-                                && session
-                                    .accept_capability_open(
-                                        request_id,
-                                        capability_session_id,
-                                        &endpoint_id,
-                                        &capability_name,
-                                        capability_major,
-                                    )
-                                    .await
-                                    .is_ok()
                             {
                                 open_outbound
                                     .entry((peer, generation))

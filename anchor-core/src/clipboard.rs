@@ -3,10 +3,10 @@
 //! protobuf record dispatch. Receiving a clipboard item from a peer applies it
 //! locally once and NEVER triggers forwarding to other peers.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use anchor_sdk::{
-    LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, clipboard,
+    LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, clipboard,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -33,6 +33,8 @@ pub struct ClipboardState {
     pub last_applied_png: Option<bytes::Bytes>,
     pub last_applied_png_hash: Option<[u8; 32]>,
     pub outbound_sent_count: u64,
+    /// Whether the latest local copy reached any device.
+    pub last_copy_sent: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -87,12 +89,7 @@ enum Cmd {
     },
     WireEvent {
         peer: PeerId,
-        generation: SessionGen,
         event: SessionEvent,
-    },
-    PeerDisconnected {
-        peer: PeerId,
-        generation: SessionGen,
     },
     ClearHistory,
 }
@@ -109,6 +106,7 @@ impl ClipboardHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let (state_tx, state_rx) = watch::channel(ClipboardState::default());
 
+        peers.answer_capability(clipboard::CAPABILITY_NAME, clipboard::CAPABILITY_MAJOR);
         let mut peer_events = peers.subscribe();
         let ev_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -116,20 +114,14 @@ impl ClipboardHandle {
                 match peer_events.recv().await {
                     Ok(PeerEvent::SessionEvent {
                         peer,
-                        generation,
                         event,
+                        ..
                     }) => {
                         let _ = ev_tx
                             .send(Cmd::WireEvent {
                                 peer,
-                                generation,
                                 event,
                             })
-                            .await;
-                    }
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        let _ = ev_tx
-                            .send(Cmd::PeerDisconnected { peer, generation })
                             .await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -243,7 +235,7 @@ impl ClipboardHandle {
 
     /// Handle a local OS clipboard change: suppresses echoes of text recently
     /// applied from a remote peer or already sent, and sends fresh local copies
-    /// to `targets`. Returns `Ok(true)` if sent, `Ok(false)` if suppressed.
+    /// to `targets`. Returns whether it was sent to any of them.
     pub async fn on_local_copy(
         &self,
         text: impl Into<String>,
@@ -257,20 +249,18 @@ impl ClipboardHandle {
         if state.last_applied_text.as_deref() == Some(text.as_str()) {
             return Ok(false);
         }
-        if state
-            .history
-            .first()
-            .is_some_and(|item| item.source.is_none() && item.png.is_none() && item.text == text)
+        if state.last_copy_sent
+            && state.history.first().is_some_and(|item| item.source.is_none() && item.png.is_none() && item.text == text)
         {
             return Ok(false);
         }
-        self.send_text(text, targets).await.map(|_| true)
+        self.send_text(text, targets).await.map(|(_, results)| any_sent(&results))
     }
 
     /// Handle a local OS PNG clipboard change: validates PNG magic bytes and
     /// size (`<= 64 MiB`), suppresses echoes of PNGs recently applied from a
     /// remote peer or already sent, and sends fresh local copies to `targets`.
-    /// Returns `Ok(true)` if sent, `Ok(false)` if suppressed.
+    /// Returns whether it was sent to any of them.
     pub async fn publish_local_png(
         &self,
         png: Vec<u8>,
@@ -288,19 +278,21 @@ impl ClipboardHandle {
         {
             return Ok(false);
         }
-        if state
-            .history
-            .first()
-            .is_some_and(|item| item.source.is_none() && item.hash == hash_hex)
+        if state.last_copy_sent
+            && state.history.first().is_some_and(|item| item.source.is_none() && item.hash == hash_hex)
         {
             return Ok(false);
         }
-        self.send_png(png, targets).await.map(|_| true)
+        self.send_png(png, targets).await.map(|(_, results)| any_sent(&results))
     }
 
     pub async fn clear_history(&self) {
         let _ = self.cmd_tx.send(Cmd::ClearHistory).await;
     }
+}
+
+fn any_sent(results: &[(PeerId, OperationState)]) -> bool {
+    results.iter().any(|(_, state)| *state == OperationState::Sent)
 }
 
 async fn run_clipboard_actor(
@@ -313,8 +305,6 @@ async fn run_clipboard_actor(
     let mut state = ClipboardState::default();
     let mut seen_order: VecDeque<(PeerId, OperationId)> = VecDeque::new();
     let mut seen_set: HashSet<(PeerId, OperationId)> = HashSet::new();
-    // Cached open outbound capability_session_id per (peer, session_gen).
-    let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -339,12 +329,12 @@ async fn run_clipboard_actor(
                 let encoded = clipboard::encode_text(local_node_id, op_id.0, text);
                 let results = send_publish_record(
                     &peers,
-                    &mut open_outbound,
                     &mut state,
                     &targets,
                     Publication::Record(&encoded),
                 )
                 .await;
+                state.last_copy_sent = any_sent(&results);
                 let _ = state_tx.send(state.clone());
                 let _ = reply.send(Ok((op_id, results)));
             }
@@ -385,12 +375,12 @@ async fn run_clipboard_actor(
                 };
                 let results = send_publish_record(
                     &peers,
-                    &mut open_outbound,
                     &mut state,
                     &targets,
                     publication,
                 )
                 .await;
+                state.last_copy_sent = any_sent(&results);
                 let _ = state_tx.send(state.clone());
                 let _ = reply.send(Ok((op_id, results)));
             }
@@ -442,39 +432,8 @@ async fn run_clipboard_actor(
             }
             Cmd::WireEvent {
                 peer,
-                generation,
                 event,
             } => match event {
-                SessionEvent::CapabilityOpenRequested {
-                    request_id,
-                    capability_session_id,
-                    endpoint_id,
-                    capability_name,
-                    capability_major,
-                } if capability_name == clipboard::CAPABILITY_NAME
-                    && capability_major == clipboard::CAPABILITY_MAJOR =>
-                {
-                    if let Ok(Some((cur_gen, session))) =
-                        peers.session_for(peer, LinkPreference::Fastest).await
-                        && cur_gen == generation
-                        && session
-                            .accept_capability_open(
-                                request_id,
-                                capability_session_id,
-                                &endpoint_id,
-                                &capability_name,
-                                capability_major,
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        // Capability sessions are bidirectional: reuse this open
-                        // session for Desktop -> Phone sends as well!
-                        open_outbound
-                            .entry((peer, generation))
-                            .or_insert(capability_session_id);
-                    }
-                }
                 SessionEvent::CapabilityRecord {
                     type_url, payload, ..
                 } if type_url == clipboard::PUBLISH_TYPE_URL => {
@@ -511,9 +470,6 @@ async fn run_clipboard_actor(
                 }
                 _ => {}
             },
-            Cmd::PeerDisconnected { peer, generation } => {
-                open_outbound.remove(&(peer, generation));
-            }
             Cmd::ClearHistory => {
                 state.history.clear();
                 let _ = state_tx.send(state.clone());
@@ -529,7 +485,6 @@ enum Publication<'a> {
 
 async fn send_publish_record(
     peers: &PeersHandle,
-    open_outbound: &mut HashMap<(PeerId, SessionGen), u64>,
     state: &mut ClipboardState,
     targets: &[PeerId],
     publication: Publication<'_>,
@@ -537,7 +492,7 @@ async fn send_publish_record(
     let mut results = Vec::with_capacity(targets.len());
 
     for &target in targets {
-        let Some((session_gen, session)) = peers
+        let Some((_, session)) = peers
             .session_for(target, LinkPreference::Fastest)
             .await
             .ok()
@@ -552,77 +507,10 @@ async fn send_publish_record(
             continue;
         };
 
-        // Ensure clipboard capability is open on this session.
-        let cap_id = if let Some(&existing) = open_outbound.get(&(target, session_gen)) {
-            Ok(existing)
-        } else if let Some((ep_id, _)) = session.peer().find_capability(
-            None,
-            clipboard::CAPABILITY_NAME,
-            clipboard::CAPABILITY_MAJOR,
-        ) {
-            let ep_id = ep_id.to_string();
-            let mut wait_rx = peers.subscribe();
-            match session
-                .request_capability_open(
-                    &ep_id,
-                    clipboard::CAPABILITY_NAME,
-                    clipboard::CAPABILITY_MAJOR,
-                )
-                .await
-            {
-                Ok((req_id, cid)) => {
-                    // Wait for CapabilityOpened per anchor/2 contract before sending records.
-                    let opened = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        async {
-                            loop {
-                                match wait_rx.recv().await {
-                                    Ok(PeerEvent::SessionEvent {
-                                        peer: ev_peer,
-                                        generation: ev_gen,
-                                        event:
-                                            SessionEvent::CapabilityOpened {
-                                                response_to,
-                                                capability_session_id,
-                                            },
-                                    }) if ev_peer == target
-                                        && ev_gen == session_gen
-                                        && response_to == req_id
-                                        && capability_session_id == cid =>
-                                    {
-                                        return Ok(cid);
-                                    }
-                                    Ok(PeerEvent::Disconnected {
-                                        peer: ev_peer,
-                                        generation: ev_gen,
-                                    }) if ev_peer == target && ev_gen == session_gen => {
-                                        return Err("peer disconnected".to_string());
-                                    }
-                                    Err(broadcast::error::RecvError::Closed) => {
-                                        return Err("event bus closed".to_string());
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        },
-                    )
-                    .await;
-                    match opened {
-                        Ok(Ok(cid)) => {
-                            open_outbound.insert((target, session_gen), cid);
-                            Ok(cid)
-                        }
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err("timed out waiting for CapabilityOpened".into()),
-                    }
-                }
-                Err(e) => Err(e.to_string()),
-            }
-        } else {
-            Err("peer does not advertise clipboard".into())
-        };
-
-        match cap_id {
+        let opened = session
+            .open_capability(clipboard::CAPABILITY_NAME, clipboard::CAPABILITY_MAJOR)
+            .await;
+        match opened {
             Ok(cid) => {
                 let send = async {
                     match &publication {
@@ -653,7 +541,6 @@ async fn send_publish_record(
                         results.push((target, OperationState::Sent));
                     }
                     Err(e) => {
-                        open_outbound.remove(&(target, session_gen));
                         results.push((
                             target,
                             OperationState::Failed {
@@ -663,8 +550,8 @@ async fn send_publish_record(
                     }
                 }
             }
-            Err(reason) => {
-                results.push((target, OperationState::Failed { reason }));
+            Err(e) => {
+                results.push((target, OperationState::Failed { reason: e.to_string() }));
             }
         }
     }

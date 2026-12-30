@@ -34,7 +34,7 @@ use std::{
 
 use anchor_core::{AnchorCore, CameraHandle, CameraState};
 use anchor_sdk::{
-    LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, SessionGen, camera,
+    LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, camera,
     v2::capabilities::camera::{
         CameraState as V2CameraState, CameraStatus, camera_control::Kind as CameraControlKind,
     },
@@ -307,7 +307,6 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
     let mut cam_watch = core.camera.watch();
     let mut last_cam_state = cam_watch.borrow().clone();
 
-    let mut open_caps: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut active_flows: HashMap<PeerId, ActiveFlow> = HashMap::new();
     let mut active_streaming_peer: Option<PeerId> = None;
 
@@ -315,8 +314,7 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
         tokio::select! {
             ev = peer_events.recv() => {
                 match ev {
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        open_caps.remove(&(peer, generation));
+                    Ok(PeerEvent::Disconnected { peer, .. }) => {
                         if let Some(flow) = active_flows.remove(&peer) {
                             flow.task.abort();
                         }
@@ -326,31 +324,12 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
                     }
                     Ok(PeerEvent::SessionEvent { peer, generation, event }) => {
                         match event {
-                            SessionEvent::CapabilityOpenRequested {
-                                capability_session_id,
-                                capability_name,
-                                capability_major,
-                                ..
-                            } if capability_name == camera::CAPABILITY_NAME
-                                && capability_major == camera::CAPABILITY_MAJOR =>
-                            {
-                                open_caps.insert((peer, generation), capability_session_id);
-                            }
-                            SessionEvent::CapabilityClosed {
-                                capability_session_id,
-                                ..
-                            } => {
-                                open_caps.retain(|(p, _), cid| {
-                                    !(*p == peer && *cid == capability_session_id)
-                                });
-                            }
                             SessionEvent::DatagramFlowOpenRequested {
                                 capability_session_id,
                                 flow_id,
                                 payload_type_url,
                                 ..
                             } if payload_type_url == camera::FRAME_TYPE_URL => {
-                                open_caps.insert((peer, generation), capability_session_id);
                                 if let Some(prev) = active_flows.remove(&peer) {
                                     prev.task.abort();
                                 }
@@ -443,14 +422,14 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
                             kind: CameraControlKind::Stop as i32,
                             ..Default::default()
                         };
-                        let _ = send_camera_control(&core.peers, old_peer, stop, &mut open_caps).await;
+                        let _ = send_camera_control(&core.peers, old_peer, stop).await;
                     }
                     if let Some(new_peer) = next_state.source_peer {
                         let start = camera::CameraControl {
                             kind: CameraControlKind::Start as i32,
                             ..Default::default()
                         };
-                        let _ = send_camera_control(&core.peers, new_peer, start, &mut open_caps).await;
+                        let _ = send_camera_control(&core.peers, new_peer, start).await;
                     }
                 }
 
@@ -467,7 +446,7 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
 
                 for control in controls {
                     let kind = control.kind;
-                    match send_camera_control(&core.peers, peer, control, &mut open_caps).await {
+                    match send_camera_control(&core.peers, peer, control).await {
                         Ok(()) => {
                             core.system.push_log(format!(
                                 "camera: sent control kind={kind} to peer {:02x}{:02x}…",
@@ -610,9 +589,8 @@ async fn send_camera_control(
     peers: &PeersHandle,
     peer: PeerId,
     control: camera::CameraControl,
-    open_caps: &mut HashMap<(PeerId, SessionGen), u64>,
 ) -> Result<(), String> {
-    let Some((session_gen, session)) = peers
+    let Some((_, session)) = peers
         .session_for(peer, LinkPreference::QuicOnly)
         .await
         .map_err(|e| e.to_string())?
@@ -620,83 +598,18 @@ async fn send_camera_control(
         return Err("peer not connected over QUIC".into());
     };
 
-    let cid = ensure_camera_capability_open(peers, peer, session_gen, &session, open_caps).await?;
+    let cid = session
+        .open_capability(camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR)
+        .await
+        .map_err(|e| e.to_string())?;
     let payload = camera::encode_control(control);
     if let Err(err) = session
         .send_record(cid, camera::CONTROL_TYPE_URL, payload)
         .await
     {
-        open_caps.remove(&(peer, session_gen));
         return Err(err.to_string());
     }
     Ok(())
-}
-
-async fn ensure_camera_capability_open(
-    peers: &PeersHandle,
-    peer: PeerId,
-    session_gen: SessionGen,
-    session: &Session,
-    cache: &mut HashMap<(PeerId, SessionGen), u64>,
-) -> Result<u64, String> {
-    if let Some(&cid) = cache.get(&(peer, session_gen)) {
-        return Ok(cid);
-    }
-
-    let Some((ep_id, _)) =
-        session
-            .peer()
-            .find_capability(None, camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR)
-    else {
-        return Err(format!(
-            "peer does not advertise {}@{}",
-            camera::CAPABILITY_NAME,
-            camera::CAPABILITY_MAJOR
-        ));
-    };
-    let ep_id = ep_id.to_string();
-    let mut wait_rx = peers.subscribe();
-    let (req_id, cid) = session
-        .request_capability_open(&ep_id, camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let opened = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match wait_rx.recv().await {
-                Ok(PeerEvent::SessionEvent {
-                    peer: ev_peer,
-                    generation: ev_gen,
-                    event:
-                        SessionEvent::CapabilityOpened {
-                            response_to,
-                            capability_session_id,
-                        },
-                }) if ev_peer == peer
-                    && ev_gen == session_gen
-                    && response_to == req_id
-                    && capability_session_id == cid =>
-                {
-                    return Ok(cid);
-                }
-                Ok(PeerEvent::Disconnected {
-                    peer: ev_peer,
-                    generation: ev_gen,
-                }) if ev_peer == peer && ev_gen == session_gen => {
-                    return Err("peer disconnected".to_string());
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    return Err("event bus closed".to_string());
-                }
-                _ => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| "timed out waiting for camera CapabilityOpened".to_string())??;
-
-    cache.insert((peer, session_gen), opened);
-    Ok(opened)
 }
 
 /// Pure diff helper that translates `CameraState` changes into typed

@@ -321,6 +321,7 @@ impl BluetoothHandle {
     pub fn start(peers: PeersHandle, backend: Arc<dyn BluetoothBackend>) -> Self {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<BtCmd>(64);
         let (state_tx, state_rx) = watch::channel(BluetoothState::default());
+        peers.answer_capability(calls::CAPABILITY_NAME, calls::CAPABILITY_MAJOR);
 
         tokio::spawn(async move {
             let mut state = BluetoothState::default();
@@ -448,31 +449,15 @@ impl BluetoothHandle {
                                 peer,
                                 generation,
                                 event: SessionEvent::CapabilityOpenRequested {
-                                    request_id,
                                     capability_session_id,
-                                    endpoint_id,
                                     capability_name,
                                     capability_major,
+                                    ..
                                 },
                             }) if capability_name == calls::CAPABILITY_NAME
                                 && capability_major == calls::CAPABILITY_MAJOR =>
                             {
-                                if let Ok(Some((cur_gen, session))) =
-                                    peers.session_for(peer, LinkPreference::Fastest).await
-                                    && cur_gen == generation
-                                    && session
-                                        .accept_capability_open(
-                                            request_id,
-                                            capability_session_id,
-                                            &endpoint_id,
-                                            &capability_name,
-                                            capability_major,
-                                        )
-                                        .await
-                                        .is_ok()
-                                {
-                                    open_call_caps.insert((peer, generation), capability_session_id);
-                                }
+                                open_call_caps.insert((peer, generation), capability_session_id);
                             }
                             Ok(PeerEvent::SessionEvent {
                                 peer,
@@ -730,7 +715,6 @@ impl BluetoothHandle {
                                 Some(c) => c,
                                 None => {
                                     crate::wire::ensure_capability_open(
-                                        &peers,
                                         peer,
                                         cur_gen,
                                         &session,
@@ -797,7 +781,6 @@ impl BluetoothHandle {
                                         Some(c) => c,
                                         None => {
                                             crate::wire::ensure_capability_open(
-                                                &peers,
                                                 peer,
                                                 cur_gen,
                                                 &session,

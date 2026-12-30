@@ -17,7 +17,6 @@ use std::{
 use anchor_core::{AnchorCore, CapabilityStatus};
 use anchor_sdk::{PeerConnectionState, clipboard as sdk_clipboard};
 use anchor_wl_clipboard::{ClipboardEvent, ClipboardWatcherBuilder, ClipboardWriter, MimeType};
-use sha2::{Digest, Sha256};
 use tokio::runtime::Handle as TokioHandle;
 
 /// How long the clipboard must stay the same after a burst of changes.
@@ -41,13 +40,6 @@ fn last_local_cache() -> &'static RwLock<Option<String>> {
 
 fn last_local_png_cache() -> &'static RwLock<Option<Vec<u8>>> {
     LAST_LOCAL_PNG.get_or_init(|| RwLock::new(None))
-}
-
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let digest = Sha256::digest(data);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
 }
 
 fn local_writer() -> Result<&'static ClipboardWriter, String> {
@@ -229,17 +221,8 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
                 }
             };
 
-            let mut last_forwarded_text: Option<String> = None;
-            let mut last_forwarded_png_hash: Option<[u8; 32]> = None;
             let mut burst = Burst::default();
-            let mut forward = |local| match local {
-                PendingLocal::Text(text) => {
-                    forward_if_changed(&core, &rt, &mut last_forwarded_text, text);
-                }
-                PendingLocal::Png(png) => {
-                    forward_png_if_changed(&core, &rt, &mut last_forwarded_png_hash, png);
-                }
-            };
+            let forward = |local| forward(&core, &rt, local);
 
             loop {
                 let event = match burst.deadline {
@@ -342,25 +325,10 @@ pub fn spawn_bridge(core: AnchorCore, rt: TokioHandle) {
         .ok();
 }
 
-fn forward_if_changed(
-    core: &AnchorCore,
-    rt: &TokioHandle,
-    last_forwarded: &mut Option<String>,
-    text: String,
-) {
+fn forward(core: &AnchorCore, rt: &TokioHandle, local: PendingLocal) {
     if !is_auto_send_enabled() {
         return;
     }
-    if last_forwarded.as_deref() == Some(text.as_str()) {
-        return;
-    }
-    // Skip echoing back text we just applied from a remote peer.
-    if core.clipboard.state().last_applied_text.as_deref() == Some(text.as_str()) {
-        *last_forwarded = Some(text);
-        return;
-    }
-    *last_forwarded = Some(text.clone());
-
     let targets: Vec<_> = core
         .peers
         .peers()
@@ -374,56 +342,15 @@ fn forward_if_changed(
 
     let clipboard = core.clipboard.clone();
     let system = core.system.clone();
-    let count = targets.len();
     rt.spawn(async move {
-        if let Ok(true) = clipboard.on_local_copy(text, &targets).await {
-            system.push_log(format!(
-                "clipboard auto-sent to {count} connected device(s)"
-            ));
-        }
-    });
-}
-
-fn forward_png_if_changed(
-    core: &AnchorCore,
-    rt: &TokioHandle,
-    last_forwarded_hash: &mut Option<[u8; 32]>,
-    png: Vec<u8>,
-) {
-    if !is_auto_send_enabled() {
-        return;
-    }
-    let hash = sha256_bytes(&png);
-    if *last_forwarded_hash == Some(hash) {
-        return;
-    }
-    // Skip echoing back a PNG we just applied from a remote peer.
-    if core.clipboard.state().last_applied_png_hash == Some(hash) {
-        *last_forwarded_hash = Some(hash);
-        return;
-    }
-    *last_forwarded_hash = Some(hash);
-
-    let targets: Vec<_> = core
-        .peers
-        .peers()
-        .into_iter()
-        .filter(|p| matches!(p.connection, PeerConnectionState::Connected { .. }))
-        .map(|p| p.id)
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
-
-    let clipboard = core.clipboard.clone();
-    let system = core.system.clone();
-    let count = targets.len();
-    let len = png.len();
-    rt.spawn(async move {
-        if let Ok(true) = clipboard.publish_local_png(png, &targets).await {
-            system.push_log(format!(
-                "clipboard PNG ({len} B) auto-sent to {count} connected device(s)"
-            ));
+        let sent = match local {
+            PendingLocal::Text(text) => clipboard.on_local_copy(text, &targets).await,
+            PendingLocal::Png(png) => clipboard.publish_local_png(png, &targets).await,
+        };
+        match sent {
+            Ok(true) => system.push_log("clipboard auto-sent"),
+            Ok(false) => {}
+            Err(err) => system.push_log(format!("clipboard not sent: {err}")),
         }
     });
 }

@@ -202,6 +202,10 @@ impl SmsHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(SmsState::default());
 
+        peers.answer_capability(
+            anchor_sdk::sms::CAPABILITY_NAME,
+            anchor_sdk::sms::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
         let disc_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -238,7 +242,6 @@ impl SmsHandle {
             let mut incoming_sends: Vec<(PeerId, String, String)> = Vec::new();
             let mut conversations: HashMap<PeerId, Vec<SmsThreadSummary>> = HashMap::new();
             let mut messages: HashMap<(PeerId, i64), SmsThreadMessages> = HashMap::new();
-            let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
             let mut cmd_rx = cmd_rx;
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -259,16 +262,9 @@ impl SmsHandle {
                             continue;
                         };
                         let id = OperationId(ids.next());
-                        if let Ok(cid) = crate::wire::ensure_capability_open(
-                            &peers,
-                            peer,
-                            session_gen,
-                            &session,
-                            anchor_sdk::sms::CAPABILITY_NAME,
-                            anchor_sdk::sms::CAPABILITY_MAJOR,
-                            &mut open_outbound,
-                        )
-                        .await
+                        if let Ok(cid) = session
+                            .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
+                            .await
                         {
                             let payload = anchor_sdk::sms::encode_send(anchor_sdk::sms::SmsSend {
                                 client_message_id: id.0.to_string(),
@@ -280,7 +276,6 @@ impl SmsHandle {
                                 .await
                                 .is_err()
                             {
-                                open_outbound.remove(&(peer, session_gen));
                             }
                         }
                         ops.insert(
@@ -305,18 +300,11 @@ impl SmsHandle {
                         let _ = reply.send(Ok(id));
                     }
                     SmsCmd::RequestConversations { peer } => {
-                        if let Ok(Some((session_gen, session))) =
+                        if let Ok(Some((_, session))) =
                             peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = crate::wire::ensure_capability_open(
-                                &peers,
-                                peer,
-                                session_gen,
-                                &session,
-                                anchor_sdk::sms::CAPABILITY_NAME,
-                                anchor_sdk::sms::CAPABILITY_MAJOR,
-                                &mut open_outbound,
-                            )
-                            .await
+                            && let Ok(cid) = session
+                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
+                                .await
                         {
                             let payload = anchor_sdk::sms::encode_conversation_list_request(
                                 anchor_sdk::sms::ConversationListRequest {},
@@ -330,7 +318,6 @@ impl SmsHandle {
                                 .await
                                 .is_err()
                             {
-                                open_outbound.remove(&(peer, session_gen));
                             }
                         }
                     }
@@ -349,18 +336,11 @@ impl SmsHandle {
                             &messages,
                         );
                         let mut sent = false;
-                        if let Ok(Some((session_gen, session))) =
+                        if let Ok(Some((_, session))) =
                             peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = crate::wire::ensure_capability_open(
-                                &peers,
-                                peer,
-                                session_gen,
-                                &session,
-                                anchor_sdk::sms::CAPABILITY_NAME,
-                                anchor_sdk::sms::CAPABILITY_MAJOR,
-                                &mut open_outbound,
-                            )
-                            .await
+                            && let Ok(cid) = session
+                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
+                                .await
                         {
                             let payload = anchor_sdk::sms::encode_conversation_request(
                                 anchor_sdk::sms::ConversationRequest {
@@ -379,7 +359,6 @@ impl SmsHandle {
                             {
                                 Ok(()) => sent = true,
                                 Err(_) => {
-                                    open_outbound.remove(&(peer, session_gen));
                                 }
                             }
                         }
@@ -401,18 +380,11 @@ impl SmsHandle {
                         part_id,
                         transfer_id,
                     } => {
-                        if let Ok(Some((session_gen, session))) =
+                        if let Ok(Some((_, session))) =
                             peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = crate::wire::ensure_capability_open(
-                                &peers,
-                                peer,
-                                session_gen,
-                                &session,
-                                anchor_sdk::sms::CAPABILITY_NAME,
-                                anchor_sdk::sms::CAPABILITY_MAJOR,
-                                &mut open_outbound,
-                            )
-                            .await
+                            && let Ok(cid) = session
+                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
+                                .await
                         {
                             let payload = anchor_sdk::sms::encode_attachment_request(
                                 anchor_sdk::sms::AttachmentRequest {
@@ -429,7 +401,6 @@ impl SmsHandle {
                                 .await
                                 .is_err()
                             {
-                                open_outbound.remove(&(peer, session_gen));
                             }
                         }
                     }
@@ -456,7 +427,6 @@ impl SmsHandle {
                         }
                     }
                     SmsCmd::PeerDisconnected { peer, generation } => {
-                        open_outbound.remove(&(peer, generation));
                         let mut changed = false;
                         for op in ops.values_mut() {
                             if op.peer == peer
@@ -490,41 +460,19 @@ impl SmsHandle {
                         event,
                     } => match event {
                         SessionEvent::CapabilityOpenRequested {
-                            request_id,
-                            capability_session_id,
-                            endpoint_id,
                             capability_name,
                             capability_major,
+                            ..
                         } if capability_name == anchor_sdk::sms::CAPABILITY_NAME
                             && capability_major == anchor_sdk::sms::CAPABILITY_MAJOR =>
                         {
-                            if let Ok(Some((cur_gen, session))) =
-                                peers.session_for(peer, LinkPreference::Fastest).await
-                                && cur_gen == generation
-                                && session
-                                    .accept_capability_open(
-                                        request_id,
-                                        capability_session_id,
-                                        &endpoint_id,
-                                        &capability_name,
-                                        capability_major,
-                                    )
-                                    .await
-                                    .is_ok()
-                            {
-                                // Capability sessions are bidirectional: reuse this open
-                                // session for Desktop -> Phone requests & sends as well.
-                                open_outbound
-                                    .entry((peer, generation))
-                                    .or_insert(capability_session_id);
-                                // Auto-request conversation list shortly after open so
-                                // threads populate immediately when a phone connects.
-                                let tx = auto_req_tx.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                                    let _ = tx.send(SmsCmd::RequestConversations { peer }).await;
-                                });
-                            }
+                            // Auto-request conversation list shortly after open so
+                            // threads populate immediately when a phone connects.
+                            let tx = auto_req_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                let _ = tx.send(SmsCmd::RequestConversations { peer }).await;
+                            });
                         }
                         SessionEvent::CapabilityRecord {
                             capability_session_id,

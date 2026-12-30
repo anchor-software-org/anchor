@@ -312,6 +312,7 @@ impl DisplayHandle {
         let (stream_tx, _) = broadcast::channel(64);
 
         // Forward peer disconnect & wire events into the Display actor.
+        peers.answer_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR);
         let mut peer_events = peers.subscribe();
         let disc_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -587,7 +588,6 @@ async fn run_display_actor(
 
                 // Open org.anchor.screen@1 over QUIC and send ScreenStart.
                 if let Ok(cid) = crate::wire::ensure_capability_open(
-                    &peers,
                     peer,
                     session_gen,
                     &session,
@@ -801,27 +801,16 @@ async fn run_display_actor(
                 event,
             } => match event {
                 SessionEvent::CapabilityOpenRequested {
-                    request_id,
                     capability_session_id,
-                    endpoint_id,
                     capability_name,
                     capability_major,
+                    ..
                 } if capability_name == screen::CAPABILITY_NAME
                     && capability_major == screen::CAPABILITY_MAJOR =>
                 {
                     if let Ok(Some((cur_gen, session))) =
                         peers.session_for(peer, LinkPreference::QuicOnly).await
                         && cur_gen == generation
-                        && session
-                            .accept_capability_open(
-                                request_id,
-                                capability_session_id,
-                                &endpoint_id,
-                                &capability_name,
-                                capability_major,
-                            )
-                            .await
-                            .is_ok()
                     {
                         open_outbound
                             .entry((peer, generation))

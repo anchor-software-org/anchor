@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionGen};
+use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
 
 const MAX_SYNCED_THEMES: usize = 64;
@@ -30,7 +30,6 @@ pub struct ThemesState {
 #[derive(Clone)]
 pub struct ThemesHandle {
     peers: PeersHandle,
-    open_outbound: std::sync::Arc<tokio::sync::Mutex<HashMap<(PeerId, SessionGen), u64>>>,
     state_tx: watch::Sender<ThemesState>,
     state_rx: watch::Receiver<ThemesState>,
 }
@@ -38,13 +37,15 @@ pub struct ThemesHandle {
 impl ThemesHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (state_tx, state_rx) = watch::channel(ThemesState::default());
-        let open_outbound = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+        peers.answer_capability(
+            anchor_sdk::device::CAPABILITY_NAME,
+            anchor_sdk::device::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
         let ev_peers = peers.clone();
         let ev_tx = state_tx.clone();
         let ev_rx = state_rx.clone();
-        let ev_cache = open_outbound.clone();
         tokio::spawn(async move {
             loop {
                 match peer_events.recv().await {
@@ -53,11 +54,10 @@ impl ThemesHandle {
                         generation,
                         event:
                             anchor_sdk::SessionEvent::CapabilityOpenRequested {
-                                request_id,
                                 capability_session_id,
-                                endpoint_id,
                                 capability_name,
                                 capability_major,
+                                ..
                             },
                     }) if capability_name == anchor_sdk::device::CAPABILITY_NAME
                         && capability_major == anchor_sdk::device::CAPABILITY_MAJOR =>
@@ -65,23 +65,7 @@ impl ThemesHandle {
                         if let Ok(Some((cur_gen, session))) =
                             ev_peers.session_for(peer, LinkPreference::Fastest).await
                             && cur_gen == generation
-                            && session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await
-                                .is_ok()
                         {
-                            ev_cache
-                                .lock()
-                                .await
-                                .entry((peer, generation))
-                                .or_insert(capability_session_id);
-
                             // Push our local theme catalog to the peer as soon as
                             // `org.anchor.device@1` is established.
                             let snapshot = ev_rx.borrow().clone();
@@ -135,8 +119,7 @@ impl ThemesHandle {
                             });
                         }
                     }
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        ev_cache.lock().await.remove(&(peer, generation));
+                    Ok(PeerEvent::Disconnected { peer, .. }) => {
                         ev_tx.send_modify(|s| {
                             s.remote_by_peer.remove(&peer);
                         });
@@ -149,7 +132,6 @@ impl ThemesHandle {
 
         Self {
             peers,
-            open_outbound,
             state_tx,
             state_rx,
         }
@@ -171,7 +153,7 @@ impl ThemesHandle {
     }
 
     pub async fn push_catalog_to_peer(&self, peer: PeerId) -> Result<(), String> {
-        let Some((session_gen, session)) = self
+        let Some((_, session)) = self
             .peers
             .session_for(peer, LinkPreference::Fastest)
             .await
@@ -180,18 +162,10 @@ impl ThemesHandle {
         else {
             return Err("peer not connected".into());
         };
-        let mut cache = self.open_outbound.lock().await;
-        let cid = crate::wire::ensure_capability_open(
-            &self.peers,
-            peer,
-            session_gen,
-            &session,
-            anchor_sdk::device::CAPABILITY_NAME,
-            anchor_sdk::device::CAPABILITY_MAJOR,
-            &mut cache,
-        )
-        .await?;
-        drop(cache);
+        let cid = session
+            .open_capability(anchor_sdk::device::CAPABILITY_NAME, anchor_sdk::device::CAPABILITY_MAJOR)
+            .await
+            .map_err(|e| e.to_string())?;
         let snapshot = self.state_rx.borrow().clone();
         let payload = encode_catalog(&snapshot);
         session

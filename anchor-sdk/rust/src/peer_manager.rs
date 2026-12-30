@@ -7,8 +7,9 @@
 //! direct IPv4/IPv6 pairing, and enforces live revocation on unpair.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
+    sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -792,7 +793,11 @@ pub struct PeersHandle {
     cmd_tx: mpsc::Sender<ActorCmd>,
     state_rx: watch::Receiver<Vec<PeerSnapshot>>,
     events_tx: broadcast::Sender<PeerEvent>,
+    answered: AnsweredCapabilities,
 }
+
+/// Capabilities to open as soon as a peer asks.
+type AnsweredCapabilities = Arc<RwLock<HashSet<(String, u32)>>>;
 
 impl PeersHandle {
     /// Start a live `PeerManager` actor bound to `config`.
@@ -836,6 +841,7 @@ impl PeersHandle {
             }
         });
 
+        let answered = AnsweredCapabilities::default();
         let actor_events_tx = events_tx.clone();
         let actor_cmd_tx = cmd_tx.clone();
         tokio::spawn(run_actor(
@@ -851,6 +857,7 @@ impl PeersHandle {
             actor_cmd_tx,
             state_tx,
             actor_events_tx,
+            answered.clone(),
         ));
 
         Ok(Self {
@@ -859,7 +866,15 @@ impl PeersHandle {
             cmd_tx,
             state_rx,
             events_tx,
+            answered,
         })
+    }
+
+    /// Opens this capability for any peer that asks, before `CapabilityOpenRequested` is
+    /// published. The peer may be waiting for the answer before it does anything else,
+    /// so it can't depend on a feature that may itself be waiting for the peer.
+    pub fn answer_capability(&self, name: &str, major: u32) {
+        self.answered.write().unwrap().insert((name.to_string(), major));
     }
 
     pub fn local_id(&self) -> PeerId {
@@ -1066,6 +1081,7 @@ async fn run_actor(
     self_tx: mpsc::Sender<ActorCmd>,
     state_tx: watch::Sender<Vec<PeerSnapshot>>,
     events_tx: broadcast::Sender<PeerEvent>,
+    answered: AnsweredCapabilities,
 ) {
     let mut table = PeerTable::new(local.id);
     let mut next_pairing_id = 1u64;
@@ -1333,6 +1349,7 @@ async fn run_actor(
                                     session,
                                     self_tx.clone(),
                                     events_tx.clone(),
+                                    answered.clone(),
                                 );
                                 let _ = state_tx.send(table.snapshots());
                                 let _ = events_tx.send(PeerEvent::Connected {
@@ -1394,6 +1411,7 @@ async fn run_actor(
                             session,
                             self_tx.clone(),
                             events_tx.clone(),
+                            answered.clone(),
                         );
                         let _ = state_tx.send(table.snapshots());
                         let _ = events_tx.send(PeerEvent::Connected {
@@ -1491,6 +1509,7 @@ fn spawn_session_reader(
     session: Session,
     actor_tx: mpsc::Sender<ActorCmd>,
     events_tx: broadcast::Sender<PeerEvent>,
+    answered: AnsweredCapabilities,
 ) {
     tokio::spawn(async move {
         loop {
@@ -1502,6 +1521,9 @@ fn spawn_session_reader(
                     break;
                 }
                 Ok(event) => {
+                    if !answer(&session, &event, &answered).await {
+                        continue;
+                    }
                     let _ = events_tx.send(PeerEvent::SessionEvent {
                         peer,
                         generation,
@@ -1511,6 +1533,38 @@ fn spawn_session_reader(
             }
         }
     });
+}
+
+/// Returns whether to publish the event.
+async fn answer(session: &Session, event: &SessionEvent, answered: &AnsweredCapabilities) -> bool {
+    let SessionEvent::CapabilityOpenRequested {
+        request_id,
+        capability_session_id,
+        endpoint_id,
+        capability_name,
+        capability_major,
+    } = event
+    else {
+        return true;
+    };
+    if !answered.read().unwrap().contains(&(capability_name.clone(), *capability_major)) {
+        return true;
+    }
+    let opened = session
+        .accept_capability_open(
+            *request_id,
+            *capability_session_id,
+            endpoint_id,
+            capability_name,
+            *capability_major,
+        )
+        .await;
+    if let Err(error) = &opened {
+        let _ = session
+            .reject_request(*request_id, v2::ErrorCode::CapabilityUnavailable, error.to_string())
+            .await;
+    }
+    opened.is_ok()
 }
 
 fn now_unix_ms() -> u64 {
