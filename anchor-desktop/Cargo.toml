@@ -39,7 +39,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 ksni = { version = "0.3.8", default-features = false, features = ["async-io"] }
 libc = "0.2"
 log = "0.4"
-mdns-sd = "0.13"
+mdns-sd = "0.20"
 memmap2 = "0.9"
 notify-rust = "4"
 tempfile = "3"
