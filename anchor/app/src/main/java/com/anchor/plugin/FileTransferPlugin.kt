@@ -64,6 +64,9 @@ private const val MAX_SAVING = 4
 /** Files that finish within this long of each other share a notification. */
 private const val NOTIFY_AFTER_MS = 500L
 
+/** How long to wait, once a file is sent, for the PC to say whether it took it. */
+private const val DECISION_WAIT_MS = 5_000L
+
 enum class TransferDirection { SENT, RECEIVED }
 
 /** A recent transfer surfaced in the Files screen. [uri] (when non-null) is
@@ -105,6 +108,8 @@ class FileTransferPlugin(
     private class Connection(val capability: AnchorCapability) {
         val offers = ConcurrentHashMap<String, FilesProtocol.Offer>()
         val streams = ConcurrentHashMap<Long, CompletableDeferred<AnchorStream>>()
+        /** Whether the PC takes each file being sent. */
+        val decisions = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
         /** A stream and the record naming it can come in either order, so whichever is first adds it. */
         fun stream(id: Long): CompletableDeferred<AnchorStream> =
@@ -217,6 +222,10 @@ class FileTransferPlugin(
                     )
                 }.onFailure { error -> Log.w(TAG, "SDK file decision failed: ${error.message}") }
             }
+            FilesProtocol.DECISION_TYPE_URL -> {
+                val decision = runCatching { FilesProtocol.decodeDecision(event.payload) }.getOrNull() ?: return
+                connection.decisions[FileTransferProtocol.toHex(decision.transferId)]?.complete(decision.accepted)
+            }
             FilesProtocol.CONTENT_START_TYPE_URL -> {
                 val start = runCatching { FilesProtocol.decodeContentStart(event.payload) }.getOrNull() ?: return
                 val offer = connection.offers.remove(FileTransferProtocol.toHex(start.transferId))
@@ -270,12 +279,22 @@ class FileTransferPlugin(
 
     private val savedNames = mutableListOf<String>()
     private val failedNames = mutableListOf<String>()
+    private val unsentNames = mutableListOf<String>()
+    private var refused = false
     private var notifyJob: Job? = null
 
+    private fun reportResult(name: String, saved: Boolean) =
+        report { (if (saved) savedNames else failedNames).add(name) }
+
+    private fun reportUnsent(name: String, refusedByPc: Boolean = false) = report {
+        unsentNames.add(name)
+        refused = refused || refusedByPc
+    }
+
     /** Android shows an app's first 50 notifications only, so a burst gets one in total. */
-    private fun reportResult(name: String, saved: Boolean) {
+    private fun report(add: () -> Unit) {
         synchronized(savedNames) {
-            (if (saved) savedNames else failedNames).add(name)
+            add()
             notifyJob?.cancel()
             notifyJob = scope?.launch {
                 delay(NOTIFY_AFTER_MS)
@@ -295,8 +314,15 @@ class FileTransferPlugin(
             1 -> notify("File not received", failedNames.single())
             else -> notify("${failedNames.size} files not received", failedNames.take(20).joinToString())
         }
+        if (unsentNames.isNotEmpty()) {
+            val title = if (unsentNames.size == 1) "File not sent" else "${unsentNames.size} files not sent"
+            val names = unsentNames.take(20).joinToString()
+            notify(title, if (refused) "Too large for the PC, or its disk is full: $names" else names)
+        }
         savedNames.clear()
         failedNames.clear()
+        unsentNames.clear()
+        refused = false
     }
 
     // ── Inbound: desktop → Downloads ─────────────────────────────────────
@@ -439,10 +465,11 @@ class FileTransferPlugin(
             return
         }
         scope.launch(Dispatchers.IO) {
-            if (sdkCapability != null) {
+            val connection = connection
+            if (connection != null) {
                 sending.incrementAndGet()
                 try {
-                    sendFileSdk(uri, sdkCapability!!, smsTransferId)
+                    sendFileSdk(uri, connection, smsTransferId)
                 } finally {
                     sending.decrementAndGet()
                 }
@@ -516,7 +543,8 @@ class FileTransferPlugin(
      *  When [smsTransferId] is set, the offer filename is derived from it (preserving
      *  the original extension) so the desktop's pending-attachment map can claim the
      *  correct SMS row even with concurrent requests. */
-    private suspend fun sendFileSdk(uri: Uri, sdk: AnchorCapability, smsTransferId: String? = null) {
+    private suspend fun sendFileSdk(uri: Uri, connection: Connection, smsTransferId: String? = null) {
+        val sdk = connection.capability
         val resolver = context.contentResolver
         val rawName = queryName(uri) ?: "file"
         val smsHint = smsTransferId?.let { FileTransferProtocol.sanitize(it) }
@@ -529,16 +557,18 @@ class FileTransferPlugin(
             else -> FileTransferProtocol.sanitize(rawName)
         }
         val temp = runCatching { File.createTempFile("anchor-sdk-send-", ".part", context.cacheDir) }.getOrElse {
-            Log.e(TAG, "Cannot stage $name: ${it.message}"); return
+            Log.e(TAG, "Cannot stage $name: ${it.message}"); return reportUnsent(name)
         }
+        val id = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        val decision = CompletableDeferred<Boolean>()
+        connection.decisions[FileTransferProtocol.toHex(id)] = decision
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
         try {
             resolver.openInputStream(uri)?.use { input -> temp.outputStream().use { out ->
                 val buf = ByteArray(FileTransferProtocol.CHUNK_SIZE)
                 while (true) { val n = input.read(buf); if (n < 0) break; if (n == 0) continue; out.write(buf, 0, n); digest.update(buf, 0, n); total += n }
-            } } ?: run { Log.e(TAG, "Cannot open $uri for reading"); return }
-            val id = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+            } } ?: run { throw IOException("cannot open it") }
             val hash = digest.digest()
             Log.i(TAG, "SDK file offer name=$name bytes=$total")
             sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), total, hash))
@@ -550,6 +580,7 @@ class FileTransferPlugin(
                 var current = ByteArray(FileTransferProtocol.CHUNK_SIZE)
                 var count = input.read(current)
                 while (count >= 0) {
+                    if (decision.isCompleted && !decision.await()) throw IOException("the PC refused it")
                     val next = ByteArray(FileTransferProtocol.CHUNK_SIZE)
                     val nextCount = input.read(next)
                     stream.send(current.copyOf(count), finish = nextCount < 0)
@@ -558,11 +589,22 @@ class FileTransferPlugin(
                 }
             }
             sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, hash))
+            if (withTimeoutOrNull(DECISION_WAIT_MS) { decision.await() } == false) {
+                throw IOException("the PC refused it")
+            }
             Log.i(TAG, "Sent \"$name\" through Anchor SDK ($total bytes)")
             record(TransferRecord(name, TransferDirection.SENT, total, System.currentTimeMillis(), uri, guessMime(name)))
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: Exception) {
+            // The PC also stops the stream when it refuses, which can be noticed first.
+            val refusedByPc = withTimeoutOrNull(1_000) { decision.await() } == false
             Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
-        } finally { temp.delete() }
+            reportUnsent(name, refusedByPc)
+        } finally {
+            connection.decisions.remove(FileTransferProtocol.toHex(id))
+            temp.delete()
+        }
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────

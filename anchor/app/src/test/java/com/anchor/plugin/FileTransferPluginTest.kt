@@ -159,13 +159,43 @@ class FileTransferPluginTest {
         assertNothingLeftBehind()
     }
 
+    @Test
+    fun aRefusedFileIsReportedAndLeavesNothingBehind() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = false
+        plugin.sendFile(source("huge.bin", ByteArray(500_000)))
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+
+        assertEquals(listOf("File not sent"), notifications())
+        assertTrue(plugin.history.value.isEmpty())
+        assertNothingLeftBehind()
+    }
+
+    @Test
+    fun anAcceptedFileIsListedAsSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        plugin.sendFile(source("fine.bin", ByteArray(500_000)))
+
+        waitUntil { plugin.history.value.isNotEmpty() && !plugin.isBusy }
+
+        assertEquals(listOf("fine.bin" to 500_000L), plugin.history.value.map { it.name to it.sizeBytes })
+        assertTrue(notifications().isEmpty())
+        assertNothingLeftBehind()
+    }
+
+    private fun source(name: String, bytes: ByteArray): Uri = Uri.parse("content://test/$name").also {
+        shadowOf(context.contentResolver).registerInputStreamSupplier(it) { bytes.inputStream() }
+    }
+
     private fun routeLikeNetworkPlugin() {
         scope.launch { while (true) plugin.onSdkStreamAccepted(session.acceptStream()) }
         scope.launch { while (true) plugin.handleSdkEvent(session.nextEvent()) }
     }
 
     private fun assertNothingLeftBehind() {
-        assertEquals(emptyList<String>(), context.cacheDir.list().orEmpty().filter { it.startsWith("anchor-ft-") })
+        assertEquals(emptyList<String>(), context.cacheDir.list().orEmpty().filter { it.startsWith("anchor-") })
         assertEquals(0L, session.queueMetrics().streamQueueBytes)
     }
 
@@ -188,6 +218,10 @@ private class TestFile(val number: Int, val bytes: ByteArray) {
 
 private class FakeTransport : QuicTransport {
     private val incoming = ConcurrentLinkedQueue<QuicEvent>()
+    private val nextStream = AtomicLong(1)
+
+    /** The PC's answer to each file it's offered, if any. */
+    @Volatile var decision: Boolean? = null
 
     fun control(envelope: ControlEnvelope.Builder, preface: ByteArray = byteArrayOf()) {
         val out = ByteArrayOutputStream().apply { write(preface) }
@@ -224,8 +258,15 @@ private class FakeTransport : QuicTransport {
 
     override fun poll(): List<QuicEvent> = generateSequence { incoming.poll() }.toList()
     override fun connect(request: QuicConnectRequest) = Unit
-    override fun openBidirectionalStream(): Long = error("not used")
-    override fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean) = Unit
+    override fun openBidirectionalStream(): Long = nextStream.getAndAdd(4)
+    override fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean) {
+        val accepted = decision ?: return
+        if (streamId != CONTROL_STREAM) return
+        val sent = ControlEnvelope.parseDelimitedFrom(bytes.inputStream()).capabilityRecord
+        if (sent.typeUrl != FilesProtocol.OFFER_TYPE_URL) return
+        val offer = FilesProtocol.decodeOffer(sent.payload.toByteArray())
+        record(FilesProtocol.DECISION_TYPE_URL, FilesProtocol.encodeDecision(offer.transferId, accepted))
+    }
     override fun sendDatagram(bytes: ByteArray) = Unit
     override fun close() = Unit
 }
