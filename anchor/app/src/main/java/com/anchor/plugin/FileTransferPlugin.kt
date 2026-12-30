@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
@@ -35,9 +36,11 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -72,9 +75,6 @@ private const val REFUSED = "the PC refused it"
 
 /** Files that finish within this long of each other share a notification. */
 private const val NOTIFY_AFTER_MS = 500L
-
-/** How long to wait, once a file is sent, for the PC to say whether it took it. */
-private const val DECISION_WAIT_MS = 5_000L
 
 enum class TransferDirection { SENT, RECEIVED }
 
@@ -573,9 +573,11 @@ class FileTransferPlugin(
         var source: Source? = null
         var unfinished: AnchorStream? = null
         try {
-            val file: Source
+            // Before waiting for a turn: permission to read a shared file ends soon after sharing it.
+            val file = Source(context.contentResolver.openInputStream(uri) ?: throw IOException("cannot open it"))
+            source = file
             sendingSlots.withPermit {
-                file = openSource(uri).also { source = it }
+                file.prepare(context.cacheDir)
                 Log.i(TAG, "SDK file offer name=$name bytes=${file.size}")
                 sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), file.size, file.sha256))
                 if (file.size > SEND_AT_ONCE && withTimeoutOrNull(OFFER_WAIT_MS) { decision.await() } == false) {
@@ -587,7 +589,8 @@ class FileTransferPlugin(
                 unfinished = null
             }
             sdk.sendRecord(FilesProtocol.COMPLETE_TYPE_URL, FilesProtocol.encodeComplete(id, file.sha256))
-            if (withTimeoutOrNull(DECISION_WAIT_MS) { decision.await() } == false) throw IOException(REFUSED)
+            // A busy PC can take a while to answer. This ends with the connection.
+            if (!decision.await()) throw IOException(REFUSED)
             Log.i(TAG, "Sent \"$name\" through Anchor SDK (${file.size} bytes)")
             record(TransferRecord(name, TransferDirection.SENT, file.size, System.currentTimeMillis(), uri, guessMime(name)))
         } catch (error: CancellationException) {
@@ -604,44 +607,52 @@ class FileTransferPlugin(
         }
     }
 
-    /** A file to send, already read once for its size and checksum. */
-    private class Source(val input: InputStream, val copy: File?, val size: Long, val sha256: ByteArray) {
+    /** A file to send. It's opened once, as some apps make different data each time. */
+    private class Source(var input: InputStream) {
+        private var copy: File? = null
+        var size = 0L
+            private set
+        lateinit var sha256: ByteArray
+            private set
+
+        /** Reads it for its size and checksum, then goes back to the start. What can't go back is copied. */
+        fun prepare(cache: File) {
+            val file = seekable(input)
+            val start = file?.position() ?: 0
+            if (file == null) copy = File.createTempFile("anchor-sdk-send-", ".part", cache)
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(SEND_CHUNK_SIZE)
+            copy?.outputStream().use { out ->
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    digest.update(buffer, 0, count)
+                    out?.write(buffer, 0, count)
+                    size += count
+                }
+            }
+            sha256 = digest.digest()
+            if (file != null) {
+                file.position(start)
+            } else {
+                input.close()
+                input = copy!!.inputStream()
+            }
+        }
+
+        /** Subclasses can keep a position of their own, so only plain files count. */
+        private fun seekable(input: InputStream): FileChannel? {
+            if (input.javaClass != ParcelFileDescriptor.AutoCloseInputStream::class.java &&
+                input.javaClass != FileInputStream::class.java
+            ) return null
+            return runCatching {
+                (input as FileInputStream).channel.also { it.position(it.position()) }
+            }.getOrNull()
+        }
+
         fun close() {
             runCatching { input.close() }
             copy?.delete()
-        }
-    }
-
-    /** Reads [uri] once. It's copied only when it can't be opened a second time to send it. */
-    private fun openSource(uri: Uri): Source {
-        val resolver = context.contentResolver
-        val first = resolver.openInputStream(uri) ?: throw IOException("cannot open it")
-        val second = runCatching { resolver.openInputStream(uri) }.getOrNull()
-        var copy: File? = null
-        try {
-            if (second == null) copy = File.createTempFile("anchor-sdk-send-", ".part", context.cacheDir)
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buffer = ByteArray(SEND_CHUNK_SIZE)
-            var size = 0L
-            val out = copy?.outputStream()
-            try {
-                first.use {
-                    while (true) {
-                        val count = it.read(buffer)
-                        if (count < 0) break
-                        digest.update(buffer, 0, count)
-                        out?.write(buffer, 0, count)
-                        size += count
-                    }
-                }
-            } finally {
-                out?.close()
-            }
-            return Source(second ?: copy!!.inputStream(), copy, size, digest.digest())
-        } catch (error: Exception) {
-            runCatching { second?.close() }
-            copy?.delete()
-            throw error
         }
     }
 

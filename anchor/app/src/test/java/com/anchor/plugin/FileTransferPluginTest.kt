@@ -203,34 +203,43 @@ class FileTransferPluginTest {
     }
 
     @Test
-    fun aSourceThatOpensOnceIsStillSent() = runBlocking {
+    fun aFileMadeWhenItsOpenedIsSent() = runBlocking {
         routeLikeNetworkPlugin()
         transport.decision = true
-        val bytes = Random(1).nextBytes(300_000)
         val opened = AtomicLong()
-        plugin.sendFile(source("once.bin") {
-            if (opened.getAndIncrement() > 0) throw java.io.FileNotFoundException("already read")
-            bytes.inputStream()
-        })
+        val versions = List(2) { Random(it).nextBytes(300_000) }
+        plugin.sendFile(source("export.zip") { versions[opened.getAndIncrement().toInt()].inputStream() })
 
         waitUntil { plugin.history.value.isNotEmpty() && !plugin.isBusy }
 
-        assertArrayEquals(bytes, transport.sent()["once.bin"])
+        assertArrayEquals(versions[0], transport.sent()["export.zip"])
         assertNothingLeftBehind()
     }
 
     @Test
-    fun aSourceThatChangesBetweenReadsIsNotSent() = runBlocking {
+    fun aFileOnDiskIsSentWithoutACopy() = runBlocking {
         routeLikeNetworkPlugin()
-        transport.decision = true
-        val original = ByteArray(200_000)
-        val changes = listOf(ByteArray(200_000) { 1 }, ByteArray(150_000), ByteArray(250_000), ByteArray(0))
-        changes.forEachIndexed { index, changed ->
-            val opened = AtomicLong()
-            plugin.sendFile(source("changed-$index.bin") {
-                (if (opened.getAndIncrement() == 0L) original else changed).inputStream()
-            })
-        }
+        val bytes = Random(1).nextBytes(5_000_000)
+        val file = onDisk(bytes)
+        plugin.sendFile(source("video.mp4") { openOnDisk(file) })
+
+        waitUntil { transport.offered() == 1 }
+        assertNothingLeftBehind()
+        transport.answer(true)
+        waitUntil { plugin.history.value.isNotEmpty() && !plugin.isBusy }
+
+        assertArrayEquals(bytes, transport.sent()["video.mp4"])
+    }
+
+    @Test
+    fun aFileThatChangesWhileItsSentIsNotSent() = runBlocking {
+        routeLikeNetworkPlugin()
+        val changes = listOf(ByteArray(5_000_000) { 1 }, ByteArray(4_500_000), ByteArray(5_500_000), ByteArray(0))
+        val files = changes.map { onDisk(ByteArray(5_000_000)) }
+        files.forEachIndexed { index, file -> plugin.sendFile(source("changed-$index.bin") { openOnDisk(file) }) }
+        waitUntil { transport.offered() == 4 }
+        files.zip(changes).forEach { (file, changed) -> file.writeBytes(changed) }
+        transport.answer(true)
 
         waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
 
@@ -239,6 +248,42 @@ class FileTransferPluginTest {
         assertTrue(transport.sent().isEmpty())
         assertEquals(4, transport.aborted.size)
         assertNothingLeftBehind()
+    }
+
+    @Test
+    fun manySharedFilesAreOpenedBeforePermissionEnds() = runBlocking {
+        routeLikeNetworkPlugin()
+        transport.decision = true
+        transport.room = CompletableDeferred()
+        val opened = AtomicLong()
+        val sources = List(40) { index ->
+            source("$index.jpg") { opened.incrementAndGet(); ByteArray(1_000).inputStream() }
+        }
+        sources.forEach { plugin.sendFile(it) }
+
+        waitUntil { opened.get() == 40L }
+        assertEquals("opened while others are being sent", 40L, opened.get())
+
+        transport.room!!.complete(Unit)
+        waitUntil { plugin.history.value.size == 40 && !plugin.isBusy }
+        assertEquals("sent", 40, transport.sent().size)
+        assertNothingLeftBehind()
+    }
+
+    @Test
+    fun aFileIsOnlyListedAsSentOnceThePcAnswers() = runBlocking {
+        routeLikeNetworkPlugin()
+        plugin.sendFile(source("late.bin", ByteArray(1_000)))
+        waitUntil { transport.sent().isNotEmpty() }
+        delay(5_500)
+        assertTrue(plugin.isBusy)
+        assertTrue(plugin.history.value.isEmpty())
+
+        transport.answer(false)
+
+        waitUntil { notifications().isNotEmpty() && !plugin.isBusy }
+        assertEquals(listOf("File not sent"), notifications())
+        assertTrue(plugin.history.value.isEmpty())
     }
 
     @Test
@@ -298,6 +343,12 @@ class FileTransferPluginTest {
 
     private fun source(name: String, bytes: ByteArray): Uri = source(name) { bytes.inputStream() }
 
+    private fun onDisk(bytes: ByteArray) = File.createTempFile("source-", null, context.filesDir).apply { writeBytes(bytes) }
+
+    /** As Android opens a file that another app shares. */
+    private fun openOnDisk(file: File): InputStream = ParcelFileDescriptor.AutoCloseInputStream(
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+    )
     private fun source(name: String, open: () -> InputStream): Uri = Uri.parse("content://test/$name").also {
         shadowOf(context.contentResolver).registerInputStreamSupplier(it, open)
     }
@@ -348,6 +399,12 @@ private class FakeTransport : QuicTransport {
     private val finished = ConcurrentHashMap.newKeySet<Long>()
 
     fun offered() = names.size
+
+    /** Answers every file offered so far. */
+    fun answer(accepted: Boolean) = names.keys.forEach {
+        record(FilesProtocol.DECISION_TYPE_URL, FilesProtocol.encodeDecision(it.toByteArray(), accepted))
+    }
+
     fun opened() = content.size
 
     /** Files sent to the PC in full. */
