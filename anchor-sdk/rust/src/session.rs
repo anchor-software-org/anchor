@@ -424,6 +424,9 @@ struct OpenCapability {
 }
 
 const CAPABILITY_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long after connecting a peer may still open a capability that it doesn't advertise.
+/// The Android app advertises none and opens them all itself.
+const PEER_OPENS_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy)]
 enum Channel {
@@ -619,6 +622,7 @@ pub struct Session {
     next_flow_id: Arc<AtomicU64>,
     open_capabilities: Arc<RwLock<FxHashMap<u64, OpenCapability>>>,
     channels: Arc<watch::Sender<FxHashMap<CapabilityKey, Channel>>>,
+    connected_at: tokio::time::Instant,
     datagram_demux: Arc<DatagramDemux>,
     max_datagram_backlog_bytes: usize,
 }
@@ -729,6 +733,7 @@ impl Session {
             next_flow_id: Arc::new(AtomicU64::new(first_id)),
             open_capabilities: Arc::new(RwLock::new(FxHashMap::default())),
             channels: Arc::new(watch::Sender::new(FxHashMap::default())),
+            connected_at: tokio::time::Instant::now(),
             datagram_demux: Arc::new(DatagramDemux::new()),
             max_datagram_backlog_bytes: DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES,
         }
@@ -789,13 +794,26 @@ impl Session {
     /// The session ID to use for a capability, whichever side opened it.
     ///
     /// Asks the peer to open it if nobody has yet, and returns as soon as either side's
-    /// request is answered. Fails if the peer refuses, doesn't answer in time or
-    /// disconnects. Calling it again after that, or after cancelling, asks again.
+    /// request is answered. If the peer doesn't advertise it, waits for the peer to open it
+    /// while the connection is new, and fails at once after that. Also fails if the peer
+    /// refuses, doesn't answer in time or disconnects. Calling it again after that, or after
+    /// cancelling, asks again.
     /// Needs [`Self::next_event`] to be read meanwhile, as [`crate::PeersHandle`] does.
     pub async fn open_capability(&self, name: &str, major: u32) -> Result<u64, SessionError> {
+        let advertised = self.peer.find_capability(None, name, major).is_some();
+        let deadline = if advertised {
+            tokio::time::Instant::now() + CAPABILITY_OPEN_TIMEOUT
+        } else {
+            self.connected_at + PEER_OPENS_WITHIN
+        };
         let opened = self.wait_for_channel((name.to_string(), major));
-        tokio::time::timeout(CAPABILITY_OPEN_TIMEOUT, opened).await.unwrap_or_else(|_| {
-            Err(SessionError::CapabilityTimedOut { name: name.to_string(), major })
+        tokio::time::timeout_at(deadline, opened).await.unwrap_or_else(|_| {
+            let name = name.to_string();
+            Err(if advertised {
+                SessionError::CapabilityTimedOut { name, major }
+            } else {
+                SessionError::CapabilityUnavailable { name, major }
+            })
         })
     }
 
@@ -812,11 +830,10 @@ impl Session {
                 }
                 Some(Channel::Asked { .. }) => {}
                 None | Some(Channel::Refused) => {
-                    let (endpoint_id, capability) =
-                        self.peer.find_capability(None, &key.0, key.1).ok_or_else(|| {
-                            SessionError::CapabilityUnavailable { name: key.0.clone(), major: key.1 }
-                        })?;
-                    if let Some(asked) = Asking::start(self, &key) {
+                    if let Some((endpoint_id, capability)) =
+                        self.peer.find_capability(None, &key.0, key.1)
+                        && let Some(asked) = Asking::start(self, &key)
+                    {
                         let request_id = asked.request_id;
                         asking = Some(asked);
                         let id = self.alloc_capability_id();

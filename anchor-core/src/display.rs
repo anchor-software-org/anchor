@@ -109,7 +109,7 @@ impl DisplayState {
 pub enum DisplayError {
     #[error("peer is not connected on a QUIC link")]
     PeerNotConnected,
-    #[error("peer does not advertise screen capability")]
+    #[error("peer did not open the screen capability")]
     CapabilityUnavailable,
     #[error("output {0} does not exist")]
     UnknownOutput(String),
@@ -379,7 +379,7 @@ impl DisplayHandle {
     }
 
     /// Bind an output (or newly created virtual display) exclusively to `peer`.
-    /// Uses `LinkPreference::QuicOnly` and verifies the peer advertises `org.anchor.screen`.
+    /// Uses `LinkPreference::QuicOnly`. Fails if `org.anchor.screen` can't be opened with the peer.
     pub async fn start_session(
         &self,
         peer: PeerId,
@@ -531,16 +531,20 @@ async fn run_display_actor(
                     let _ = reply.send(Err(DisplayError::PeerNotConnected));
                     continue;
                 };
-                let peer_snap = peers.peer(peer);
-                let has_inbound_screen = open_outbound.contains_key(&(peer, session_gen));
-                let supports_screen = has_inbound_screen
-                    || peer_snap.is_some_and(|p| {
-                        p.has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
-                    });
-                if !supports_screen {
+                // Before making an output, so that a phone that can't show it leaves none behind.
+                let Ok(cid) = crate::wire::ensure_capability_open(
+                    peer,
+                    session_gen,
+                    &session,
+                    screen::CAPABILITY_NAME,
+                    screen::CAPABILITY_MAJOR,
+                    &mut open_outbound,
+                )
+                .await
+                else {
                     let _ = reply.send(Err(DisplayError::CapabilityUnavailable));
                     continue;
-                }
+                };
 
                 let output_id = match &mode {
                     DisplayMode::Mirror { output } => {
@@ -586,50 +590,38 @@ async fn run_display_actor(
                     }
                 };
 
-                // Open org.anchor.screen@1 over QUIC and send ScreenStart.
-                if let Ok(cid) = crate::wire::ensure_capability_open(
-                    peer,
-                    session_gen,
-                    &session,
-                    screen::CAPABILITY_NAME,
-                    screen::CAPABILITY_MAJOR,
-                    &mut open_outbound,
-                )
-                .await
-                {
-                    let start_bytes = v2::capabilities::screen::ScreenStart {
-                        max_fps: 60,
-                        target_bitrate_kbps: 20_000,
-                        output_id: output_id.0.clone(),
-                    }
-                    .encode_to_vec();
-                    let _ = session
-                        .send_record(cid, screen::START_TYPE_URL, start_bytes)
-                        .await;
-                    if let Some(flow) = flows.get(&(peer, session_gen)) {
-                        let _ = stream_tx.send(DisplayStreamEvent::Start {
-                            peer,
-                            output_name: output_id.0.clone(),
-                            session: session.clone(),
-                            cap_session_id: cid,
-                            flow_id: flow.id,
-                            frames: flow.start_stream(),
-                            quality: qualities.get(&peer).copied().unwrap_or_default(),
-                        });
-                    }
-                    // Broadcast updated output list (if virtual output added) + Streaming status
-                    // so the phone's UI immediately reflects the PC's streaming state.
-                    send_output_list_to_peer(&session, cid, &state.outputs).await;
-                    send_screen_status_to_peer(
-                        &session,
-                        cid,
-                        &state.outputs,
-                        true,
-                        &output_id.0,
-                        qualities.get(&peer).copied().unwrap_or_default(),
-                    )
-                    .await;
+                let start_bytes = v2::capabilities::screen::ScreenStart {
+                    max_fps: 60,
+                    target_bitrate_kbps: 20_000,
+                    output_id: output_id.0.clone(),
                 }
+                .encode_to_vec();
+                let _ = session
+                    .send_record(cid, screen::START_TYPE_URL, start_bytes)
+                    .await;
+                if let Some(flow) = flows.get(&(peer, session_gen)) {
+                    let _ = stream_tx.send(DisplayStreamEvent::Start {
+                        peer,
+                        output_name: output_id.0.clone(),
+                        session: session.clone(),
+                        cap_session_id: cid,
+                        flow_id: flow.id,
+                        frames: flow.start_stream(),
+                        quality: qualities.get(&peer).copied().unwrap_or_default(),
+                    });
+                }
+                // Broadcast updated output list (if virtual output added) + Streaming status
+                // so the phone's UI immediately reflects the PC's streaming state.
+                send_output_list_to_peer(&session, cid, &state.outputs).await;
+                send_screen_status_to_peer(
+                    &session,
+                    cid,
+                    &state.outputs,
+                    true,
+                    &output_id.0,
+                    qualities.get(&peer).copied().unwrap_or_default(),
+                )
+                .await;
 
                 // A peer can only display one active stream at a time: evict any prior
                 // session on this peer (and unplug its old virtual output if unused).

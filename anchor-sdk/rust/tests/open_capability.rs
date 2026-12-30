@@ -12,7 +12,7 @@ use rcgen::generate_simple_self_signed;
 const NAME: &str = clipboard::CAPABILITY_NAME;
 const MAJOR: u32 = clipboard::CAPABILITY_MAJOR;
 
-fn endpoint(byte: u8) -> (AnchorEndpoint, [u8; 32]) {
+fn endpoint(byte: u8, capabilities: Vec<v2::CapabilityAdvertisement>) -> (AnchorEndpoint, [u8; 32]) {
     let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
     let identity = EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
     let fingerprint = identity.certificate_fingerprint().unwrap();
@@ -25,7 +25,7 @@ fn endpoint(byte: u8) -> (AnchorEndpoint, [u8; 32]) {
             device_kind: v2::DeviceKind::Desktop as i32,
             endpoints: vec![v2::EndpointAdvertisement {
                 endpoint_id: "io.anchor.node".into(),
-                capabilities: vec![clipboard::advertisement()],
+                capabilities,
             }],
         },
     })
@@ -35,8 +35,14 @@ fn endpoint(byte: u8) -> (AnchorEndpoint, [u8; 32]) {
 
 /// Two connected sessions. The endpoints must stay alive with them.
 async fn connected() -> (Session, Session, [AnchorEndpoint; 2]) {
-    let (a, _) = endpoint(1);
-    let (b, fingerprint) = endpoint(2);
+    connected_to(vec![clipboard::advertisement()]).await
+}
+
+async fn connected_to(
+    offers: Vec<v2::CapabilityAdvertisement>,
+) -> (Session, Session, [AnchorEndpoint; 2]) {
+    let (a, _) = endpoint(1, vec![clipboard::advertisement()]);
+    let (b, fingerprint) = endpoint(2, offers);
     let accepting = b.clone();
     let accepted = tokio::spawn(async move { accepting.accept().await.unwrap().accept().await });
     let ours = a.connect(b.local_addr().unwrap(), "anchor.local", fingerprint).await.unwrap();
@@ -46,9 +52,19 @@ async fn connected() -> (Session, Session, [AnchorEndpoint; 2]) {
     (ours, theirs, [a, b])
 }
 
+/// Reads the session and answers the peer's requests, as `PeersHandle` does.
 fn read_events(session: &Session) {
     let session = session.clone();
-    tokio::spawn(async move { while session.next_event().await.is_ok() {} });
+    tokio::spawn(async move {
+        while let Ok(event) = session.next_event().await {
+            if let SessionEvent::CapabilityOpenRequested {
+                request_id, capability_session_id, ..
+            } = event
+            {
+                answer(&session, (request_id, capability_session_id)).await;
+            }
+        }
+    });
 }
 
 async fn next_request(peer: &Session) -> (u64, u64) {
@@ -122,14 +138,7 @@ proptest! {
         steps.push(Peer::Answers);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (ours, theirs, _endpoints) = connected().await;
-            let reading = ours.clone();
-            tokio::spawn(async move {
-                while let Ok(event) = reading.next_event().await {
-                    if let SessionEvent::CapabilityOpenRequested { request_id, capability_session_id, .. } = event {
-                        answer(&reading, (request_id, capability_session_id)).await;
-                    }
-                }
-            });
+            read_events(&ours);
             for peer in steps {
                 step(&ours, &theirs, peer).await;
             }
@@ -169,4 +178,24 @@ async fn silence_ends_in_a_timeout_and_a_disconnect_ends_it_at_once() {
     });
     assert!(matches!(lost, Err(SessionError::Connection(_))), "{lost:?}");
     assert!(asked.elapsed() < Duration::from_secs(1));
+}
+
+/// The Android app offers nothing and opens everything itself soon after connecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_offers_nothing_gets_time_to_open_it() {
+    let (ours, theirs, _endpoints) = connected_to(vec![]).await;
+    read_events(&ours);
+    let (opened, id) = tokio::join!(ours.open_capability(NAME, MAJOR), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        theirs.request_capability_open("io.anchor.node", NAME, MAJOR).await.unwrap().1
+    });
+    assert_eq!(opened.unwrap(), id);
+
+    let (ours, _theirs, _endpoints) = connected_to(vec![]).await;
+    read_events(&ours);
+    let never = ours.open_capability(NAME, MAJOR).await;
+    assert!(matches!(never, Err(SessionError::CapabilityUnavailable { .. })), "{never:?}");
+    let asked = Instant::now();
+    assert!(ours.open_capability(NAME, MAJOR).await.is_err());
+    assert!(asked.elapsed() < Duration::from_millis(100), "waited again");
 }

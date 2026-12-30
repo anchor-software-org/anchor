@@ -73,7 +73,7 @@ pub struct FilesState {
 pub enum FileError {
     #[error("peer is not connected")]
     PeerNotConnected,
-    #[error("peer does not advertise files capability")]
+    #[error("peer did not open the files capability")]
     CapabilityUnavailable,
     #[error("invalid file name")]
     InvalidFileName,

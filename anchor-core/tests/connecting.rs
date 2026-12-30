@@ -36,7 +36,12 @@ fn capabilities() -> Vec<v2::CapabilityAdvertisement> {
     ]
 }
 
-fn endpoint(byte: u8, kind: v2::DeviceKind, endpoint_id: &str) -> (EndpointConfig, [u8; SHA256_BYTES]) {
+fn endpoint(
+    byte: u8,
+    kind: v2::DeviceKind,
+    endpoint_id: &str,
+    capabilities: Vec<v2::CapabilityAdvertisement>,
+) -> (EndpointConfig, [u8; SHA256_BYTES]) {
     let cert = generate_simple_self_signed(vec!["anchor.local".into()]).unwrap();
     let identity = EndpointIdentity::from_pem(cert.cert.pem(), cert.signing_key.serialize_pem());
     let fingerprint = identity.certificate_fingerprint().unwrap();
@@ -49,7 +54,7 @@ fn endpoint(byte: u8, kind: v2::DeviceKind, endpoint_id: &str) -> (EndpointConfi
             device_kind: kind as i32,
             endpoints: vec![v2::EndpointAdvertisement {
                 endpoint_id: endpoint_id.into(),
-                capabilities: capabilities(),
+                capabilities,
             }],
         },
     };
@@ -75,7 +80,7 @@ async fn trust(peers: &PeersHandle, other: &PeersHandle, fingerprint: [u8; SHA25
 }
 
 /// A PC, and a phone that is only the SDK: like the Android app, it opens every capability
-/// itself and never answers the PC's requests.
+/// itself, offers none, and never answers the PC's requests.
 struct Pair {
     pc: AnchorCore,
     phone: PeersHandle,
@@ -84,8 +89,12 @@ struct Pair {
 
 impl Pair {
     async fn new() -> Self {
+        Self::with_phone_offering(vec![]).await
+    }
+
+    async fn with_phone_offering(offers: Vec<v2::CapabilityAdvertisement>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (config, pc_cert) = endpoint(0xC0, v2::DeviceKind::Desktop, "io.anchor.desktop");
+        let (config, pc_cert) = endpoint(0xC0, v2::DeviceKind::Desktop, "io.anchor.desktop", capabilities());
         let pc = AnchorCore::start(CoreConfig {
             endpoint: config,
             shared_folder: dir.path().to_path_buf(),
@@ -93,7 +102,7 @@ impl Pair {
             output_backend: Box::new(VirtualOutputBackend::default()),
         })
         .unwrap();
-        let (config, phone_cert) = endpoint(0xC1, v2::DeviceKind::Phone, "io.anchor.phone");
+        let (config, phone_cert) = endpoint(0xC1, v2::DeviceKind::Phone, "io.anchor.phone", offers);
         let phone = PeersHandle::start(config).unwrap();
         trust(&pc.peers, &phone, phone_cert).await;
         trust(&phone, &pc.peers, pc_cert).await;
@@ -209,8 +218,14 @@ impl Action {
 }
 
 /// Everything opens and every action arrives soon, whatever the timing.
-async fn act_while_connecting(actions: Vec<(Action, u64)>, wait: u64, between: u64) {
-    let pair = Arc::new(Pair::new().await);
+async fn act_while_connecting(
+    actions: Vec<(Action, u64)>,
+    wait: u64,
+    between: u64,
+    phone_offers: bool,
+) {
+    let offers = if phone_offers { capabilities() } else { vec![] };
+    let pair = Arc::new(Pair::with_phone_offering(offers).await);
     pair.connect().await;
     let mut tasks = JoinSet::new();
     for (action, after) in actions {
@@ -235,7 +250,7 @@ fn runtime() -> tokio::runtime::Runtime {
 #[test]
 fn acting_before_the_phone_opens_anything() {
     let lost = runtime().block_on(async {
-        let each = ACTIONS.map(|action| (action, tokio::spawn(act_while_connecting(vec![(action, 0)], 60, 0))));
+        let each = ACTIONS.map(|action| (action, tokio::spawn(act_while_connecting(vec![(action, 0)], 60, 0, false))));
         let mut lost = vec![];
         for (action, done) in each {
             if done.await.is_err() {
@@ -256,9 +271,10 @@ proptest! {
         after in prop::collection::vec(0u64..120, ACTIONS.len()),
         wait in 0u64..60,
         between in 0u64..8,
+        phone_offers: bool,
     ) {
         let actions: Vec<_> = actions.into_iter().zip(after).collect();
-        runtime().block_on(act_while_connecting(actions, wait, between));
+        runtime().block_on(act_while_connecting(actions, wait, between, phone_offers));
     }
 }
 
