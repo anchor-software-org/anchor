@@ -76,3 +76,34 @@ message ScreenCodecConfig {
 
 // Sent by the viewer after loss, decoder reset, or joining an existing flow.
 message ScreenKeyframeNeeded {}
+
+// Sent by the provider to ask the viewer to open its stream screen and start
+// streaming, as if its user had done it. The viewer answers with a
+// ScreenStartReply. Viewers that don't know this message ignore it.
+message ScreenStartRequest {
+  uint64 request_id = 1;
+}
+
+enum ScreenStartOutcome {
+  SCREEN_START_OUTCOME_UNSPECIFIED = 0;
+  // Sent at once. One of the others follows.
+  SCREEN_START_OUTCOME_RECEIVED = 1;
+  // The viewer is decoding the picture.
+  SCREEN_START_OUTCOME_PLAYING = 2;
+  // The viewer may not open its screen by itself and shows a notification,
+  // which starts the stream when tapped.
+  SCREEN_START_OUTCOME_NEEDS_TAP = 3;
+  // Like NEEDS_TAP, but the viewer may not show notifications either.
+  SCREEN_START_OUTCOME_BLOCKED = 4;
+  // Stopped from either side before a picture arrived.
+  SCREEN_START_OUTCOME_STOPPED = 5;
+  SCREEN_START_OUTCOME_NO_PICTURE = 6;
+  SCREEN_START_OUTCOME_FAILED = 7;
+}
+
+message ScreenStartReply {
+  uint64 request_id = 1;
+  ScreenStartOutcome outcome = 2;
+  // Why it failed, to show to a person. May be empty.
+  string detail = 3;
+}

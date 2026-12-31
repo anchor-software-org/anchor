@@ -16,6 +16,7 @@ import com.anchor.core.MessageBroker
 import com.anchor.data.ConnectionState
 import com.anchor.data.ConnectionStatus
 import com.anchor.data.TrustedStore
+import com.anchor.plugin.AndroidStreamScreenOpener
 import com.anchor.plugin.AudioPlugin
 import com.anchor.plugin.CallsPlugin
 import com.anchor.plugin.CameraPlugin
@@ -28,6 +29,7 @@ import com.anchor.plugin.MediaPlugin
 import com.anchor.plugin.NetworkPlugin
 import com.anchor.plugin.NotificationPlugin
 import com.anchor.plugin.SmsPlugin
+import com.anchor.plugin.StreamRequests
 import com.anchor.plugin.VideoPlugin
 import com.anchor.ui.theme.ThemeStore
 import kotlinx.coroutines.CoroutineScope
@@ -59,6 +61,7 @@ class AnchorApplication : Application() {
     val myDeviceName: String = android.os.Build.MODEL
 
     val videoPlugin by lazy { VideoPlugin(broker) }
+    val streamRequests by lazy { StreamRequests(videoPlugin, processScope, AndroidStreamScreenOpener(this)) }
     val inputPlugin by lazy { InputPlugin(broker) }
     val clipboardPlugin by lazy { ClipboardPlugin(broker, this) { fileTransferPlugin.sendFile(it) } }
     val notificationPlugin by lazy { NotificationPlugin(broker, this) }
@@ -88,6 +91,7 @@ class AnchorApplication : Application() {
             },
             onSdkScreenReady = { session, capability ->
                 videoPlugin.attachSdkSession(session, capability)
+                streamRequests.attachSdkSession(capability::sendRecord)
             },
             onSdkCameraReady = { session, capability ->
                 cameraPlugin.attachSdkSession(session, capability)
@@ -104,6 +108,7 @@ class AnchorApplication : Application() {
                 clipboardPlugin.onTransportStopped()
                 extensionsPlugin.onTransportStopped()
                 audioPlugin.onTransportStopped()
+                streamRequests.onTransportStopped()
             },
             onSdkRecord = { event ->
                 clipboardPlugin.handleSdkRecord(event)
@@ -115,6 +120,7 @@ class AnchorApplication : Application() {
                 audioPlugin.handleSdkRecord(event)
                 if (event is org.anchor.sdk.AnchorSessionEvent.CapabilityRecord) {
                     callsPlugin.handleSdkRecord(event)
+                    streamRequests.handleSdkRecord(event)
                 }
             },
             onSdkStreamAccepted = { accepted ->

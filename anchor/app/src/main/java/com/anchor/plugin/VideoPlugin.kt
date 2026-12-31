@@ -86,6 +86,14 @@ class VideoPlugin(
     val isReceiving = stream.isReceiving
     val streamStatus = stream.status
 
+    private val _hasSurface = MutableStateFlow(false)
+    /** Whether a stream screen is open to draw on. */
+    val hasSurface = _hasSurface.asStateFlow()
+
+    private val _showsPicture = MutableStateFlow(false)
+    /** Whether a whole picture has been decoded since the stream last started or its screen opened. */
+    val showsPicture = _showsPicture.asStateFlow()
+
     private val _fps = MutableStateFlow(0)
     val fps = _fps.asStateFlow()
 
@@ -227,6 +235,7 @@ class VideoPlugin(
             return
         }
         this.surface = surface
+        _hasSurface.value = true
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 surface.setFrameRate(
@@ -248,6 +257,7 @@ class VideoPlugin(
     fun startStreaming() {
         Log.i(TAG, "start → desktop")
         _streamError.value = null
+        _showsPicture.value = false
         stream.setStatus("starting")
         startConfirmationJob?.cancel()
         startConfirmationJob = sdkScope?.launch {
@@ -343,12 +353,14 @@ class VideoPlugin(
     fun clearSurface() {
         releaseCodec()
         surface = null
+        _hasSurface.value = false
         consecutiveInitFailures = 0
         initGivenUp = false
     }
 
     private fun releaseCodec() {
         initialized = false
+        _showsPicture.value = false
         clearPendingOutputs()
         clearPendingFrames()
         availableInputBuffers.clear()
@@ -747,6 +759,7 @@ class VideoPlugin(
                     sendQuality()
                 }
                 if (state == "idle" || state == "stopping" || state == "error") {
+                    _showsPicture.value = false
                     _fps.value = 0
                 }
                 return
@@ -913,6 +926,17 @@ class VideoPlugin(
         )
         sdkStreamJob?.cancel()
         sdkStreamJob = null
+        showIdle()
+    }
+
+    /** The PC stopped the stream itself. It keeps the connection for the next one. */
+    fun onStoppedByDesktop() {
+        startConfirmationJob?.cancel()
+        showIdle()
+    }
+
+    private fun showIdle() {
+        _showsPicture.value = false
         stream.setStatus("idle")
         _streamError.value = null
         _fps.value = 0
@@ -1014,6 +1038,7 @@ class VideoPlugin(
                 c.releaseOutputBuffer(outputIndex, false)
                 return
             }
+            if (frame?.isKeyframe == true) _showsPicture.value = true
             if (info.presentationTimeUs > 0) {
                 synchronized(decoderStatsLock) {
                     transportToOutputReadyUs +=
@@ -1175,6 +1200,7 @@ class VideoPlugin(
         clearPendingFrames()
         releaseCodec()
         surface = null
+        _hasSurface.value = false
         initialized = false
     }
 }

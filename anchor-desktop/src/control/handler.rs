@@ -1,6 +1,8 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use anchor_core::{AnchorCore, MediaTrack, OperationState, no_setting};
+use anchor_core::{
+    AnchorCore, DisplayError, MediaTrack, OperationState, StartOnDeviceError, no_setting,
+};
 use anchor_sdk::{
     PeerConnectionState, PeerId, PeerSnapshot, TrustState,
     v2::capabilities::media::MediaCommandKind,
@@ -10,9 +12,12 @@ use serde_json::{Value, json};
 
 use super::{
     Request,
-    request::{MediaAction, SettingsAction},
+    request::{MediaAction, SettingsAction, StreamAction, ThemeAction},
 };
-use crate::platform::AppCommand;
+use crate::{
+    platform::AppCommand,
+    ui::theme::{self, MAX_THEME_JSON_BYTES, ThemeConfig, ThemeStore},
+};
 
 /// Settings that give programs more access, so only the window changes them.
 pub(super) const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
@@ -54,7 +59,21 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
             core.media.send_command(device.id, kind).await?;
             Ok(Reply::done(None))
         }
+        Request::Stream { action: StreamAction::Start { device, display } } => {
+            start_stream(core, device.as_deref(), display.as_deref()).await
+        }
+        Request::Stream { action: StreamAction::Stop { device } } => {
+            stop_stream(core, device.as_deref()).await
+        }
         Request::Settings { action } => settings(core, action),
+        Request::Theme { action } => {
+            let changes = !matches!(action, None | Some(ThemeAction::Get { .. }));
+            let (text, data) = theme::with_store(|store| themes(store, action))?;
+            if changes {
+                theme::publish(core, &tokio::runtime::Handle::current());
+            }
+            Ok(Reply { text, data, then: None })
+        }
         Request::Show => Ok(Reply::done(Some(AppCommand::Show))),
         Request::Hide => Ok(Reply::done(Some(AppCommand::Hide))),
         Request::Quit => Ok(Reply::done(Some(AppCommand::Quit))),
@@ -63,21 +82,28 @@ pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String
 
 fn status(core: &AnchorCore) -> Reply {
     let version = env!("CARGO_PKG_VERSION");
-    let connected: Vec<String> = core
-        .peers
-        .peers()
-        .into_iter()
-        .filter(is_connected)
-        .map(|p| p.display_name)
+    let peers: Vec<PeerSnapshot> = core.peers.peers().into_iter().filter(is_connected).collect();
+    let connected: Vec<&str> = peers.iter().map(|p| p.display_name.as_str()).collect();
+    let streams: Vec<(&str, String)> = peers
+        .iter()
+        .filter_map(|p| Some((p.display_name.as_str(), streamed_display(core, p.id)?)))
         .collect();
     let devices = if connected.is_empty() {
         "no devices connected".into()
     } else {
         format!("connected to {}", connected.join(", "))
     };
+    let streaming: String = streams
+        .iter()
+        .map(|(device, display)| format!(", streaming {display} to {device}"))
+        .collect();
+    let streams: Vec<Value> = streams
+        .iter()
+        .map(|(device, display)| json!({ "device": device, "display": display }))
+        .collect();
     Reply {
-        text: format!("Anchor {version}, {devices}"),
-        data: json!({ "version": version, "connected": connected }),
+        text: format!("Anchor {version}, {devices}{streaming}"),
+        data: json!({ "version": version, "connected": connected, "streams": streams }),
         then: None,
     }
 }
@@ -112,6 +138,92 @@ fn devices(core: &AnchorCore) -> Reply {
     }
 }
 
+/// The display being captured for a device, if any.
+fn streamed_display(core: &AnchorCore, device: PeerId) -> Option<String> {
+    if !core.display.is_capturing(device) {
+        return None;
+    }
+    core.display.state().streamed_output(device).map(|o| o.name.clone())
+}
+
+async fn start_stream(
+    core: &AnchorCore,
+    device: Option<&str>,
+    display: Option<&str>,
+) -> Result<Reply, String> {
+    let device = find_device(&core.peers.peers(), device)?;
+    let name = &device.display_name;
+    let cannot_capture = || {
+        let capture = core.system.state().env.screen_capture;
+        let reason = capture.detail().unwrap_or_default().to_string();
+        (!capture.is_usable()).then(|| format!("This PC can't capture its screen: {reason}"))
+    };
+    if let Some(error) = cannot_capture() {
+        return Err(error);
+    }
+    core.display.start_on_device(device.id, display).await.map_err(|error| match error {
+        StartOnDeviceError::NotConnected => format!("{name} isn't connected"),
+        StartOnDeviceError::UnknownOutput(display) => {
+            let outputs = core.display.state().outputs;
+            let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+            format!("No display \"{display}\". Choose from: {}", names.join(", "))
+        }
+        StartOnDeviceError::NoAnswer => {
+            format!("{name} didn't answer. It may need a newer version of Anchor.")
+        }
+        StartOnDeviceError::NeedsTap => format!(
+            "Anchor isn't open on {name}, and Android doesn't let it open by itself. \
+             Tap its notification there to start the stream."
+        ),
+        StartOnDeviceError::Blocked => format!(
+            "Anchor isn't open on {name}, and it may not open by itself or show a notification. \
+             Open it there and try again."
+        ),
+        StartOnDeviceError::Stopped => "The stream was stopped before it started".into(),
+        StartOnDeviceError::NoPicture => {
+            cannot_capture().unwrap_or_else(|| format!("No picture arrived on {name}"))
+        }
+        StartOnDeviceError::Disconnected => {
+            format!("{name} disconnected before the stream started")
+        }
+        StartOnDeviceError::Failed(reason) => format!("{name} couldn't start the stream: {reason}"),
+    })?;
+    let display = streamed_display(core, device.id)
+        .ok_or_else(|| format!("The stream to {name} ended as soon as it started"))?;
+    Ok(Reply {
+        text: format!("Streaming {display} to {name}"),
+        data: json!({ "device": id_text(device.id), "display": display }),
+        then: None,
+    })
+}
+
+async fn stop_stream(core: &AnchorCore, device: Option<&str>) -> Result<Reply, String> {
+    let mut peers = core.peers.peers();
+    if device.is_none() {
+        let streaming = |p: &PeerSnapshot| streamed_display(core, p.id).is_some();
+        if peers.iter().any(streaming) {
+            peers.retain(streaming);
+        }
+    }
+    let device = find_device(&peers, device)?;
+    let name = &device.display_name;
+    let stopped = core.display.stop_peer(device.id).await.map_err(|error| match error {
+        DisplayError::StillCapturing => {
+            format!("{name} was told to stop, but this PC is still capturing its screen")
+        }
+        error => error.to_string(),
+    })?;
+    Ok(Reply {
+        text: if stopped {
+            format!("Stopped streaming to {name}")
+        } else {
+            format!("Nothing was streaming to {name}")
+        },
+        data: json!({ "device": id_text(device.id), "was_streaming": stopped }),
+        then: None,
+    })
+}
+
 fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, String> {
     if let Some(SettingsAction::Set { name, value }) = &action {
         if WINDOW_ONLY.contains(&name.as_str()) {
@@ -138,6 +250,62 @@ fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, 
         }
     };
     Ok(Reply { text, data, then: None })
+}
+
+fn themes(store: &mut ThemeStore, action: Option<ThemeAction>) -> Result<(String, Value), String> {
+    let theme = match action {
+        None => {
+            let list = store.list();
+            let active = |theme: &ThemeConfig| theme.id == store.active_id();
+            let width = list.iter().map(|t| t.id.len()).max().unwrap_or_default();
+            let lines: Vec<String> = list
+                .iter()
+                .map(|t| format!("{} {:width$}  {}", if active(t) { "*" } else { " " }, t.id, t.name))
+                .collect();
+            let data = list
+                .iter()
+                .map(|t| json!({ "id": t.id, "name": t.name, "active": active(t) }))
+                .collect();
+            return Ok((lines.join("\n"), data));
+        }
+        Some(ThemeAction::Get { id }) => {
+            let id = id.unwrap_or_else(|| store.active_id().into());
+            let theme = store.get(&id).ok_or_else(|| format!("theme '{id}' not found"))?;
+            let text = theme.to_json_pretty().map_err(|e| e.to_string())?;
+            return Ok((text, json!(theme)));
+        }
+        Some(ThemeAction::Apply { id }) => store.apply(&id),
+        Some(ThemeAction::Create { name }) => {
+            store.create(&name).and_then(|saved| store.apply(&saved.id))
+        }
+        Some(ThemeAction::Import { file }) => {
+            let failed = |e| format!("{}: {e}", file.display());
+            let size = std::fs::metadata(&file).map_err(|e| failed(e.to_string()))?.len();
+            if size > MAX_THEME_JSON_BYTES as u64 {
+                return Err(failed("too large for a theme".into()));
+            }
+            let raw = std::fs::read_to_string(&file).map_err(|e| failed(e.to_string()))?;
+            store.import_json(&raw)
+        }
+        Some(ThemeAction::Set { color, value }) => {
+            let mut theme = store.editable(&store.active_theme());
+            let mut colors = json!(theme.colors);
+            let known = colors.as_object_mut().expect("colors are an object");
+            if !known.contains_key(&color) {
+                let names: Vec<&str> = known.keys().map(String::as_str).collect();
+                return Err(format!("No color \"{color}\". Choose from: {}", names.join(", ")));
+            }
+            known.insert(color, json!(value));
+            theme.colors = serde_json::from_value(colors).map_err(|e| e.to_string())?;
+            store.upsert(theme).and_then(|saved| store.apply(&saved.id))
+        }
+        Some(ThemeAction::Delete { id }) => {
+            store.delete(&id).map_err(|e| e.to_string())?;
+            return Ok((format!("Deleted {id}"), json!({ "active": store.active_id() })));
+        }
+    };
+    let theme = theme.map_err(|e| e.to_string())?;
+    Ok((format!("{} ({})", theme.name, theme.id), json!(theme)))
 }
 
 async fn send(
@@ -363,6 +531,76 @@ mod tests {
             find_media_device(&peers[2..], &HashMap::new(), None).unwrap_err(),
             "No device is connected"
         );
+    }
+
+    #[test]
+    fn themes_can_be_listed_edited_shared_and_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ThemeStore::load_from_dir(dir.path().into());
+        let mut store = open();
+        let mut run = |action| themes(&mut store, action);
+        let set = |color: &str, value: &str| {
+            Some(ThemeAction::Set { color: color.into(), value: value.into() })
+        };
+
+        assert!(run(None).unwrap().0.starts_with("* anchor-nord "));
+        let (_, built_in) = run(Some(ThemeAction::Get { id: None })).unwrap();
+
+        // Changing a built-in theme makes a copy and uses it; more changes stay in the copy.
+        run(set("accent", "#112233")).unwrap();
+        let (exported, copy) = run(Some(ThemeAction::Get { id: None })).unwrap();
+        run(set("bg", "#000000")).unwrap();
+        assert_eq!(copy["id"], "anchor-nord-custom");
+        assert_eq!(copy["colors"]["accent"], "#112233");
+        assert_eq!(copy["colors"]["bg"], built_in["colors"]["bg"]);
+        assert_eq!(run(None).unwrap().1.as_array().unwrap().len(), 6);
+        let nord = Some(ThemeAction::Get { id: Some("anchor-nord".into()) });
+        assert_eq!(run(nord).unwrap().1, built_in);
+
+        // Going back to the built-in theme and changing it again keeps the first copy.
+        let first = run(Some(ThemeAction::Get { id: None })).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord".into() })).unwrap();
+        assert_eq!(run(set("accent", "#445566")).unwrap().1["id"], "anchor-nord-custom2");
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), first);
+
+        // A new theme starts as a copy of the active one, which stays as it was.
+        let create = |name: &str| Some(ThemeAction::Create { name: name.into() });
+        let (text, created) = run(create("  Élan: Night & Day! ")).unwrap();
+        assert_eq!(text, "Élan: Night & Day! (lan-night-day)");
+        assert_eq!(created["colors"], first.1["colors"]);
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap().1, created);
+        run(set("accent", "#778899")).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), first);
+
+        // Mistakes change nothing.
+        let before = run(Some(ThemeAction::Get { id: None })).unwrap();
+        let listed = run(None).unwrap();
+        for taken in ["Élan night day", "Anchor Nord"] {
+            assert!(run(create(taken)).unwrap_err().contains("already has the ID"));
+        }
+        for bad in ["", "日本", "!?"] {
+            assert!(run(create(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(run(None).unwrap(), listed);
+        assert!(run(set("acent", "#112233")).unwrap_err().contains("accent_hover"));
+        assert!(run(set("accent", "blue")).is_err());
+        assert!(run(Some(ThemeAction::Apply { id: "nope".into() })).is_err());
+        assert!(run(Some(ThemeAction::Delete { id: "anchor-nord".into() })).is_err());
+        let missing = dir.path().join("missing.json");
+        assert!(run(Some(ThemeAction::Import { file: missing })).is_err());
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), before);
+
+        // What `get` prints can be imported.
+        run(Some(ThemeAction::Delete { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap().1, built_in);
+        let file = dir.path().join("shared.json");
+        std::fs::write(&file, exported).unwrap();
+        run(Some(ThemeAction::Import { file })).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        let restarted = themes(&mut open(), Some(ThemeAction::Get { id: None })).unwrap();
+        assert_eq!(restarted.1, copy);
     }
 
     #[test]

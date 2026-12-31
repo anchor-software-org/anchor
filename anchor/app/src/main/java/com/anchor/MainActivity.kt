@@ -178,6 +178,10 @@ class MainActivity : ComponentActivity() {
     private fun screenFromIntent(intent: Intent?): Screen? = when (intent?.getStringExtra("open_screen")) {
         "media" -> Screen.Media
         "audio" -> Screen.Audio
+        "stream" -> {
+            (application as? AnchorApplication)?.streamRequests?.onScreenOpened()
+            Screen.Sideboat
+        }
         else -> null
     }
 

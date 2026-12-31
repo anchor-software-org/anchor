@@ -77,6 +77,7 @@ pub enum ThemeError {
     InvalidColor { field: &'static str, value: String },
     NotFound(String),
     CannotDeleteBuiltin(String),
+    IdTaken(String),
     Io(String),
 }
 
@@ -105,6 +106,9 @@ impl fmt::Display for ThemeError {
             ThemeError::NotFound(id) => write!(f, "theme '{id}' not found"),
             ThemeError::CannotDeleteBuiltin(id) => {
                 write!(f, "cannot delete built-in theme '{id}'")
+            }
+            ThemeError::IdTaken(id) => {
+                write!(f, "another theme already has the ID '{id}', choose a different one")
             }
             ThemeError::Io(msg) => write!(f, "theme storage error: {msg}"),
         }
@@ -585,6 +589,40 @@ impl ThemeStore {
         out
     }
 
+    /// The theme if it can be edited, or an unsaved copy with a free name if it's built in.
+    pub fn editable(&self, theme: &ThemeConfig) -> ThemeConfig {
+        if !is_builtin_id(&theme.id) {
+            return theme.clone();
+        }
+        let mut copy = theme.clone();
+        for n in 1.. {
+            let number = if n == 1 { String::new() } else { format!("{n}") };
+            copy.id = format!("{}-custom{number}", theme.id);
+            copy.name = format!("{} Custom {number}", theme.name).trim().into();
+            if !self.themes.contains_key(&copy.id) {
+                break;
+            }
+        }
+        copy
+    }
+
+    /// Saves a copy of the active theme as `name`, with an ID made from it.
+    pub fn create(&mut self, name: &str) -> Result<ThemeConfig, ThemeError> {
+        let words: Vec<String> = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if words.is_empty() {
+            return Err(ThemeError::InvalidName(
+                "use at least one letter from a to z or a digit, as the ID is made from them".into(),
+            ));
+        }
+        let mut id = words.join("-");
+        id.truncate(64);
+        self.save_edited(ThemeConfig { id, name: name.into(), ..self.active_theme() }, "")
+    }
+
     pub fn upsert(&mut self, config: ThemeConfig) -> Result<ThemeConfig, ThemeError> {
         let normalized = config.validate_and_normalize()?;
         let json = normalized.to_json_pretty()?;
@@ -594,6 +632,15 @@ impl ThemeStore {
         fs::write(&path, json).map_err(|e| ThemeError::Io(e.to_string()))?;
         self.themes.insert(normalized.id.clone(), normalized.clone());
         Ok(normalized)
+    }
+
+    /// Saves an edited theme. It can only replace `loaded_id`, the theme it was loaded from.
+    pub fn save_edited(&mut self, theme: ThemeConfig, loaded_id: &str) -> Result<ThemeConfig, ThemeError> {
+        let theme = theme.validate_and_normalize()?;
+        if theme.id != loaded_id && self.themes.contains_key(&theme.id) {
+            return Err(ThemeError::IdTaken(theme.id));
+        }
+        self.upsert(theme)
     }
 
     pub fn import_json(&mut self, raw: &str) -> Result<ThemeConfig, ThemeError> {
@@ -661,6 +708,24 @@ impl ThemeStore {
     }
 }
 
+/// Reads or changes the themes, then redraws with the active one.
+pub fn with_store<T>(f: impl FnOnce(&mut ThemeStore) -> Result<T, String>) -> Result<T, String> {
+    let mut store = global_store().write().map_err(|_| "theme store lock poisoned")?;
+    let result = f(&mut store);
+    set_active_palette(&store.active_theme());
+    result
+}
+
+/// Tells the window and connected phones that the themes changed.
+pub fn publish(core: &anchor_core::AnchorCore, rt: &tokio::runtime::Handle) {
+    let (entries, active_id) = synced_catalog_snapshot();
+    core.themes.set_local_catalog(entries, active_id);
+    let themes = core.themes.clone();
+    rt.spawn(async move {
+        let _ = themes.push_catalog_to_all().await;
+    });
+}
+
 /// Initialize the global desktop theme store from `~/.config/anchor/v2` and
 /// activate the persisted theme.
 pub fn init_from_config_dir(config_dir: &Path) {
@@ -707,19 +772,22 @@ pub fn apply_theme(id: &str) -> Result<ThemeConfig, ThemeError> {
     Ok(cfg)
 }
 
-pub fn upsert_theme(config: ThemeConfig) -> Result<ThemeConfig, ThemeError> {
-    let (saved, is_active) = {
+/// Saves an edited theme and uses it. See [`ThemeStore::save_edited`].
+pub fn save_edited_theme(theme: ThemeConfig, loaded_id: &str) -> Result<ThemeConfig, ThemeError> {
+    let applied = {
         let mut store = global_store()
             .write()
             .map_err(|_| ThemeError::Io("theme store lock poisoned".into()))?;
-        let saved = store.upsert(config)?;
-        let is_active = store.active_id() == saved.id;
-        (saved, is_active)
+        let saved = store.save_edited(theme, loaded_id)?;
+        store.apply(&saved.id)?
     };
-    if is_active {
-        set_active_palette(&saved);
-    }
-    Ok(saved)
+    set_active_palette(&applied);
+    Ok(applied)
+}
+
+/// See [`ThemeStore::editable`].
+pub fn editable_theme(theme: &ThemeConfig) -> ThemeConfig {
+    global_store().read().map(|s| s.editable(theme)).unwrap_or_else(|_| theme.clone())
 }
 
 pub fn import_theme_json(raw: &str) -> Result<ThemeConfig, ThemeError> {
@@ -819,6 +887,34 @@ mod tests {
         let normalized_icon = custom_icon.validate_and_normalize().expect("valid icon");
         assert_eq!(normalized_icon.colors.icon, "#FF5500");
         assert_eq!(ActivePalette::from_config(&normalized_icon).icon, 0xFF5500);
+    }
+
+    #[test]
+    fn saving_an_edited_theme_only_replaces_the_one_it_was_loaded_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ThemeStore::load_from_dir(dir.path().into());
+        let nord = store.get("anchor-nord").unwrap();
+        // Two copies started before either is saved, as in the window and the command line.
+        let first = store.editable(&nord);
+        let mut second = store.editable(&nord);
+        assert_eq!(first.id, second.id);
+        store.save_edited(first.clone(), &nord.id).unwrap();
+        second.colors.accent = "#112233".into();
+        assert_eq!(
+            store.save_edited(second.clone(), &nord.id),
+            Err(ThemeError::IdTaken(first.id.clone()))
+        );
+        assert_eq!(store.get(&first.id), Some(first.clone()));
+
+        second.id = store.editable(&nord).id;
+        store.save_edited(second.clone(), &nord.id).unwrap();
+        // Loading a copy again edits it in place.
+        let mut again = store.editable(&second);
+        assert_eq!(again.id, second.id);
+        again.colors.accent = "#445566".into();
+        store.save_edited(again.clone(), &second.id).unwrap();
+        assert_eq!(store.get(&second.id), Some(again));
+        assert_eq!(store.get(&first.id), Some(first));
     }
 
     #[test]
