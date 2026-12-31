@@ -18,6 +18,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_11
     }
     kotlinOptions { jvmTarget = "11" }
+    // Only affects the on-device tests, as a library doesn't package its dependencies.
+    packaging {
+        resources {
+            excludes += listOf(
+                "/META-INF/LICENSE.md",
+                "/META-INF/NOTICE.md",
+                "/META-INF/versions/9/OSGI-INF/MANIFEST.MF",
+            )
+        }
+    }
 }
 
 // This module is intentionally a standalone Gradle build as well as the

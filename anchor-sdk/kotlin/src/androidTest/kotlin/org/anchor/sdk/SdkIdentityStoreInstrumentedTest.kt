@@ -37,7 +37,7 @@ class SdkIdentityStoreInstrumentedTest {
         // caught before a device connection test.
         val pem = requireNotNull(PEMParser(privateKey.reader()).use { it.readPemObject() })
         assertEquals("EC PRIVATE KEY", pem.type)
-        assertNotNull(ECPrivateKey.getInstance(pem.content).parameters)
+        assertNotNull(ECPrivateKey.getInstance(pem.content).parametersObject)
 
         val second = store.ensure()
         assertArrayEquals(first.certificateFingerprint, second.certificateFingerprint)
