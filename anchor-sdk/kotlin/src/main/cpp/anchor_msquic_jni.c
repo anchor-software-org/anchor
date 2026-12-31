@@ -1081,6 +1081,24 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSendStream(
     }
 }
 
+/* The certificate the peer proved it has the key for, or NULL before it has. */
+JNIEXPORT jbyteArray JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativePeerCertificate(JNIEnv *env, jobject instance, jlong handle) {
+    (void)instance;
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    jbyteArray certificate = NULL;
+    pthread_mutex_lock(&anchor->lock);
+    if (anchor->peer_cert_der != NULL) {
+        certificate = (*env)->NewByteArray(env, (jsize)anchor->peer_cert_der_len);
+        if (certificate != NULL) {
+            (*env)->SetByteArrayRegion(env, certificate, 0, (jsize)anchor->peer_cert_der_len,
+                (const jbyte *)anchor->peer_cert_der);
+        }
+    }
+    pthread_mutex_unlock(&anchor->lock);
+    return certificate;
+}
+
 /*
  * Whether a file may queue more. If not, the next room is announced with
  * onSendRoom. A stream that's gone has room, so that its next send fails.

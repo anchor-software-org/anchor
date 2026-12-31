@@ -227,7 +227,22 @@ class AnchorSessionRoutingTest {
     }
 
     @Test
-    fun pairingApprovalRequiresTheCompleteTrustedIdentityPayload() = runBlocking {
+    fun pairingApprovalMustBeForThisRequestAndFromThisDevice() = runBlocking {
+        val transcript = ByteArray(32) { 2 }
+        assertArrayEquals(DESKTOP_CERTIFICATE, approve(transcript, DESKTOP_CERTIFICATE).certificateDer)
+
+        for ((hash, certificate) in listOf(
+            ByteArray(31) to DESKTOP_CERTIFICATE,
+            ByteArray(32) { 3 } to DESKTOP_CERTIFICATE,
+            transcript to ByteArray(0),
+            transcript to byteArrayOf(9),
+        )) {
+            val error = expectSessionFailure { approve(hash, certificate) }
+            assertTrue(error.message!!.contains("pairing approval"))
+        }
+    }
+
+    private suspend fun approve(hash: ByteArray, certificate: ByteArray): PairingResolution.Approved {
         val transport = ScriptedTransport()
         transport.enqueue(QuicEvent.Connected)
         val pairing = AnchorPairingSession.connect(
@@ -241,15 +256,13 @@ class AnchorSessionRoutingTest {
             ),
             timeoutMs = 100,
         )
-        val incompleteApproval = ControlEnvelope.newBuilder().setPairingApprove(
-            PairingApprove.newBuilder().setTranscriptHash(com.google.protobuf.ByteString.copyFrom(ByteArray(31))),
+        val approval = ControlEnvelope.newBuilder().setPairingApprove(
+            PairingApprove.newBuilder()
+                .setTranscriptHash(com.google.protobuf.ByteString.copyFrom(hash))
+                .setApproverCertificateDer(com.google.protobuf.ByteString.copyFrom(certificate)),
         ).build()
-        transport.enqueue(
-            QuicEvent.StreamData(1, ControlFraming.encode(incompleteApproval, first = true), false),
-        )
-
-        val error = expectSessionFailure { pairing.awaitResolution(timeoutMs = 100) }
-        assertTrue(error.message!!.contains("pairing approval"))
+        transport.enqueue(QuicEvent.StreamData(1, ControlFraming.encode(approval, first = true), false))
+        return pairing.awaitResolution(timeoutMs = 100) as PairingResolution.Approved
     }
 
     @Test
@@ -613,6 +626,8 @@ class AnchorSessionRoutingTest {
             connectCalls++
         }
 
+        override fun peerCertificateDer() = DESKTOP_CERTIFICATE
+
         override fun openBidirectionalStream(): Long = 1
 
         override fun sendStream(streamId: Long, bytes: ByteArray, finish: Boolean) {
@@ -669,3 +684,5 @@ class AnchorSessionRoutingTest {
         override fun close() = Unit
     }
 }
+
+private val DESKTOP_CERTIFICATE = byteArrayOf(4, 5, 6)

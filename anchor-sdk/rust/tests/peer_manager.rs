@@ -3,7 +3,7 @@ use std::time::Duration;
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
     PeerError, PeerEvent, PeerId, PeersHandle, SHA256_BYTES, SessionIdentity, TrustState,
-    TrustedPeer, clipboard, files, screen, v2,
+    TrustedPeer, clipboard, files, pairing, screen, v2,
 };
 use rcgen::generate_simple_self_signed;
 
@@ -325,6 +325,7 @@ async fn direct_ipv4_pairing_works_without_discovery() {
         vec![clipboard::advertisement()],
     );
 
+    let expected_number = pairing::number(&laptop.fp, &phone.fp);
     let mut phone_events = phone.handle.subscribe();
     let phone_handle = phone.handle.clone();
     let approve_task = tokio::spawn(async move {
@@ -332,6 +333,7 @@ async fn direct_ipv4_pairing_works_without_discovery() {
             if let Ok(PeerEvent::PairingRequested(req)) = phone_events.recv().await {
                 assert_eq!(req.peer_id, PeerId([0x55; NODE_ID_BYTES]));
                 assert_eq!(req.display_name, "Laptop");
+                assert_eq!(req.number, expected_number);
                 phone_handle
                     .respond_to_pairing(req.pairing_id, true)
                     .await

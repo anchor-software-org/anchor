@@ -3,14 +3,12 @@ package org.anchor.sdk
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.anchor.sdk.v2.ControlEnvelope
+import java.security.MessageDigest
 
 /** The only operations available during a pairing-only QUIC connection. */
 sealed interface PairingResolution {
-    data class Approved(
-        val transcriptHash: ByteArray,
-        /** The peer's leaf certificate DER returned after approval for direct-address enrollment. */
-        val approverCertificateDer: ByteArray,
-    ) : PairingResolution
+    /** The approval was for this request, and [certificateDer] is the one the connection was made with. */
+    data class Approved(val certificateDer: ByteArray) : PairingResolution
     data object Rejected : PairingResolution
 }
 
@@ -22,7 +20,16 @@ class AnchorPairingSession private constructor(
     private val transport: QuicTransport,
     private val streamId: Long,
     private val framer: ControlFramer,
+    private val transcriptHash: ByteArray,
+    /** The certificate of the device being paired with. It isn't trusted yet. */
+    val peerCertificateDer: ByteArray,
 ) : AutoCloseable {
+    /** The number to show to the user. The other device shows the same one. */
+    fun number(localCertificateFingerprint: ByteArray): String = AnchorProtocol.pairingNumber(
+        localCertificateFingerprint,
+        MessageDigest.getInstance("SHA-256").digest(peerCertificateDer),
+    )
+
     suspend fun awaitResolution(timeoutMs: Long = 60_000): PairingResolution = withContext(Dispatchers.IO) {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000
         while (System.nanoTime() < deadline) {
@@ -42,6 +49,21 @@ class AnchorPairingSession private constructor(
     }
 
     override fun close() = transport.close()
+
+    private fun decodeResolution(envelope: ControlEnvelope): PairingResolution = when (envelope.bodyCase) {
+        ControlEnvelope.BodyCase.PAIRING_APPROVE -> {
+            val approval = envelope.pairingApprove
+            if (!approval.transcriptHash.toByteArray().contentEquals(transcriptHash)) {
+                throw AnchorSessionException("pairing approval was not for this request")
+            }
+            if (!approval.approverCertificateDer.toByteArray().contentEquals(peerCertificateDer)) {
+                throw AnchorSessionException("pairing approval came from a different device")
+            }
+            PairingResolution.Approved(peerCertificateDer)
+        }
+        ControlEnvelope.BodyCase.PAIRING_REJECT -> PairingResolution.Rejected
+        else -> throw AnchorSessionException("pairing connection received a non-pairing record")
+    }
 
     companion object {
         suspend fun connect(
@@ -69,25 +91,12 @@ class AnchorPairingSession private constructor(
                 if (!connected) transport.awaitEventsUntil(deadline)
             }
             if (!connected) throw AnchorSessionException("QUIC connection timed out")
+            val peerCertificate = transport.peerCertificateDer()
+                ?: throw AnchorSessionException("the other device sent no certificate")
             val streamId = transport.openBidirectionalStream()
             val envelope = ControlEnvelope.newBuilder().setPairingHello(AnchorProtocol.run { hello.toWire() }).build()
             transport.sendStream(streamId, ControlFraming.encode(envelope, first = true))
-            AnchorPairingSession(transport, streamId, ControlFramer())
-        }
-
-        private fun decodeResolution(envelope: ControlEnvelope): PairingResolution = when (envelope.bodyCase) {
-            ControlEnvelope.BodyCase.PAIRING_APPROVE -> {
-                val approval = envelope.pairingApprove
-                if (approval.transcriptHash.size() != 32) {
-                    throw AnchorSessionException("pairing approval is missing valid transcript hash")
-                }
-                PairingResolution.Approved(
-                    transcriptHash = approval.transcriptHash.toByteArray(),
-                    approverCertificateDer = approval.approverCertificateDer.toByteArray(),
-                )
-            }
-            ControlEnvelope.BodyCase.PAIRING_REJECT -> PairingResolution.Rejected
-            else -> throw AnchorSessionException("pairing connection received a non-pairing record")
+            AnchorPairingSession(transport, streamId, ControlFramer(), hello.transcriptHash, peerCertificate)
         }
     }
 }

@@ -165,6 +165,8 @@ pub struct IncomingPairingInfo {
     pub display_name: String,
     pub device_kind: i32,
     pub certificate_fingerprint: [u8; SHA256_BYTES],
+    /// Show this to the user. The other device shows the same number.
+    pub number: String,
     pub transcript_hash: [u8; SHA256_BYTES],
     pub remote_addr: Option<SocketAddr>,
 }
@@ -1202,6 +1204,7 @@ async fn run_actor(
                     display_name: hello.display_name,
                     device_kind: hello.device_kind,
                     certificate_fingerprint: peer_fp,
+                    number: pairing::number(&peer_fp, &local.cert_fp),
                     transcript_hash: hello.transcript_hash,
                     remote_addr: Some(remote_addr),
                 };

@@ -365,6 +365,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         networkPlugin.pairNearby(device)
     }
 
+    val pairingPrompt = networkPlugin.pairingApproval.prompt
+
+    fun confirmPairing() = networkPlugin.pairingApproval.confirm()
+
     fun unpairDevice(deviceId: String) {
         trustedStore.removeDevice(deviceId)
         refreshPairedDevices()

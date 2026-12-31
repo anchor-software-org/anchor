@@ -632,6 +632,7 @@ fun MainContent(viewModel: MainViewModel, onMenuClick: () -> Unit, onSideboat: (
     val selectedDisplayIndex by viewModel.videoPlugin.selectedDisplayIndex.collectAsState()
     val deviceList by viewModel.deviceList.collectAsState()
     val canTakeOver by viewModel.canTakeOver.collectAsState()
+    val pairingPrompt by viewModel.pairingPrompt.collectAsState()
     val isConnected = connectionState.status == ConnectionStatus.CONNECTED
 
     Column(modifier = Modifier.fillMaxSize().background(NordDark0)) {
@@ -664,6 +665,9 @@ fun MainContent(viewModel: MainViewModel, onMenuClick: () -> Unit, onSideboat: (
                 onConnectToDevice = { ip -> viewModel.connectToPc(ip) },
                 onPairNearby = viewModel::pairNearbyDesktop,
             )
+        }
+        pairingPrompt?.let {
+            PairingDialog(it, onConfirm = viewModel::confirmPairing, onCancel = viewModel::disconnect)
         }
     }
 }
@@ -880,7 +884,6 @@ private fun DisconnectedMainPanel(
     onConnectToDevice: (String) -> Unit,
     onPairNearby: (com.anchor.data.DeviceListEntry) -> Unit,
 ) {
-    var nearbyPairingTarget by remember { mutableStateOf<com.anchor.data.DeviceListEntry?>(null) }
     // An automatic attempt doesn't get in the way of connecting by hand.
     val connecting = !canTakeOver && (connectionState.status == ConnectionStatus.CONNECTING ||
         connectionState.status == ConnectionStatus.PAIRING)
@@ -927,7 +930,7 @@ private fun DisconnectedMainPanel(
                     devices = nearby,
                     connecting = connecting,
                     onConnectToDevice = { device ->
-                        if (device.isPaired) onConnectToDevice(device.ip) else nearbyPairingTarget = device
+                        if (device.isPaired) onConnectToDevice(device.ip) else onPairNearby(device)
                     }
                 )
             }
@@ -939,7 +942,7 @@ private fun DisconnectedMainPanel(
                     devices = savedOffline,
                     connecting = connecting,
                     onConnectToDevice = { device ->
-                        if (device.isPaired) onConnectToDevice(device.ip) else nearbyPairingTarget = device
+                        if (device.isPaired) onConnectToDevice(device.ip) else onPairNearby(device)
                     }
                 )
             }
@@ -1048,42 +1051,39 @@ private fun DisconnectedMainPanel(
 
         }
     }
-    nearbyPairingTarget?.let { device ->
-        val safetyNumber = com.anchor.data.pairingSafetyNumber(device.certificateDer)
-        AlertDialog(
-            onDismissRequest = { nearbyPairingTarget = null },
-            shape = RectangleShape,
-            containerColor = NordDark1,
-            titleContentColor = NordLight2,
-            textContentColor = NordLight0,
-            title = { Text("Pair with ${device.name}?", fontWeight = FontWeight.SemiBold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Anchor will ask for approval on ${device.name}. No data is shared unless you accept here and on the desktop.",
-                        color = NordLight0,
-                    )
-                    if (safetyNumber != null) {
-                        Spacer(Modifier.height(4.dp))
-                        Text("Safety number", color = NordMuted, fontSize = 12.sp)
-                        Text(safetyNumber, color = NordLight2, fontFamily = AnchorMono, fontSize = 22.sp)
-                        Text("Accept only if this same number appears on the desktop.", color = NordMuted, fontSize = 12.sp)
-                    }
-                }
-            },
-            confirmButton = {
-                AnchorPrimaryButton(onClick = {
-                    nearbyPairingTarget = null
-                    onPairNearby(device)
-                }) { Text("Accept & request pairing", fontWeight = FontWeight.Normal) }
-            },
-            dismissButton = {
-                AnchorQuietButton(onClick = { nearbyPairingTarget = null }) {
-                    Text("Cancel", fontWeight = FontWeight.Normal)
-                }
-            },
-        )
-    }
+}
+
+@Composable
+internal fun PairingDialog(prompt: com.anchor.plugin.PairingPrompt, onConfirm: () -> Unit, onCancel: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false),
+        shape = RectangleShape,
+        containerColor = NordDark1,
+        titleContentColor = NordLight2,
+        textContentColor = NordLight0,
+        title = { Text("Pair with ${prompt.desktopName}?", fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("${prompt.desktopName} should show this same number:", color = NordLight0)
+                Text(prompt.number, color = NordLight2, fontFamily = AnchorMono, fontSize = 32.sp)
+                Text(
+                    if (prompt.confirmed) "Now approve it on ${prompt.desktopName}."
+                    else "If it shows a different number, cancel.",
+                    color = NordMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        },
+        confirmButton = {
+            AnchorPrimaryButton(onClick = onConfirm, enabled = !prompt.confirmed) {
+                Text(if (prompt.confirmed) "Waiting…" else "They match", fontWeight = FontWeight.Normal)
+            }
+        },
+        dismissButton = {
+            AnchorQuietButton(onClick = onCancel) { Text("Cancel", fontWeight = FontWeight.Normal) }
+        },
+    )
 }
 
 @Composable

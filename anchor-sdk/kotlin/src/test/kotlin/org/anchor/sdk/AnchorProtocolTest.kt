@@ -59,6 +59,17 @@ class AnchorProtocolTest {
     }
 
     @Test
+    fun pairingNumberIsTheSameInEverySdk() {
+        val examples = java.io.File("../protocol/pairing-numbers.txt").readLines().filterNot { it.startsWith("#") }
+        assertTrue(examples.isNotEmpty())
+        for ((asking, asked, number) in examples.map { it.split(" ") }) {
+            assertEquals(number, AnchorProtocol.pairingNumber(fingerprint(asking), fingerprint(asked)))
+        }
+    }
+
+    private fun fingerprint(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+    @Test
     fun pairingSavesTransportVerifiedPinOnlyAfterApproval() {
         var stored: PairedPeer? = null
         val controller = PairingController(PairedPeerStore { stored = it })
