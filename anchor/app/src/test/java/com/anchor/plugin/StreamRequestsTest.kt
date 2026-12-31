@@ -207,6 +207,8 @@ class StreamRequestsTest {
         expect(1, StartOutcome.RECEIVED)
         expect(1, StartOutcome.NO_PICTURE)
 
+        // Otherwise it still says "starting" from the first one.
+        video.setStatus("idle")
         ask(2)
         expect(2, StartOutcome.RECEIVED)
         awaitStatus("starting")
