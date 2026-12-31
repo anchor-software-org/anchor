@@ -527,7 +527,7 @@ impl PortalCaptureBackend {
     }
 }
 
-fn map_pixel_format(fmt: PwPixelFormat) -> PixelFormat {
+pub(crate) fn map_pixel_format(fmt: PwPixelFormat) -> PixelFormat {
     match fmt {
         PwPixelFormat::Xrgb8888 => PixelFormat::Xrgb8888,
         PwPixelFormat::Argb8888 => PixelFormat::Argb8888,

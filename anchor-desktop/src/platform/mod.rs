@@ -6,6 +6,7 @@ pub mod capabilities;
 pub mod clipboard;
 pub mod discovery;
 pub mod display_stream;
+pub mod gamescope;
 pub mod hyprland;
 pub mod input;
 pub mod media;

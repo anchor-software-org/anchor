@@ -37,6 +37,7 @@ use crate::{
     },
     platform::{
         camera,
+        gamescope::{GamescopeCapture, GamescopeInput, GamescopeOutputBackend},
         hyprland::HyprlandOutputBackend,
         portal::{
             PortalCaptureBackend, PortalOutputBackend, PortalRemoteDesktopInput,
@@ -92,6 +93,8 @@ pub struct ToolPresence {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostProbe {
     pub session: SessionKind,
+    /// SteamOS Game Mode.
+    pub gamescope: bool,
     pub has_sway_socket: bool,
     pub has_hyprland_sig: bool,
     pub has_x11_display: bool,
@@ -124,7 +127,9 @@ impl HostProbe {
             None
         };
 
-        let session = if wayland.is_some()
+        let gamescope = desktop_name == "gamescope";
+        let session = if gamescope
+            || wayland.is_some()
             || wayland_display
             || session_type.eq_ignore_ascii_case("wayland")
         {
@@ -148,6 +153,7 @@ impl HostProbe {
 
         Self {
             session,
+            gamescope,
             has_sway_socket,
             has_hyprland_sig,
             has_x11_display,
@@ -164,6 +170,8 @@ pub enum CaptureChoice {
     WlrScreencopy { dmabuf: bool },
     /// XDG Desktop Portal ScreenCast + dynamic `libpipewire-0.3.so.0` capture.
     PortalPipeWire,
+    /// Gamescope's own PipeWire source (SteamOS Game Mode).
+    Gamescope,
     None,
 }
 
@@ -174,6 +182,7 @@ pub enum OutputChoice {
     Hyprland,
     /// XDG Desktop Portal ScreenCast outputs + virtual monitors (GNOME / KDE).
     Portal,
+    Gamescope,
     /// Generic `wl_output` enumeration for other Wayland compositors.
     WaylandReadOnly,
     Null,
@@ -185,6 +194,8 @@ pub enum InputChoice {
     WlrVirtualInput { keyboard: bool },
     /// XDG Desktop Portal RemoteDesktop input over session D-Bus (GNOME / KDE).
     PortalRemoteDesktop,
+    /// Gamescope's libei socket (SteamOS Game Mode).
+    Gamescope,
     None,
 }
 
@@ -260,6 +271,7 @@ impl BackendSelection {
                 "xdg-portal + PipeWire",
                 "grant screen share permission on first connect",
             ),
+            CaptureChoice::Gamescope => CapabilityStatus::available("Gamescope PipeWire"),
             CaptureChoice::None => match &probe.session {
                 SessionKind::Wayland { .. } => {
                     if probe.portals.screencast && !probe.tools.pipewire_lib {
@@ -302,6 +314,7 @@ impl BackendSelection {
                 "xdg-portal virtual display",
                 "approve virtual display via desktop portal prompt",
             ),
+            OutputChoice::Gamescope => CapabilityStatus::unavailable("Game Mode has no virtual displays"),
             OutputChoice::WaylandReadOnly => CapabilityStatus::unavailable(format!(
                 "{} does not support creating virtual displays (physical mirroring is available)",
                 probe.session.display_name()
@@ -321,6 +334,7 @@ impl BackendSelection {
                 "xdg-portal RemoteDesktop",
                 "grant remote input permission on first connect",
             ),
+            InputChoice::Gamescope => CapabilityStatus::available("Gamescope libei"),
             InputChoice::None => match &probe.session {
                 SessionKind::Wayland { .. } => CapabilityStatus::unavailable(
                     "compositor does not expose zwlr_virtual_pointer_manager_v1 or XDG RemoteDesktop portal",
@@ -347,6 +361,7 @@ impl BackendSelection {
                 "xdg-portal RemoteDesktop",
                 "grant remote keyboard permission on first connect",
             ),
+            InputChoice::Gamescope => CapabilityStatus::available("Gamescope libei"),
             InputChoice::None => match &probe.session {
                 SessionKind::Wayland { .. } => CapabilityStatus::unavailable(
                     "compositor does not expose zwp_virtual_keyboard_manager_v1 or XDG RemoteDesktop portal",
@@ -380,6 +395,13 @@ impl BackendSelection {
 }
 
 fn select_capture(probe: &HostProbe) -> CaptureChoice {
+    if probe.gamescope {
+        return if probe.tools.pipewire_lib {
+            CaptureChoice::Gamescope
+        } else {
+            CaptureChoice::None
+        };
+    }
     if let Some(wl) = &probe.wayland
         && wl.wlr_screencopy
         && (wl.linux_dmabuf || wl.wl_shm)
@@ -398,7 +420,9 @@ fn select_capture(probe: &HostProbe) -> CaptureChoice {
 }
 
 fn select_outputs(probe: &HostProbe) -> OutputChoice {
-    if probe.has_sway_socket && probe.tools.swaymsg {
+    if probe.gamescope {
+        OutputChoice::Gamescope
+    } else if probe.has_sway_socket && probe.tools.swaymsg {
         OutputChoice::Sway
     } else if probe.has_hyprland_sig && probe.tools.hyprctl {
         OutputChoice::Hyprland
@@ -412,6 +436,9 @@ fn select_outputs(probe: &HostProbe) -> OutputChoice {
 }
 
 fn select_input(probe: &HostProbe) -> InputChoice {
+    if probe.gamescope {
+        return InputChoice::Gamescope;
+    }
     if let Some(wl) = &probe.wayland
         && wl.wlr_virtual_pointer
     {
@@ -428,6 +455,9 @@ fn select_input(probe: &HostProbe) -> InputChoice {
 }
 
 fn select_clipboard(probe: &HostProbe) -> ClipboardChoice {
+    if probe.gamescope && probe.has_x11_display {
+        return ClipboardChoice::AnchorWlClipboard { protocol: "XWayland" };
+    }
     if let Some(wl) = &probe.wayland {
         if wl.wlr_data_control {
             return ClipboardChoice::AnchorWlClipboard {
@@ -505,6 +535,7 @@ impl PlatformPlan {
                 portal_manager.clone().expect("portal manager"),
                 probe.wayland.is_some(),
             )),
+            OutputChoice::Gamescope => Box::new(GamescopeOutputBackend),
             OutputChoice::WaylandReadOnly => Box::new(WaylandReadOnlyOutputBackend),
             OutputChoice::Null => Box::new(NullOutputBackend),
         };
@@ -519,6 +550,7 @@ impl PlatformPlan {
                     Box::new(PortalCaptureBackend::new(mgr.clone()))
                 }))
             }
+            CaptureChoice::Gamescope => Some(Arc::new(|| Box::new(GamescopeCapture::default()))),
             CaptureChoice::None => None,
         };
 
@@ -533,6 +565,9 @@ impl PlatformPlan {
                         .map(|b| Box::new(b) as Box<dyn InputBackend>)
                 }))
             }
+            InputChoice::Gamescope => Some(Arc::new(|| {
+                GamescopeInput::new().map(|b| Box::new(b) as Box<dyn InputBackend>)
+            })),
             InputChoice::None => None,
         };
 
@@ -961,6 +996,24 @@ mod tests {
         assert_eq!(kde.selection.capture, CaptureChoice::PortalPipeWire);
         assert_eq!(kde.selection.clipboard, ClipboardChoice::AnchorWlClipboard { protocol: "ext-data-control" });
         assert!(kde.capabilities.webcam_sink.is_available());
+    }
+
+    #[test]
+    fn game_mode_never_asks_for_permission() {
+        // Game Mode has desktop portals too, but nothing there can show their prompts.
+        let mut probe = portal_probe("gamescope", false);
+        probe.wayland = None;
+        probe.gamescope = true;
+        let plan = PlatformPlan::from_probe(&probe);
+        assert_eq!(plan.selection.capture, CaptureChoice::Gamescope);
+        assert_eq!(plan.selection.outputs, OutputChoice::Gamescope);
+        assert_eq!(plan.selection.input, InputChoice::Gamescope);
+        assert!(plan.capabilities.screen_capture.is_available());
+        assert!(plan.capabilities.pointer_input.is_available() && plan.capabilities.keyboard_input.is_available());
+        assert!(plan.capabilities.clipboard.is_available());
+
+        probe.tools.pipewire_lib = false;
+        assert!(PlatformPlan::from_probe(&probe).capture_factory.is_none());
     }
 
     #[test]

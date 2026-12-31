@@ -960,6 +960,16 @@ fn send_keymap(vk: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, keymap: &str)
     vk.keymap(1, file.as_fd(), bytes.len() as u32);
 }
 
+/// The evdev key for each character of a US keyboard, and whether it needs Shift.
+pub(crate) type UsKeys = HashMap<char, (u32, bool)>;
+
+pub(crate) fn us_keys() -> UsKeys {
+    let context = xkbcommon::xkb::Context::new(0);
+    xkbcommon::xkb::Keymap::new_from_names(&context, "", "", "us", "", None, 0)
+        .map(|keymap| build_char_to_keycode(&keymap))
+        .unwrap_or_default()
+}
+
 /// Build a char→keycode lookup from the xkb keymap.
 fn build_char_to_keycode(keymap: &xkbcommon::xkb::Keymap) -> HashMap<char, (u32, bool)> {
     let mut map = HashMap::new();
