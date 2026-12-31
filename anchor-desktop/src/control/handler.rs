@@ -12,12 +12,13 @@ use serde_json::{Value, json};
 
 use super::{
     Request, WaitingDevices,
-    request::{MediaAction, SettingsAction, StreamAction, ThemeAction},
+    request::{MediaAction, SettingsAction, StreamAction},
 };
-use crate::{
-    platform::AppCommand,
-    ui::theme::{self, MAX_THEME_JSON_BYTES, ThemeConfig, ThemeStore},
-};
+use crate::platform::AppCommand;
+#[cfg(feature = "window")]
+use super::request::ThemeAction;
+#[cfg(feature = "window")]
+use crate::ui::theme::{self, MAX_THEME_JSON_BYTES, ThemeConfig, ThemeStore};
 
 /// Settings that give programs more access, so only the window changes them.
 pub(super) const WINDOW_ONLY: [&str; 2] = ["cli_access", "community_extensions"];
@@ -74,6 +75,9 @@ pub async fn handle(
             stop_stream(core, device.as_deref()).await
         }
         Request::Settings { action } => settings(core, action),
+        #[cfg(not(feature = "window"))]
+        Request::Theme { .. } => Err("Themes are only for Anchor with a window".into()),
+        #[cfg(feature = "window")]
         Request::Theme { action } => {
             let changes = !matches!(action, None | Some(ThemeAction::Get { .. }));
             let (text, data) = theme::with_store(|store| themes(store, action))?;
@@ -260,6 +264,7 @@ fn settings(core: &AnchorCore, action: Option<SettingsAction>) -> Result<Reply, 
     Ok(Reply { text, data, then: None })
 }
 
+#[cfg(feature = "window")]
 fn themes(store: &mut ThemeStore, action: Option<ThemeAction>) -> Result<(String, Value), String> {
     let theme = match action {
         None => {

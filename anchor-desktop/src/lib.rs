@@ -96,5 +96,7 @@ pub mod metrics;
 
 pub mod anchorwayland;
 pub mod control;
+pub mod host;
 pub mod platform;
+#[cfg(feature = "window")]
 pub mod ui;

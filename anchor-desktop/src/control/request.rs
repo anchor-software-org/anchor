@@ -11,9 +11,6 @@ pub struct Cli {
     /// Print results as JSON
     #[arg(long, global = true)]
     pub json: bool,
-    /// Run without a window, as in SteamOS Game Mode
-    #[arg(long)]
-    pub no_window: bool,
     #[command(subcommand)]
     pub request: Option<Request>,
 }
@@ -174,7 +171,6 @@ mod tests {
     fn commands_parse() {
         let parse = |args: &str| Cli::try_parse_from(args.split(' ')).map(|cli| cli.request);
         assert_eq!(parse("anchor").unwrap(), None);
-        assert!(Cli::try_parse_from(["anchor", "--no-window"]).unwrap().no_window);
         assert_eq!(
             parse("anchor pair approve Phone").unwrap(),
             Some(Request::Pair {

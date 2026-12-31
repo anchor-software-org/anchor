@@ -7,7 +7,9 @@ license = "GPL-3.0-or-later"
 description = "Anchor v2 native GPUI desktop application"
 
 [features]
-default = []
+default = ["window"]
+# The window and tray icon. The anchor program needs it; other programs can use the rest without it.
+window = ["dep:fontconfig-sys", "dep:gpui", "dep:gpui_platform", "dep:ksni", "dep:rfd"]
 # Compile FFmpeg statically from source with DRM, VA-API, and libx264 for
 # portable AppImage / release builds (zero host libavcodec/libavutil SONAME coupling).
 ffmpeg-vendor = [
@@ -31,14 +33,14 @@ dirs = "7.0.0"
 drm = "0.14.1"
 ffmpeg-next = { git = "https://github.com/zmwangx/rust-ffmpeg", rev = "f25d62a01e38f69553f5a20c33c60e4e83e2e7a6", default-features = false, features = ["codec", "filter", "format", "software-scaling"] }
 ffmpeg-sys-next = { git = "https://github.com/anchor-software-org/rust-ffmpeg-sys", rev = "b241a24fe33ad2751ed9f444772b7ec7d25c89af", default-features = false, features = ["avcodec", "avfilter", "avformat", "swscale"] }
-fontconfig-sys = { package = "yeslogic-fontconfig-sys", version = "6" }
+fontconfig-sys = { package = "yeslogic-fontconfig-sys", version = "6", optional = true }
 gbm = "0.18.0"
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+gpui = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-ksni = { version = "0.3.8", default-features = false, features = ["async-io"] }
+ksni = { version = "0.3.8", default-features = false, features = ["async-io"], optional = true }
 libc = "0.2"
-log = "0.4"
+log = { version = "0.4", features = ["std"] }
 mdns-sd = "0.20"
 memmap2 = "0.9"
 notify-rust = "4"
@@ -46,7 +48,7 @@ tempfile = "3"
 wl-clipboard-rs = "0.9.5"
 rcgen = "0.14.7"
 reis = "0.7.1"
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -57,6 +59,11 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.9", features = ["client"] }
 xkbcommon = "0.9"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[[bin]]
+name = "anchor"
+path = "src/main.rs"
+required-features = ["window"]
 
 [dev-dependencies]
 proptest = "1.6"
