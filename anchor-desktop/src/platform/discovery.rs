@@ -12,7 +12,7 @@ use std::{
 use anchor_core::{DesktopSettings, LinkPriorityPolicy, SystemHandle};
 use anchor_sdk::{LinkKind, NODE_ID_BYTES, PeerEndpoint, PeerId, PeersHandle};
 use base64::Engine as _;
-use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::runtime::Handle as TokioHandle;
 
 const MDNS_SERVICE_TYPE: &str = "_anchor._udp.local.";
@@ -159,7 +159,7 @@ impl Drop for Mdns {
     }
 }
 
-async fn record_found(info: &ServiceInfo, local_id: PeerId, peers: &PeersHandle) {
+async fn record_found(info: &ResolvedService, local_id: PeerId, peers: &PeersHandle) {
     let Some(id) = info.get_property_val_str("node_id").and_then(decode_node_id) else {
         return;
     };
@@ -171,7 +171,7 @@ async fn record_found(info: &ServiceInfo, local_id: PeerId, peers: &PeersHandle)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     for ip in info.get_addresses_v4() {
-        let addr = SocketAddr::new(IpAddr::V4(*ip), info.get_port());
+        let addr = SocketAddr::new(IpAddr::V4(ip), info.get_port());
         let _ = peers
             .record_discovered(
                 PeerId(id),
