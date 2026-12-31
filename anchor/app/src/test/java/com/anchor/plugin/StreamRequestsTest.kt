@@ -68,11 +68,15 @@ class StreamRequestsTest {
     @After
     fun stop() = scope.cancel()
 
+    private fun VideoPlugin.read(field: String): Any? =
+        javaClass.getDeclaredField(field).apply { isAccessible = true }.get(this)
+
     private fun VideoPlugin.fill(field: String, value: Any?) {
         @Suppress("UNCHECKED_CAST")
-        val flow = javaClass.getDeclaredField(field).apply { isAccessible = true }.get(this) as MutableStateFlow<Any?>
-        flow.value = value
+        (read(field) as MutableStateFlow<Any?>).value = value
     }
+
+    private fun VideoPlugin.setStatus(status: String) = (read("stream") as StreamState).setStatus(status)
 
     private fun connect() = requests.attachSdkSession { _, payload ->
         val reply = ScreenStartReply.parseFrom(payload)
@@ -95,7 +99,7 @@ class StreamRequestsTest {
     private suspend fun awaitStatus(status: String) = withTimeout(5_000) { video.streamStatus.first { it == status } }
 
     private fun pictureArrives() {
-        video.fill("_streamStatus", "streaming")
+        video.setStatus("streaming")
         video.fill("_showsPicture", true)
     }
 
@@ -113,7 +117,7 @@ class StreamRequestsTest {
         expect(1, StartOutcome.RECEIVED)
         awaitStatus("starting")
         // The PC says it is streaming before it has captured anything.
-        video.fill("_streamStatus", "streaming")
+        video.setStatus("streaming")
         expectNothingMore()
         video.fill("_showsPicture", true)
         expect(1, StartOutcome.PLAYING)
@@ -207,16 +211,16 @@ class StreamRequestsTest {
         expect(2, StartOutcome.RECEIVED)
         awaitStatus("starting")
         video.fill("_streamError", "Desktop did not confirm the stream")
-        video.fill("_streamStatus", "error")
+        video.setStatus("error")
         expect(2, StartOutcome.FAILED)
 
         ask(3)
         expect(3, StartOutcome.RECEIVED)
         awaitStatus("starting")
-        video.fill("_streamStatus", "stopping")
+        video.setStatus("stopping")
         expect(3, StartOutcome.STOPPED)
 
-        video.fill("_streamStatus", "idle")
+        video.setStatus("idle")
         startsNormally(4)
     }
 
