@@ -509,11 +509,15 @@ class AnchorSession private constructor(
                         wake(ReaderKey.DatagramFlow(flowId))
                     }
                 }
+                // What came before the end goes first, or a reader could see the end and miss it.
                 is QuicEvent.Failed -> {
-                    if (failedReason == null) failedReason = event.reason
+                    routeControlRecords()
                     throw AnchorSessionException(event.reason)
                 }
-                is QuicEvent.Closed -> if (closedReason == null) closedReason = event.code.toInt()
+                is QuicEvent.Closed -> {
+                    routeControlRecords()
+                    if (closedReason == null) closedReason = event.code.toInt()
+                }
                 QuicEvent.Connected -> Unit
             }
         }
