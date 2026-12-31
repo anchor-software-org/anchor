@@ -14,6 +14,7 @@ pub mod notifications;
 pub mod portal;
 pub mod single_instance;
 pub mod sway;
+#[cfg(feature = "window")]
 pub mod tray;
 
 /// Commands routed from the single-instance Unix socket or system tray to the GPUI main loop.

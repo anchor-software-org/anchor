@@ -7,8 +7,6 @@ PROGRAM="$HOME/.local/bin/anchor"
 ENTRY="$DATA/applications/io.anchor.desktop.desktop"
 ICON="$DATA/icons/hicolor/256x256/apps/anchor.png"
 MARKER="X-Anchor-AppImage=true"
-SERVICES="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-SERVICE="anchor-gamemode.service"
 
 fail() {
     echo "$*" >&2
@@ -59,35 +57,14 @@ install_anchor() {
     fi
 }
 
-# On SteamOS, also run in Game Mode, where windows can't be opened.
-install_game_mode() {
-    systemctl --user cat gamescope-session.service &>/dev/null || return 0
-    mkdir -p "$SERVICES"
-    cp "$APPDIR/usr/share/anchor/$SERVICE" "$SERVICES/$SERVICE"
-    systemctl --user daemon-reload
-    systemctl --user enable --quiet "$SERVICE"
-    if systemctl --user is-active --quiet gamescope-session.service; then
-        systemctl --user restart "$SERVICE"
-    fi
-    echo "Anchor will run whenever you are in Game Mode."
-}
-
-uninstall_game_mode() {
-    [[ -f "$SERVICES/$SERVICE" ]] || return 0
-    systemctl --user disable --now --quiet "$SERVICE" || true
-    rm -f "$SERVICES/$SERVICE"
-    systemctl --user daemon-reload || true
-}
-
 uninstall_anchor() {
     is_ours || fail "Anchor wasn't installed from an AppImage."
-    uninstall_game_mode
     rm -f "$PROGRAM" "$ICON" "$ENTRY"
     echo "Removed Anchor. Your settings and paired devices are still in ${XDG_CONFIG_HOME:-$HOME/.config}/anchor."
 }
 
 case "${1:-}" in
-    install) install_anchor; install_game_mode; exit ;;
+    install) install_anchor; exit ;;
     uninstall) uninstall_anchor; exit ;;
 esac
 
