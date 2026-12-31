@@ -11,8 +11,8 @@ import com.anchor.data.ConnectionStatus
 
 /**
  * Invisible entry point for the system share sheet. Grabs the shared content
- * URI(s), hands them to [com.anchor.plugin.FileTransferPlugin.sendFile], and
- * finishes immediately — the transfer runs in the process-scoped plugin.
+ * URI(s), hands them to [com.anchor.plugin.FileTransferPlugin.sendShared], and
+ * finishes immediately — the plugin keeps access to them and outlives this screen.
  */
 class ShareActivity : ComponentActivity() {
 
@@ -33,7 +33,7 @@ class ShareActivity : ComponentActivity() {
                 toast("Open Anchor and connect to your computer first")
             else -> {
                 Log.i(TAG, "Dispatching ${uris.size} URI(s) to FileTransferPlugin")
-                uris.forEach { app.fileTransferPlugin.sendFile(it) }
+                app.fileTransferPlugin.sendShared(uris)
                 toast(
                     if (uris.size == 1) "Sending to your computer…"
                     else "Sending ${uris.size} files to your computer…"

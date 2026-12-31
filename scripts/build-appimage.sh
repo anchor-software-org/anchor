@@ -5,6 +5,9 @@ set -euo pipefail
 # Requires: cargo, curl, and imagemagick (for icon resize)
 #
 # Output: anchor-desktop/target/appimage/Anchor-<architecture>.AppImage
+#
+# Uses the release profile. --perf uses the perf profile instead, which is slower
+# to build and used for published releases.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
@@ -18,6 +21,18 @@ BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-$DESKTOP_DIR/target}"
 if [[ "$BUILD_TARGET_DIR" != /* ]]; then
     BUILD_TARGET_DIR="$DESKTOP_DIR/$BUILD_TARGET_DIR"
 fi
+
+PROFILE="release"
+for arg in "$@"; do
+    case "$arg" in
+        --perf) PROFILE="perf" ;;
+        *)
+            echo "Unknown argument: $arg" >&2
+            echo "Usage: $0 [--perf]" >&2
+            exit 64
+            ;;
+    esac
+done
 
 # -- Host architecture and tool path --------------------------------------
 case "$(uname -m)" in
@@ -103,16 +118,16 @@ if [ "${APPIMAGE_PACKAGE_ONLY:-0}" = "1" ]; then
     echo "==> Reusing existing AppDir (APPIMAGE_PACKAGE_ONLY=1)"
 else
 
-# -- Build release application --------------------------------------------
-echo "==> Building Anchor (release profile, static FFmpeg)..."
+# -- Build application ----------------------------------------------------
+echo "==> Building Anchor ($PROFILE profile, static FFmpeg)..."
 cd "$DESKTOP_DIR"
 
 # ffmpeg-sys-next keeps its first FFmpeg build even when the configure flags in
 # .cargo/config.toml change, so a cached build can lack libdrm. Rebuild it unless
 # libdrm is confirmed. Search by name: Cargo's build layout varies by version.
 ffmpeg_configs() {
-    [ -d "$BUILD_TARGET_DIR/release/build" ] || return 0
-    find "$BUILD_TARGET_DIR/release/build" -path '*ffmpeg-sys-next*/out/*' \
+    [ -d "$BUILD_TARGET_DIR/$PROFILE/build" ] || return 0
+    find "$BUILD_TARGET_DIR/$PROFILE/build" -path '*ffmpeg-sys-next*/out/*' \
         -name config.h -exec grep -HE '^#define CONFIG_LIBDRM ' {} +
 }
 libdrm_confirmed() {
@@ -122,9 +137,9 @@ libdrm_confirmed() {
 }
 if ! libdrm_confirmed; then
     echo "==> No cached FFmpeg with libdrm; building it from scratch..."
-    cargo clean --release -p ffmpeg-sys-next
+    cargo clean --profile "$PROFILE" -p ffmpeg-sys-next
 fi
-cargo build --release --locked --features ffmpeg-vendor --bin anchor
+cargo build --profile "$PROFILE" --locked --features ffmpeg-vendor --bin anchor
 if ! libdrm_confirmed; then
     echo "FFmpeg was built without libdrm; zero-copy capture would not work." >&2
     ffmpeg_configs >&2
@@ -139,7 +154,7 @@ mkdir -p "$APPDIR/usr/lib"
 mkdir -p "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 mkdir -p "$APPDIR/usr/share/applications"
 
-cp "$BUILD_TARGET_DIR/release/anchor" "$APPDIR/usr/bin/anchor"
+cp "$BUILD_TARGET_DIR/$PROFILE/anchor" "$APPDIR/usr/bin/anchor"
 
 # A portable AppImage must never contain a Nix store interpreter or runtime
 # dependency. This catches accidental direct builds from a devenv shell before

@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -18,7 +19,6 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.app.NotificationCompat
 import com.anchor.R
-import com.anchor.core.AnchorEvent
 import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
 import com.anchor.core.FileTransferProtocol
@@ -104,10 +104,8 @@ data class TransferRecord(
  * streamed to a temp file via [FileTransferProtocol.Assembler], verified for
  * completeness + SHA-256, then published to shared Downloads.
  *
- * Outbound (phone → desktop): [sendFile] streams a shared content URI back as
- * the same three messages. Chunks use the broker's *suspending* send, so the
- * 64-slot SharedFlow provides backpressure — small chunks mean at most ~1 MB is
- * ever queued ahead of latency-sensitive input on the shared control channel.
+ * Outbound (phone → desktop): [sendShared] and [sendFile] offer a file, then send it on a
+ * stream of its own.
  */
 class FileTransferPlugin(
     private val broker: MessageBroker,
@@ -494,89 +492,59 @@ class FileTransferPlugin(
 
     // ── Outbound: share sheet → desktop ──────────────────────────────────
 
-    /** Stream a shared content URI to the desktop. Safe to call off the UI thread.
+    /** Sends files that another app shared with Anchor. Android lets Anchor read them only while the
+     *  screen that received them is open. Call this before it closes; it can close right after.
+     *  Each file is sent, or reported to the user as not sent. */
+    fun sendShared(uris: List<Uri>) = uris.forEach { uri ->
+        keepAccess(uri)
+        val job = sendFile(uri)
+        if (job == null) endAccess(uri) else job.invokeOnCompletion { endAccess(uri) }
+    }
+
+    /** How many sends need each shared file. The same one can be shared twice. */
+    private val sharedFiles = HashMap<Uri, Int>()
+
+    private fun keepAccess(uri: Uri) = synchronized(sharedFiles) {
+        // Some apps don't allow this. The file may still open in time, and is reported if it doesn't.
+        runCatching {
+            context.grantUriPermission(context.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.onFailure { Log.w(TAG, "Cannot keep access to $uri: ${it.message}") }
+        sharedFiles.merge(uri, 1, Int::plus)
+    }
+
+    private fun endAccess(uri: Uri) = synchronized(sharedFiles) {
+        if (sharedFiles.merge(uri, -1, Int::plus) != 0) return@synchronized
+        sharedFiles.remove(uri)
+        // Only what Anchor gave itself, so an open share screen and other apps keep theirs.
+        runCatching {
+            context.revokeUriPermission(context.packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.onFailure { Log.w(TAG, "Cannot end access to $uri: ${it.message}") }
+    }
+
+    /** Sends a file that Anchor can keep reading. The job ends once it was sent, or reported as not sent.
      *  When [smsTransferId] is provided (MMS attachment flow), it is preserved as
      *  the filename hint so the desktop can correlate the Files transfer back to
      *  the SMS `unique_identifier` without changing the Files wire protocol. */
-    fun sendFile(uri: Uri, smsTransferId: String? = null) {
+    fun sendFile(uri: Uri, smsTransferId: String? = null): Job? {
         Log.i(TAG, "sendFile requested for $uri (sdk=${sdkCapability != null}, started=${scope != null})")
         val scope = this.scope
         if (scope == null) {
             Log.w(TAG, "sendFile before plugin started — ignoring")
-            return
+            return null
         }
-        scope.launch(Dispatchers.IO) {
-            val connection = connection
-            if (connection != null) {
-                sending.incrementAndGet()
-                try {
-                    sendFileSdk(uri, connection, smsTransferId)
-                } finally {
-                    sending.decrementAndGet()
-                }
-                return@launch
-            }
-            val resolver = context.contentResolver
-            val name = FileTransferProtocol.sanitize(queryName(uri) ?: "file")
-            val size = querySize(uri)
-            val transferId = "ph-${System.nanoTime()}"
-
-            broker.sendSuspend(device(JSONObject().apply {
-                put("plugin_id", pluginId)
-                put("type", "file_offer")
-                put("transfer_id", transferId)
-                put("name", name)
-                put("size", size)
-                put("chunks", FileTransferProtocol.chunkCount(size))
-            }))
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            var seq = 0L
-            var total = 0L
+        return scope.launch(Dispatchers.IO) {
+            sending.incrementAndGet()
             try {
-                resolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(FileTransferProtocol.CHUNK_SIZE)
-                    while (true) {
-                        val n = readFully(input, buf)
-                        if (n <= 0) break
-                        total += n
-                        digest.update(buf, 0, n)
-                        val data = FileTransferProtocol.encodeChunk(buf, 0, n)
-                        broker.sendSuspend(device(JSONObject().apply {
-                            put("plugin_id", pluginId)
-                            put("type", "file_chunk")
-                            put("transfer_id", transferId)
-                            put("seq", seq)
-                            put("data", data)
-                        }))
-                        seq++
-                    }
-                } ?: run {
-                    Log.e(TAG, "Cannot open $uri for reading")
-                    return@launch
+                val connection = connection
+                if (connection != null) {
+                    sendFileSdk(uri, connection, smsTransferId)
+                } else {
+                    Log.w(TAG, "Cannot send $uri: the PC isn't ready for files")
+                    reportUnsent(displayName(uri))
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "sendFile failed for \"$name\": ${e.message}")
-                return@launch
+            } finally {
+                sending.decrementAndGet()
             }
-
-            broker.sendSuspend(device(JSONObject().apply {
-                put("plugin_id", pluginId)
-                put("type", "file_complete")
-                put("transfer_id", transferId)
-                put("sha256", FileTransferProtocol.toHex(digest.digest()))
-            }))
-            Log.i(TAG, "Sent \"$name\" to desktop ($seq chunks)")
-            record(
-                TransferRecord(
-                    name = name,
-                    direction = TransferDirection.SENT,
-                    sizeBytes = total,
-                    timestamp = System.currentTimeMillis(),
-                    uri = uri,
-                    mime = guessMime(name),
-                )
-            )
         }
     }
 
@@ -586,7 +554,7 @@ class FileTransferPlugin(
      *  correct SMS row even with concurrent requests. */
     private suspend fun sendFileSdk(uri: Uri, connection: Connection, smsTransferId: String? = null) {
         val sdk = connection.capability
-        val rawName = queryName(uri) ?: "file"
+        val rawName = displayName(uri)
         val smsHint = smsTransferId?.let { FileTransferProtocol.sanitize(it) }
         val name = when {
             smsHint != null && smsHint.isNotBlank() -> {
@@ -600,15 +568,17 @@ class FileTransferPlugin(
         val decision = CompletableDeferred<Boolean>()
         connection.decisions[FileTransferProtocol.toHex(id)] = decision
         var source: Source? = null
+        var offered = false
         var unfinished: AnchorStream? = null
         try {
-            // Before waiting for a turn: permission to read a shared file ends soon after sharing it.
+            // Before waiting for a turn: permission to read a copied file ends with the next copy.
             val file = Source(context.contentResolver.openInputStream(uri) ?: throw IOException("cannot open it"))
             source = file
             sendingSlots.withPermit {
                 file.prepare(context.cacheDir)
                 Log.i(TAG, "SDK file offer name=$name bytes=${file.size}")
                 sdk.sendRecord(FilesProtocol.OFFER_TYPE_URL, FilesProtocol.encodeOffer(id, name, guessMime(name), file.size, file.sha256))
+                offered = true
                 if (file.size > SEND_AT_ONCE && withTimeoutOrNull(OFFER_WAIT_MS) { decision.await() } == false) {
                     throw IOException(REFUSED)
                 }
@@ -627,7 +597,7 @@ class FileTransferPlugin(
             throw error
         } catch (error: Exception) {
             // The PC also stops the stream when it refuses, which can be noticed first.
-            val refusedByPc = runCatching { withTimeoutOrNull(1_000) { decision.await() } }.getOrNull() == false
+            val refusedByPc = offered && runCatching { withTimeoutOrNull(1_000) { decision.await() } }.getOrNull() == false
             Log.e(TAG, "SDK file send failed for \"$name\": ${error.message}")
             reportUnsent(name, refusedByPc)
         } finally {
@@ -708,8 +678,9 @@ class FileTransferPlugin(
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
-    private fun device(json: JSONObject) =
-        AnchorEvent(AnchorTarget.Device, AnchorMessage.Json(json.toString()))
+    /** The file's name, or a stand-in when the app that has it doesn't answer. */
+    private fun displayName(uri: Uri): String =
+        FileTransferProtocol.sanitize(runCatching { queryName(uri) }.getOrNull() ?: uri.lastPathSegment ?: "file")
 
     private fun queryName(uri: Uri): String? {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -720,17 +691,6 @@ class FileTransferPlugin(
                 }
             }
         return uri.lastPathSegment
-    }
-
-    private fun querySize(uri: Uri): Long {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-            ?.use { c ->
-                if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (idx >= 0 && !c.isNull(idx)) return c.getLong(idx)
-                }
-            }
-        return -1
     }
 
     private fun readFully(input: InputStream, buf: ByteArray): Int {
