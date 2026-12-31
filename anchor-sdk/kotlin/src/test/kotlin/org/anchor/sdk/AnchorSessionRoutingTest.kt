@@ -161,6 +161,25 @@ class AnchorSessionRoutingTest {
     }
 
     @Test
+    fun whatArrivedTogetherWithTheEndIsStillRead() = runBlocking {
+        withTimeout(2_000) {
+            val closed = ScriptedTransport()
+            val closing = connectSession(closed)
+            closed.enqueue(ping(1), ping(2), QuicEvent.Closed(3, "bye"))
+            assertEquals(AnchorSessionEvent.Ping(1), closing.nextEvent())
+            assertEquals(AnchorSessionEvent.Ping(2), closing.nextEvent())
+            assertEquals(AnchorSessionEvent.SessionClosed(3), closing.nextEvent())
+
+            val failed = ScriptedTransport()
+            val failing = connectSession(failed)
+            failed.enqueue(ping(1), ping(2), QuicEvent.Failed("the network went away"))
+            assertEquals(AnchorSessionEvent.Ping(1), failing.nextEvent())
+            assertEquals(AnchorSessionEvent.Ping(2), failing.nextEvent())
+            assertEquals("the network went away", expectSessionFailure { failing.nextEvent() }.message)
+        }
+    }
+
+    @Test
     fun nothingWaitsForAnAnswerAfterThePeerSaysItIsClosing() = runBlocking {
         val transport = ScriptedTransport().apply { answers = false }
         val session = connectSession(transport)
@@ -627,15 +646,16 @@ class AnchorSessionRoutingTest {
     private class ScriptedTransport(private val wakes: Boolean = false) : QuicTransport {
         private val wakeups = Channel<Unit>(Channel.CONFLATED)
         @Volatile var polls = 0
-        private val incoming = ArrayDeque<QuicEvent>()
+        private val incoming = ArrayDeque<List<QuicEvent>>()
         private val sentControl = ControlFramer()
         val sentDatagrams = mutableListOf<ByteArray>()
         val sentEnvelopes = mutableListOf<ControlEnvelope>()
         var connectCalls = 0
         @Volatile var answers = true
 
-        fun enqueue(event: QuicEvent) {
-            synchronized(incoming) { incoming.addLast(event) }
+        /** One poll returns all of [events]. */
+        fun enqueue(vararg events: QuicEvent) {
+            synchronized(incoming) { incoming.addLast(events.toList()) }
             wakeups.trySend(Unit)
         }
 
@@ -698,7 +718,7 @@ class AnchorSessionRoutingTest {
 
         override fun poll(): List<QuicEvent> = synchronized(incoming) {
             polls++
-            if (incoming.isEmpty()) emptyList() else listOf(incoming.removeFirst())
+            if (incoming.isEmpty()) emptyList() else incoming.removeFirst()
         }
 
         override fun close() = Unit
