@@ -110,6 +110,8 @@ pub enum ThemeAction {
     },
     /// Use a theme
     Apply { id: String },
+    /// Copy the active theme under a new name and use the copy
+    Create { name: String },
     /// Add a theme from a JSON file, or replace the one with the same ID
     Import { file: PathBuf },
     /// Change a color of the active theme. A built-in theme is copied first

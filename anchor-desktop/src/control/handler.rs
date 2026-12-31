@@ -275,6 +275,9 @@ fn themes(store: &mut ThemeStore, action: Option<ThemeAction>) -> Result<(String
             return Ok((text, json!(theme)));
         }
         Some(ThemeAction::Apply { id }) => store.apply(&id),
+        Some(ThemeAction::Create { name }) => {
+            store.create(&name).and_then(|saved| store.apply(&saved.id))
+        }
         Some(ThemeAction::Import { file }) => {
             let failed = |e| format!("{}: {e}", file.display());
             let size = std::fs::metadata(&file).map_err(|e| failed(e.to_string()))?.len();
@@ -561,8 +564,26 @@ mod tests {
         run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
         assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), first);
 
+        // A new theme starts as a copy of the active one, which stays as it was.
+        let create = |name: &str| Some(ThemeAction::Create { name: name.into() });
+        let (text, created) = run(create("  Élan: Night & Day! ")).unwrap();
+        assert_eq!(text, "Élan: Night & Day! (lan-night-day)");
+        assert_eq!(created["colors"], first.1["colors"]);
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap().1, created);
+        run(set("accent", "#778899")).unwrap();
+        run(Some(ThemeAction::Apply { id: "anchor-nord-custom".into() })).unwrap();
+        assert_eq!(run(Some(ThemeAction::Get { id: None })).unwrap(), first);
+
         // Mistakes change nothing.
         let before = run(Some(ThemeAction::Get { id: None })).unwrap();
+        let listed = run(None).unwrap();
+        for taken in ["Élan night day", "Anchor Nord"] {
+            assert!(run(create(taken)).unwrap_err().contains("already has the ID"));
+        }
+        for bad in ["", "日本", "!?"] {
+            assert!(run(create(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(run(None).unwrap(), listed);
         assert!(run(set("acent", "#112233")).unwrap_err().contains("accent_hover"));
         assert!(run(set("accent", "blue")).is_err());
         assert!(run(Some(ThemeAction::Apply { id: "nope".into() })).is_err());

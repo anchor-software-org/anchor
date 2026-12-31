@@ -606,6 +606,23 @@ impl ThemeStore {
         copy
     }
 
+    /// Saves a copy of the active theme as `name`, with an ID made from it.
+    pub fn create(&mut self, name: &str) -> Result<ThemeConfig, ThemeError> {
+        let words: Vec<String> = name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if words.is_empty() {
+            return Err(ThemeError::InvalidName(
+                "use at least one letter from a to z or a digit, as the ID is made from them".into(),
+            ));
+        }
+        let mut id = words.join("-");
+        id.truncate(64);
+        self.save_edited(ThemeConfig { id, name: name.into(), ..self.active_theme() }, "")
+    }
+
     pub fn upsert(&mut self, config: ThemeConfig) -> Result<ThemeConfig, ThemeError> {
         let normalized = config.validate_and_normalize()?;
         let json = normalized.to_json_pretty()?;

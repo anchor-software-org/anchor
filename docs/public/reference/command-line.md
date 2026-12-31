@@ -17,6 +17,7 @@ This is off by default. Turn on **Command line** in Anchor's **Settings**. Any p
 | `anchor settings set <name> <value>` | Changes one setting |
 | `anchor theme` | Lists the themes and marks the active one |
 | `anchor theme apply <id>` | Uses a theme |
+| `anchor theme create <name>` | Copies the active theme under a new name and uses the copy |
 | `anchor theme set <color> <value>` | Changes a color of the active theme |
 | `anchor theme get [id]` | Prints a theme as JSON |
 | `anchor theme import <file>` | Adds a theme from a JSON file |
@@ -57,10 +58,11 @@ Changes are saved and apply the same way as in the window; some only affect new 
 ## Themes
 
 ```sh
+anchor theme create "My theme"
 anchor theme set accent "#88C0D0"
 ```
 
-Built-in themes can't be changed, so `set` copies the active one first and switches to the copy. Quote the color, as `#` starts a comment in most shells. `anchor theme get` lists the names of the colors, and its output can be saved to a file and imported on another computer. Connected phones get the changes too.
+A new theme starts with the colors of the active one, and `create` prints its ID. Built-in themes can't be changed, so without `create`, `set` copies the active one first and switches to the copy. Quote the color, as `#` starts a comment in most shells. `anchor theme get` lists the names of the colors, and its output can be saved to a file and imported on another computer. Connected phones get the changes too.
 
 ## Scripts
 
