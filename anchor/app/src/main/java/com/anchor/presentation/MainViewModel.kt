@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.BatteryManager
 import android.util.Log
 import com.anchor.R
 import androidx.lifecycle.AndroidViewModel
@@ -173,7 +174,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val mdnsDiscovery = MdnsDiscovery(application)
 
     // Probes tethered subnets mDNS cannot see.
-    private val wiredDiscovery = WiredDiscovery(viewModelScope)
+    private val wiredDiscovery = WiredDiscovery(viewModelScope) {
+        val battery = application.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    }
 
     /** True while the phone has a USB-tethered interface up. */
     val usbTetherActive = wiredDiscovery.usbTetherActive
@@ -291,6 +295,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Until the connection ends, a desktop is found or USB sharing starts. */
+    private suspend fun awaitLinkChange() {
+        combine(
+            connectionState, mdnsDiscovery.devices, wiredDiscovery.devices, wiredDiscovery.usbTetherActive,
+        ) { state, wifi, usb, tethered ->
+            state.status == ConnectionStatus.CONNECTED && wifi.isEmpty() && usb.isEmpty() && !tethered
+        }.first { quiet -> !quiet }
+    }
+
     private suspend fun lastDesktopAppears() {
         val addresses = combine(mdnsDiscovery.devices, wiredDiscovery.devices) { wifi, usb ->
             (wifi + usb).filter { it.deviceId == lastDesktop }.map { it.ip }.toSet()
@@ -316,7 +329,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         override fun onReceive(context: Context, intent: Intent) {
             // Unplugging cuts power at once. Android reports tethering seconds later.
             if (intent.action == Intent.ACTION_POWER_DISCONNECTED) return usbGone()
-            if (intent.action == Intent.ACTION_POWER_CONNECTED) return onLink(LinkEvent.UsbBack)
+            if (intent.action == Intent.ACTION_POWER_CONNECTED) {
+                wiredDiscovery.probeSoon()
+                return onLink(LinkEvent.UsbBack)
+            }
             // The interfaces currently shared, such as rndis0.
             val shared = intent.getStringArrayListExtra("tetherArray") ?: return
             if (shared.any(com.anchor.data.WiredProbe::isTetheredInterfaceName)) {
@@ -456,12 +472,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             while (true) {
                 delay(1000)
-                onLink(
-                    LinkEvent.Tick(
-                        allDiscovered(), lastWifiIps(), isIdle(), wiredDiscovery.usbTetherActive.value, lastDesktop,
-                    )
+                val tick = LinkEvent.Tick(
+                    allDiscovered(), lastWifiIps(), isIdle(), wiredDiscovery.usbTetherActive.value, lastDesktop,
                 )
+                onLink(tick)
                 reconnectIfWanted()
+                if (link.settledAfter(tick)) awaitLinkChange()
             }
         }
         // System processes other than "system" send this, so it must be exported.

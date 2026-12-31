@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionGen};
+use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
+
+use crate::outbox::Outbox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaTarget {
@@ -82,8 +84,7 @@ impl MediaState {
 
 #[derive(Clone)]
 pub struct MediaHandle {
-    peers: PeersHandle,
-    open_outbound: std::sync::Arc<tokio::sync::Mutex<HashMap<(PeerId, SessionGen), u64>>>,
+    outbox: Outbox,
     state_tx: watch::Sender<MediaState>,
     state_rx: watch::Receiver<MediaState>,
 }
@@ -91,50 +92,16 @@ pub struct MediaHandle {
 impl MediaHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (state_tx, state_rx) = watch::channel(MediaState::default());
-        let open_outbound = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+        peers.answer_capability(
+            anchor_sdk::media::CAPABILITY_NAME,
+            anchor_sdk::media::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
-        let ev_peers = peers.clone();
         let ev_tx = state_tx.clone();
-        let ev_cache = open_outbound.clone();
         tokio::spawn(async move {
             loop {
                 match peer_events.recv().await {
-                    Ok(PeerEvent::SessionEvent {
-                        peer,
-                        generation,
-                        event:
-                            anchor_sdk::SessionEvent::CapabilityOpenRequested {
-                                request_id,
-                                capability_session_id,
-                                endpoint_id,
-                                capability_name,
-                                capability_major,
-                            },
-                    }) if capability_name == anchor_sdk::media::CAPABILITY_NAME
-                        && capability_major == anchor_sdk::media::CAPABILITY_MAJOR =>
-                    {
-                        if let Ok(Some((cur_gen, session))) =
-                            ev_peers.session_for(peer, LinkPreference::Fastest).await
-                            && cur_gen == generation
-                            && session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await
-                                .is_ok()
-                        {
-                            ev_cache
-                                .lock()
-                                .await
-                                .entry((peer, generation))
-                                .or_insert(capability_session_id);
-                        }
-                    }
                     Ok(PeerEvent::SessionEvent {
                         peer,
                         event:
@@ -170,8 +137,7 @@ impl MediaHandle {
                             });
                         }
                     }
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        ev_cache.lock().await.remove(&(peer, generation));
+                    Ok(PeerEvent::Disconnected { peer, .. }) => {
                         ev_tx.send_modify(|s| {
                             s.remote_by_peer.remove(&peer);
                         });
@@ -183,8 +149,12 @@ impl MediaHandle {
         });
 
         Self {
-            peers,
-            open_outbound,
+            outbox: Outbox::new(
+                peers,
+                LinkPreference::Fastest,
+                anchor_sdk::media::CAPABILITY_NAME,
+                anchor_sdk::media::CAPABILITY_MAJOR,
+            ),
             state_tx,
             state_rx,
         }
@@ -216,41 +186,20 @@ impl MediaHandle {
     }
 
     pub async fn publish_state(&self, peer: PeerId, track: MediaTrack) -> Result<(), String> {
-        let Some((session_gen, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
+        self.outbox
+            .send_record(peer, anchor_sdk::media::STATE_TYPE_URL, move || {
+                let position_ms = track.effective_position_ms(Instant::now());
+                anchor_sdk::media::encode_state(anchor_sdk::media::MediaState {
+                    playing: track.playing,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    position_ms,
+                    duration_ms: track.duration_ms,
+                    artwork_jpeg: track.artwork_jpeg,
+                })
+            })
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let mut cache = self.open_outbound.lock().await;
-        let cid = crate::wire::ensure_capability_open(
-            &self.peers,
-            peer,
-            session_gen,
-            &session,
-            anchor_sdk::media::CAPABILITY_NAME,
-            anchor_sdk::media::CAPABILITY_MAJOR,
-            &mut cache,
-        )
-        .await?;
-        drop(cache);
-        let position_ms = track.effective_position_ms(Instant::now());
-        let payload = anchor_sdk::media::encode_state(anchor_sdk::media::MediaState {
-            playing: track.playing,
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
-            position_ms,
-            duration_ms: track.duration_ms,
-            artwork_jpeg: track.artwork_jpeg,
-        });
-        session
-            .send_record(cid, anchor_sdk::media::STATE_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn send_command(
@@ -258,35 +207,11 @@ impl MediaHandle {
         peer: PeerId,
         kind: anchor_sdk::v2::capabilities::media::MediaCommandKind,
     ) -> Result<(), String> {
-        let Some((session_gen, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
-            .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let mut cache = self.open_outbound.lock().await;
-        let cid = crate::wire::ensure_capability_open(
-            &self.peers,
-            peer,
-            session_gen,
-            &session,
-            anchor_sdk::media::CAPABILITY_NAME,
-            anchor_sdk::media::CAPABILITY_MAJOR,
-            &mut cache,
-        )
-        .await?;
-        drop(cache);
         let payload = anchor_sdk::media::encode_command(anchor_sdk::media::MediaCommand {
             kind: kind as i32,
             ..Default::default()
         });
-        session
-            .send_record(cid, anchor_sdk::media::COMMAND_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
+        self.outbox.send_record(peer, anchor_sdk::media::COMMAND_TYPE_URL, || payload).await
     }
 }
 

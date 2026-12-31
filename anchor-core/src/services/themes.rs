@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
-use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionGen};
+use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
+
+use crate::outbox::{Outbox, count_sent};
 
 const MAX_SYNCED_THEMES: usize = 64;
 const MAX_THEME_JSON_BYTES: usize = 32 * 1024;
@@ -30,7 +32,7 @@ pub struct ThemesState {
 #[derive(Clone)]
 pub struct ThemesHandle {
     peers: PeersHandle,
-    open_outbound: std::sync::Arc<tokio::sync::Mutex<HashMap<(PeerId, SessionGen), u64>>>,
+    outbox: Outbox,
     state_tx: watch::Sender<ThemesState>,
     state_rx: watch::Receiver<ThemesState>,
 }
@@ -38,13 +40,15 @@ pub struct ThemesHandle {
 impl ThemesHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (state_tx, state_rx) = watch::channel(ThemesState::default());
-        let open_outbound = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+        peers.answer_capability(
+            anchor_sdk::device::CAPABILITY_NAME,
+            anchor_sdk::device::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
         let ev_peers = peers.clone();
         let ev_tx = state_tx.clone();
         let ev_rx = state_rx.clone();
-        let ev_cache = open_outbound.clone();
         tokio::spawn(async move {
             loop {
                 match peer_events.recv().await {
@@ -53,11 +57,10 @@ impl ThemesHandle {
                         generation,
                         event:
                             anchor_sdk::SessionEvent::CapabilityOpenRequested {
-                                request_id,
                                 capability_session_id,
-                                endpoint_id,
                                 capability_name,
                                 capability_major,
+                                ..
                             },
                     }) if capability_name == anchor_sdk::device::CAPABILITY_NAME
                         && capability_major == anchor_sdk::device::CAPABILITY_MAJOR =>
@@ -65,23 +68,7 @@ impl ThemesHandle {
                         if let Ok(Some((cur_gen, session))) =
                             ev_peers.session_for(peer, LinkPreference::Fastest).await
                             && cur_gen == generation
-                            && session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await
-                                .is_ok()
                         {
-                            ev_cache
-                                .lock()
-                                .await
-                                .entry((peer, generation))
-                                .or_insert(capability_session_id);
-
                             // Push our local theme catalog to the peer as soon as
                             // `org.anchor.device@1` is established.
                             let snapshot = ev_rx.borrow().clone();
@@ -135,8 +122,7 @@ impl ThemesHandle {
                             });
                         }
                     }
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        ev_cache.lock().await.remove(&(peer, generation));
+                    Ok(PeerEvent::Disconnected { peer, .. }) => {
                         ev_tx.send_modify(|s| {
                             s.remote_by_peer.remove(&peer);
                         });
@@ -148,8 +134,13 @@ impl ThemesHandle {
         });
 
         Self {
+            outbox: Outbox::new(
+                peers.clone(),
+                LinkPreference::Fastest,
+                anchor_sdk::device::CAPABILITY_NAME,
+                anchor_sdk::device::CAPABILITY_MAJOR,
+            ),
             peers,
-            open_outbound,
             state_tx,
             state_rx,
         }
@@ -171,48 +162,23 @@ impl ThemesHandle {
     }
 
     pub async fn push_catalog_to_peer(&self, peer: PeerId) -> Result<(), String> {
-        let Some((session_gen, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
+        let state = self.state_rx.clone();
+        self.outbox
+            .send_record(peer, anchor_sdk::device::THEME_CATALOG_TYPE_URL, move || {
+                encode_catalog(&state.borrow())
+            })
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let mut cache = self.open_outbound.lock().await;
-        let cid = crate::wire::ensure_capability_open(
-            &self.peers,
-            peer,
-            session_gen,
-            &session,
-            anchor_sdk::device::CAPABILITY_NAME,
-            anchor_sdk::device::CAPABILITY_MAJOR,
-            &mut cache,
-        )
-        .await?;
-        drop(cache);
-        let snapshot = self.state_rx.borrow().clone();
-        let payload = encode_catalog(&snapshot);
-        session
-            .send_record(cid, anchor_sdk::device::THEME_CATALOG_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn push_catalog_to_all(&self) -> usize {
-        let peers = self.peers.peers();
-        let mut sent = 0usize;
-        for peer in peers {
-            if matches!(
-                peer.connection,
-                anchor_sdk::PeerConnectionState::Connected { .. }
-            ) && self.push_catalog_to_peer(peer.id).await.is_ok()
-            {
-                sent += 1;
-            }
-        }
-        sent
+        let connected = self.peers.peers().into_iter().filter(|peer| {
+            matches!(peer.connection, anchor_sdk::PeerConnectionState::Connected { .. })
+        });
+        count_sent(connected.map(|peer| {
+            let handle = self.clone();
+            async move { handle.push_catalog_to_peer(peer.id).await }
+        }))
+        .await
     }
 }
 

@@ -21,6 +21,7 @@ use tokio::{
 };
 
 use crate::{
+    outbox::{Channel, Outbox, OutboxError},
     services::system::{EnvironmentCapabilities, SystemHandle},
     types::{IdGen, OperationId, OperationState},
 };
@@ -73,7 +74,7 @@ pub struct FilesState {
 pub enum FileError {
     #[error("peer is not connected")]
     PeerNotConnected,
-    #[error("peer does not advertise files capability")]
+    #[error("peer did not open the files capability")]
     CapabilityUnavailable,
     #[error("invalid file name")]
     InvalidFileName,
@@ -85,6 +86,20 @@ pub enum FileError {
     Io(#[from] std::io::Error),
     #[error("file service shut down")]
     Closed,
+}
+
+impl From<OutboxError> for FileError {
+    fn from(error: OutboxError) -> Self {
+        match error {
+            OutboxError::NotConnected => Self::PeerNotConnected,
+            OutboxError::Full => Self::RemoteFailed(error.to_string()),
+            OutboxError::NotOpened(cause) => match &*cause {
+                SessionError::CapabilityUnavailable { .. } => Self::CapabilityUnavailable,
+                SessionError::Connection(_) => Self::PeerNotConnected,
+                cause => Self::RemoteFailed(cause.to_string()),
+            },
+        }
+    }
 }
 
 enum Cmd {
@@ -175,6 +190,7 @@ impl FilesHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(128);
         let (state_tx, state_rx) = watch::channel(initial.clone());
 
+        peers.answer_capability(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR);
         let mut peer_events = peers.subscribe();
         let ev_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -571,8 +587,13 @@ async fn run_files_actor(
     system: SystemHandle,
     clipboard: Option<crate::ClipboardHandle>,
 ) {
+    let outbox = Outbox::new(
+        peers.clone(),
+        LinkPreference::Fastest,
+        files::CAPABILITY_NAME,
+        files::CAPABILITY_MAJOR,
+    );
     let ids = Arc::new(IdGen::new());
-    let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut pending_offers: HashMap<(Conn, [u8; 16]), PendingFileOffer> = HashMap::new();
     let mut inbound_streams: HashMap<(Conn, u64), InboundStreamSink> = HashMap::new();
     let mut stream_to_transfer: HashMap<(Conn, u64), [u8; 16]> = HashMap::new();
@@ -608,7 +629,6 @@ async fn run_files_actor(
             Cmd::PeerDisconnected { peer, generation } => {
                 let conn = (peer, generation);
                 ended.insert(conn);
-                open_outbound.remove(&conn);
                 pending_offers.retain(|(c, _), offer| {
                     if *c == conn
                         && let Some(rec) = state.transfers.iter_mut().find(|t| t.id == offer.op_id)
@@ -757,41 +777,12 @@ async fn run_files_actor(
                 generation,
                 event,
             } if !ended.contains(&(peer, generation)) => match event {
-                SessionEvent::CapabilityOpenRequested {
-                    request_id,
-                    capability_session_id,
-                    endpoint_id,
-                    capability_name,
-                    capability_major,
-                } if capability_name == files::CAPABILITY_NAME
-                    && capability_major == files::CAPABILITY_MAJOR =>
-                {
-                    if let Ok(Some((cur_gen, session))) =
-                        peers.session_for(peer, LinkPreference::Fastest).await
-                        && cur_gen == generation
-                        && session
-                            .accept_capability_open(
-                                request_id,
-                                capability_session_id,
-                                &endpoint_id,
-                                &capability_name,
-                                capability_major,
-                            )
-                            .await
-                            .is_ok()
-                    {
-                        // Cache inbound capability so Desktop can also send files to peers
-                        // (like Android) that open `org.anchor.files@1` on Desktop.
-                        open_outbound.insert((peer, generation), capability_session_id);
-                    }
-                }
                 SessionEvent::CapabilityRecord {
                     capability_session_id,
                     type_url,
                     payload,
                 } if type_url == files::OFFER_TYPE_URL => {
                     let conn = (peer, generation);
-                    open_outbound.insert(conn, capability_session_id);
                     if let Ok(offer) = files::decode_offer(&payload) {
                         let mut accepted = false;
                         if let Ok(tid) = <[u8; 16]>::try_from(offer.transfer_id.as_slice())
@@ -951,47 +942,32 @@ async fn run_files_actor(
                 _ => {}
             },
             Cmd::SendFiles { peer, paths, reply } => {
-                let Some((session_gen, session)) = peers
-                    .session_for(peer, LinkPreference::Fastest)
-                    .await
-                    .ok()
-                    .flatten()
-                else {
-                    let _ = reply.send(Err(FileError::PeerNotConnected));
-                    continue;
-                };
-
-                let cap_id = match ensure_files_capability(
-                    &peers,
-                    peer,
-                    session_gen,
-                    &session,
-                    &mut open_outbound,
-                )
-                .await
-                {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        continue;
-                    }
-                };
-
-                // Apart from this loop, which has to keep answering devices meanwhile.
                 let (tx, ids) = (self_tx.clone(), ids.clone());
-                tokio::spawn(async move {
-                    let sent: Vec<_> = paths.iter().map(|_| OperationId(ids.next())).collect();
-                    let mut sending = JoinSet::new();
-                    for (id, path) in sent.iter().copied().zip(paths) {
-                        if sending.len() >= SENDING_AT_ONCE {
-                            sending.join_next().await;
-                        }
-                        let (session, tx) = (session.clone(), tx.clone());
-                        sending.spawn(async move { send_file(&session, cap_id, peer, id, path, &tx).await });
-                    }
-                    while sending.join_next().await.is_some() {}
-                    let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
-                });
+                outbox
+                    .queue(peer, move |opened| async move {
+                        let Channel { session, id: cap_id } = match opened {
+                            Ok(channel) => channel,
+                            Err(e) => {
+                                let _ = reply.send(Err(e.into()));
+                                return;
+                            }
+                        };
+                        // Apart from the queue, so that batches don't wait for each other.
+                        tokio::spawn(async move {
+                            let sent: Vec<_> = paths.iter().map(|_| OperationId(ids.next())).collect();
+                            let mut sending = JoinSet::new();
+                            for (id, path) in sent.iter().copied().zip(paths) {
+                                if sending.len() >= SENDING_AT_ONCE {
+                                    sending.join_next().await;
+                                }
+                                let (session, tx) = (session.clone(), tx.clone());
+                                sending.spawn(async move { send_file(&session, cap_id, peer, id, path, &tx).await });
+                            }
+                            while sending.join_next().await.is_some() {}
+                            let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
+                        });
+                    })
+                    .await;
             }
             Cmd::SendUpdate(update) => {
                 match state.transfers.iter_mut().find(|t| t.id == update.id) {
@@ -1141,66 +1117,6 @@ async fn send_file(
         Err(e) => OperationState::Failed { reason: e.to_string() },
     };
     let _ = tx.send(Cmd::SendUpdate(rec)).await;
-}
-
-async fn ensure_files_capability(
-    peers: &PeersHandle,
-    peer: PeerId,
-    session_gen: SessionGen,
-    session: &Session,
-    open_outbound: &mut HashMap<(PeerId, SessionGen), u64>,
-) -> Result<u64, FileError> {
-    if let Some(&cid) = open_outbound.get(&(peer, session_gen)) {
-        return Ok(cid);
-    }
-    let Some((ep_id, _)) =
-        session
-            .peer()
-            .find_capability(None, files::CAPABILITY_NAME, files::CAPABILITY_MAJOR)
-    else {
-        return Err(FileError::CapabilityUnavailable);
-    };
-    let ep_id = ep_id.to_string();
-    let mut wait_rx = peers.subscribe();
-    let (req_id, cid) = session
-        .request_capability_open(&ep_id, files::CAPABILITY_NAME, files::CAPABILITY_MAJOR)
-        .await
-        .map_err(|e| FileError::RemoteFailed(e.to_string()))?;
-
-    let opened = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            match wait_rx.recv().await {
-                Ok(PeerEvent::SessionEvent {
-                    peer: ev_peer,
-                    generation: ev_gen,
-                    event:
-                        SessionEvent::CapabilityOpened {
-                            response_to,
-                            capability_session_id,
-                        },
-                }) if ev_peer == peer
-                    && ev_gen == session_gen
-                    && response_to == req_id
-                    && capability_session_id == cid =>
-                {
-                    return Ok(cid);
-                }
-                Ok(PeerEvent::Disconnected {
-                    peer: ev_peer,
-                    generation: ev_gen,
-                }) if ev_peer == peer && ev_gen == session_gen => {
-                    return Err(FileError::PeerNotConnected);
-                }
-                Err(broadcast::error::RecvError::Closed) => return Err(FileError::Closed),
-                _ => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| FileError::RemoteFailed("timed out waiting for CapabilityOpened".into()))??;
-
-    open_outbound.insert((peer, session_gen), opened);
-    Ok(opened)
 }
 
 fn hash_file_streaming(file: &mut std::fs::File) -> Result<([u8; 32], u64), std::io::Error> {

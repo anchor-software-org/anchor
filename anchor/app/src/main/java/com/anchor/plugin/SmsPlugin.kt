@@ -35,6 +35,11 @@ private const val TAG = "anchor"
 private fun String.sanitizeForJson(): String =
     this.map { if (it.code < 0x20) ' ' else it }.joinToString("")
 
+private val SMS_URI = Uri.parse("content://sms")
+private val MMS_URI = Uri.parse("content://mms")
+private val SMS_COLUMNS = arrayOf("_id", "thread_id", "address", "body", "date", "type", "read", "sub_id")
+private val MMS_COLUMNS = arrayOf("_id", "thread_id", "date", "msg_box", "read", "sub_id")
+
 private const val PACKET_SMS_MESSAGES = "anchor.sms.messages"
 private const val PACKET_REQUEST_CONVERSATIONS = "anchor.sms.request_conversations"
 private const val PACKET_REQUEST_CONVERSATION = "anchor.sms.request_conversation"
@@ -287,46 +292,7 @@ class SmsPlugin(
      * to the desktop as a single anchor.sms.messages packet.
      */
     private suspend fun sendAllConversationHeads() {
-        val cr = context.contentResolver
-        val messages = mutableListOf<JSONObject>()
-
-        val smsCursor = cr.query(
-            Uri.parse("content://sms"),
-            arrayOf("thread_id"),
-            null, null,
-            "date DESC"
-        )
-
-        val threadIds = linkedSetOf<Long>() // preserves insertion order, deduplicates
-        smsCursor?.use { cursor ->
-            val col = cursor.getColumnIndex("thread_id")
-            if (col >= 0) {
-                while (cursor.moveToNext()) {
-                    threadIds.add(cursor.getLong(col))
-                }
-            }
-        }
-
-        val mmsCursor = cr.query(
-            Uri.parse("content://mms"),
-            arrayOf("thread_id"),
-            null, null,
-            "date DESC"
-        )
-        mmsCursor?.use { cursor ->
-            val col = cursor.getColumnIndex("thread_id")
-            if (col >= 0) {
-                while (cursor.moveToNext()) {
-                    threadIds.add(cursor.getLong(col))
-                }
-            }
-        }
-
-        for (threadId in threadIds) {
-            val msg = queryLatestMessageInThread(cr, threadId)
-            if (msg != null) messages.add(msg)
-        }
-
+        val messages = latestMessages()
         if (messages.isEmpty()) return
 
         val packet = JSONObject().apply {
@@ -359,8 +325,9 @@ class SmsPlugin(
         numberToRequest: Long
     ) {
         val cr = context.contentResolver
-        val messages = querySmsMessages(cr, threadId, rangeStartTimestamp, numberToRequest) +
-                       queryMmsMessages(cr, threadId, rangeStartTimestamp, numberToRequest)
+        val contacts = Contacts()
+        val messages = querySmsMessages(cr, threadId, rangeStartTimestamp, numberToRequest, contacts) +
+                       queryMmsMessages(cr, threadId, rangeStartTimestamp, numberToRequest, contacts)
 
         // Sort by date descending, then _id descending for stability when
         // several messages share the same millisecond (rapid sends).
@@ -618,32 +585,58 @@ class SmsPlugin(
     }
 
 
-    private fun queryLatestMessageInThread(cr: ContentResolver, threadId: Long): JSONObject? {
-        val latestSms = cr.query(
-            Uri.parse("content://sms"),
-            arrayOf("_id", "thread_id", "address", "body", "date", "type", "read", "sub_id"),
-            "thread_id = ?",
-            arrayOf(threadId.toString()),
-            "date DESC, _id DESC LIMIT 1"
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) buildSmsJson(cursor, threadId) else null
-        }
+    private class Head(val messageId: Long, val timestampMs: Long)
 
-        val latestMms = cr.query(
-            Uri.parse("content://mms"),
-            arrayOf("_id", "thread_id", "date", "msg_box", "read", "sub_id"),
-            "thread_id = ?",
-            arrayOf(threadId.toString()),
-            "date DESC, _id DESC LIMIT 1"
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) buildMmsJson(cr, cursor, threadId) else null
+    /** The newest message of each conversation, in a number of queries that doesn't grow with the conversations. */
+    internal fun latestMessages(): List<JSONObject> {
+        val sms = latestIds(SMS_URI, msPerDate = 1)
+        val mms = latestIds(MMS_URI, msPerDate = 1000)
+        val useMms = { threadId: Long ->
+            val text = sms[threadId]
+            val media = mms[threadId]
+            media != null && (text == null || media.timestampMs >= text.timestampMs)
         }
+        val threadIds = sms.keys + mms.keys
+        val contacts = Contacts()
+        val cr = context.contentResolver
+        val texts = messagesById(SMS_URI, SMS_COLUMNS, threadIds.filterNot(useMms).map { sms.getValue(it).messageId }) {
+            buildSmsJson(it, it.getLong(it.getColumnIndexOrThrow("thread_id")), contacts)
+        }
+        val media = messagesById(MMS_URI, MMS_COLUMNS, threadIds.filter(useMms).map { mms.getValue(it).messageId }) {
+            buildMmsJson(cr, it, it.getLong(it.getColumnIndexOrThrow("thread_id")), contacts)
+        }
+        val byThread = (texts + media).associateBy { it.getLong("thread_id") }
+        return threadIds.mapNotNull(byThread::get)
+    }
 
-        return when {
-            latestSms == null -> latestMms
-            latestMms == null -> latestSms
-            latestMms.optLong("date", 0L) >= latestSms.optLong("date", 0L) -> latestMms
-            else -> latestSms
+    /** Each conversation's newest message, newest conversation first. */
+    private fun latestIds(uri: Uri, msPerDate: Long): Map<Long, Head> {
+        val heads = linkedMapOf<Long, Head>()
+        context.contentResolver.query(uri, arrayOf("_id", "thread_id", "date"), null, null, "date DESC, _id DESC")
+            ?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(1)) continue
+                    val threadId = cursor.getLong(1)
+                    if (threadId !in heads) heads[threadId] = Head(cursor.getLong(0), cursor.getLong(2) * msPerDate)
+                }
+            }
+        return heads
+    }
+
+    private fun messagesById(
+        uri: Uri, columns: Array<String>, ids: List<Long>, read: (android.database.Cursor) -> JSONObject,
+    ): List<JSONObject> = ids.chunked(500).flatMap { some ->
+        context.contentResolver.query(uri, columns, "_id IN (${some.joinToString()})", null, null)?.use { cursor ->
+            buildList { while (cursor.moveToNext()) add(read(cursor)) }
+        }.orEmpty()
+    }
+
+    /** Remembers who each address is while one request is answered. */
+    private inner class Contacts {
+        private val names = HashMap<String, String?>()
+        fun name(address: String): String? {
+            if (address !in names) names[address] = lookupContactName(address)
+            return names[address]
         }
     }
 
@@ -651,7 +644,8 @@ class SmsPlugin(
         cr: ContentResolver,
         threadId: Long,
         rangeStartTimestamp: Long,
-        limit: Long
+        limit: Long,
+        contacts: Contacts,
     ): List<JSONObject> {
         val selection = buildString {
             append("thread_id = ?")
@@ -665,7 +659,7 @@ class SmsPlugin(
 
         val cursor = cr.query(
             Uri.parse("content://sms"),
-            arrayOf("_id", "thread_id", "address", "body", "date", "type", "read", "sub_id"),
+            SMS_COLUMNS,
             selection,
             selectionArgs,
             "date DESC, _id DESC LIMIT $limit"
@@ -674,7 +668,7 @@ class SmsPlugin(
         return cursor.use {
             val results = mutableListOf<JSONObject>()
             while (it.moveToNext()) {
-                results.add(buildSmsJson(it, threadId))
+                results.add(buildSmsJson(it, threadId, contacts))
             }
             results
         }
@@ -684,7 +678,8 @@ class SmsPlugin(
         cr: ContentResolver,
         threadId: Long,
         rangeStartTimestamp: Long,
-        limit: Long
+        limit: Long,
+        contacts: Contacts,
     ): List<JSONObject> {
         val selection = buildString {
             append("thread_id = ?")
@@ -698,7 +693,7 @@ class SmsPlugin(
 
         val cursor = cr.query(
             Uri.parse("content://mms"),
-            arrayOf("_id", "thread_id", "date", "msg_box", "read", "sub_id"),
+            MMS_COLUMNS,
             selection,
             selectionArgs,
             "date DESC, _id DESC LIMIT $limit"
@@ -707,13 +702,13 @@ class SmsPlugin(
         return cursor.use {
             val results = mutableListOf<JSONObject>()
             while (it.moveToNext()) {
-                results.add(buildMmsJson(cr, it, threadId))
+                results.add(buildMmsJson(cr, it, threadId, contacts))
             }
             results
         }
     }
 
-    private fun buildSmsJson(cursor: android.database.Cursor, threadId: Long): JSONObject {
+    private fun buildSmsJson(cursor: android.database.Cursor, threadId: Long, contacts: Contacts): JSONObject {
         val id = cursor.getLong(cursor.getColumnIndexOrThrow("_id"))
         val address = (cursor.getString(cursor.getColumnIndexOrThrow("address")) ?: "").sanitizeForJson()
         val body = (cursor.getString(cursor.getColumnIndexOrThrow("body")) ?: "").sanitizeForJson()
@@ -726,7 +721,7 @@ class SmsPlugin(
         // event flag 1 = TEXT_MESSAGE
         val event = 1
 
-        val contactName = lookupContactName(address)
+        val contactName = contacts.name(address)
         val contactPhoto = lookupContactPhoto(address)
         val addrObj = JSONObject().put("address", address)
         if (contactName != null) addrObj.put("name", contactName)
@@ -750,7 +745,8 @@ class SmsPlugin(
     private fun buildMmsJson(
         cr: ContentResolver,
         cursor: android.database.Cursor,
-        threadId: Long
+        threadId: Long,
+        contacts: Contacts,
     ): JSONObject {
         val id = cursor.getLong(cursor.getColumnIndexOrThrow("_id"))
         // MMS dates are in seconds; convert to ms to match SMS
@@ -764,7 +760,7 @@ class SmsPlugin(
         val type = msgBox
 
         // Addresses come from a separate table for MMS
-        val addresses = queryMmsAddresses(cr, id)
+        val addresses = queryMmsAddresses(cr, id, contacts)
 
         // Parts (text body + attachments)
         val (body, attachments) = queryMmsParts(cr, id)
@@ -786,7 +782,7 @@ class SmsPlugin(
         }
     }
 
-    private fun queryMmsAddresses(cr: ContentResolver, mmsId: Long): JSONArray {
+    private fun queryMmsAddresses(cr: ContentResolver, mmsId: Long, contacts: Contacts): JSONArray {
         val cursor = cr.query(
             Uri.parse("content://mms/$mmsId/addr"),
             arrayOf("address", "type"),
@@ -802,7 +798,7 @@ class SmsPlugin(
                 val addrType = if (typeCol >= 0) it.getInt(typeCol) else 0
                 // type 137 = FROM, 151 = TO — skip self-referential "insert-address-token"
                 if (address == "insert-address-token") continue
-                val contactName = lookupContactName(address)
+                val contactName = contacts.name(address)
                 val contactPhoto = lookupContactPhoto(address)
                 result.put(JSONObject().apply {
                     put("address", address)

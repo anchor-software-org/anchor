@@ -160,6 +160,7 @@ impl ExtensionsHandle {
         extensions_dir: PathBuf,
         enabled_store_path: PathBuf,
     ) -> Self {
+        peers.answer_capability(ui::CAPABILITY_NAME, ui::CAPABILITY_MAJOR);
         let (state_tx, _rx) = watch::channel(ExtensionsState {
             extensions_dir: extensions_dir.clone(),
             extensions: Vec::new(),
@@ -605,11 +606,10 @@ async fn run_extensions_actor(
                         peer,
                         generation,
                         event: SessionEvent::CapabilityOpenRequested {
-                            request_id,
                             capability_session_id,
-                            endpoint_id,
                             capability_name,
                             capability_major,
+                            ..
                         },
                     }) if capability_name == ui::CAPABILITY_NAME
                         && capability_major == ui::CAPABILITY_MAJOR =>
@@ -618,21 +618,8 @@ async fn run_extensions_actor(
                             peers.session_for(peer, LinkPreference::Fastest).await
                             && cur_gen == generation
                         {
-                            if session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                ui_sessions.insert(peer, capability_session_id);
-                                send_catalog_and_trees(&session, capability_session_id, &managed)
-                                    .await;
-                            }
+                            ui_sessions.insert(peer, capability_session_id);
+                            send_catalog_and_trees(&session, capability_session_id, &managed).await;
                         }
                     }
                     Ok(PeerEvent::SessionEvent {

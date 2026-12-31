@@ -172,12 +172,7 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
                 let summary = notif.summary;
                 let body = notif.body;
                 rt.spawn(async move {
-                    let mut sent = 0usize;
-                    for peer in targets {
-                        if handle.send_posted(peer, &app, &summary, &body).await.is_ok() {
-                            sent += 1;
-                        }
-                    }
+                    let sent = handle.send_posted_to(&targets, &app, &summary, &body).await;
                     if sent > 0 {
                         system.push_log(format!(
                             "forwarded desktop notification ({app}: {summary}) to {sent} device(s)"

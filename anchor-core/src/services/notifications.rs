@@ -1,8 +1,7 @@
-use std::collections::HashMap;
-
-use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionGen};
+use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
 
+use crate::outbox::{Outbox, count_sent};
 use crate::types::IdGen;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,8 +18,7 @@ pub struct NotificationItem {
 
 #[derive(Clone)]
 pub struct NotificationsHandle {
-    peers: PeersHandle,
-    open_outbound: std::sync::Arc<tokio::sync::Mutex<HashMap<(PeerId, SessionGen), u64>>>,
+    outbox: Outbox,
     state_tx: watch::Sender<Vec<NotificationItem>>,
     state_rx: watch::Receiver<Vec<NotificationItem>>,
 }
@@ -28,54 +26,17 @@ pub struct NotificationsHandle {
 impl NotificationsHandle {
     pub fn spawn(peers: PeersHandle) -> Self {
         let (state_tx, state_rx) = watch::channel(Vec::new());
-        let open_outbound = std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new()));
 
+        peers.answer_capability(
+            anchor_sdk::notifications::CAPABILITY_NAME,
+            anchor_sdk::notifications::CAPABILITY_MAJOR,
+        );
         let mut peer_events = peers.subscribe();
-        let ev_peers = peers.clone();
         let ev_tx = state_tx.clone();
-        let ev_cache = open_outbound.clone();
         tokio::spawn(async move {
             let ids = IdGen::new();
             loop {
                 match peer_events.recv().await {
-                    Ok(PeerEvent::Disconnected { peer, generation }) => {
-                        ev_cache.lock().await.remove(&(peer, generation));
-                    }
-                    Ok(PeerEvent::SessionEvent {
-                        peer,
-                        generation,
-                        event:
-                            anchor_sdk::SessionEvent::CapabilityOpenRequested {
-                                request_id,
-                                capability_session_id,
-                                endpoint_id,
-                                capability_name,
-                                capability_major,
-                            },
-                    }) if capability_name == anchor_sdk::notifications::CAPABILITY_NAME
-                        && capability_major == anchor_sdk::notifications::CAPABILITY_MAJOR =>
-                    {
-                        if let Ok(Some((cur_gen, session))) =
-                            ev_peers.session_for(peer, LinkPreference::Fastest).await
-                            && cur_gen == generation
-                            && session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await
-                                .is_ok()
-                        {
-                            ev_cache
-                                .lock()
-                                .await
-                                .entry((peer, generation))
-                                .or_insert(capability_session_id);
-                        }
-                    }
                     Ok(PeerEvent::SessionEvent {
                         peer,
                         event:
@@ -112,8 +73,12 @@ impl NotificationsHandle {
         });
 
         Self {
-            peers,
-            open_outbound,
+            outbox: Outbox::new(
+                peers,
+                LinkPreference::Fastest,
+                anchor_sdk::notifications::CAPABILITY_NAME,
+                anchor_sdk::notifications::CAPABILITY_MAJOR,
+            ),
             state_tx,
             state_rx,
         }
@@ -146,30 +111,10 @@ impl NotificationsHandle {
         title: impl Into<String>,
         body: impl Into<String>,
     ) -> Result<(), String> {
-        let Some((session_gen, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
-            .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let mut cache = self.open_outbound.lock().await;
-        let cid = crate::wire::ensure_capability_open(
-            &self.peers,
-            peer,
-            session_gen,
-            &session,
-            anchor_sdk::notifications::CAPABILITY_NAME,
-            anchor_sdk::notifications::CAPABILITY_MAJOR,
-            &mut cache,
-        )
-        .await?;
-        drop(cache);
+        let connection = self.outbox.connection(peer).await.map_err(|e| e.to_string())?;
         let payload = anchor_sdk::notifications::encode_posted(
             anchor_sdk::notifications::NotificationPosted {
-                notification_id: format!("n-{}", session_gen.0),
+                notification_id: format!("n-{}", connection.0.0),
                 application_id: "org.anchor.app".into(),
                 application_name: app_name.into(),
                 title: title.into(),
@@ -179,10 +124,25 @@ impl NotificationsHandle {
                 app_icon_png: vec![],
             },
         );
-        session
-            .send_record(cid, anchor_sdk::notifications::POSTED_TYPE_URL, payload)
+        self.outbox
+            .send_record(peer, anchor_sdk::notifications::POSTED_TYPE_URL, || payload)
             .await
-            .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::send_posted`] to several devices at once. Returns how many it was sent to.
+    pub async fn send_posted_to(
+        &self,
+        targets: &[PeerId],
+        app_name: &str,
+        title: &str,
+        body: &str,
+    ) -> usize {
+        count_sent(targets.iter().map(|&peer| {
+            let (handle, app_name, title, body) =
+                (self.clone(), app_name.to_owned(), title.to_owned(), body.to_owned());
+            async move { handle.send_posted(peer, app_name, title, body).await }
+        }))
+        .await
     }
 
     pub fn dismiss(&self, id: u64) {
