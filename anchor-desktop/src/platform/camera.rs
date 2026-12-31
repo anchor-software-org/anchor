@@ -32,9 +32,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anchor_core::{AnchorCore, CameraHandle, CameraState};
+use anchor_core::{
+    AnchorCore, CameraHandle, CameraState,
+    outbox::{Outbox, send_record},
+};
 use anchor_sdk::{
-    LinkPreference, PeerEvent, PeerId, PeersHandle, Session, SessionEvent, camera,
+    LinkPreference, PeerEvent, PeerId, Session, SessionEvent, camera,
     v2::capabilities::camera::{
         CameraState as V2CameraState, CameraStatus, camera_control::Kind as CameraControlKind,
     },
@@ -303,6 +306,12 @@ struct ActiveFlow {
 }
 
 async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
+    let outbox = Outbox::new(
+        core.peers.clone(),
+        LinkPreference::QuicOnly,
+        camera::CAPABILITY_NAME,
+        camera::CAPABILITY_MAJOR,
+    );
     let mut peer_events = core.peers.subscribe();
     let mut cam_watch = core.camera.watch();
     let mut last_cam_state = cam_watch.borrow().clone();
@@ -422,14 +431,14 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
                             kind: CameraControlKind::Stop as i32,
                             ..Default::default()
                         };
-                        let _ = send_camera_control(&core.peers, old_peer, stop).await;
+                        send_camera_control(&core, &outbox, old_peer, stop).await;
                     }
                     if let Some(new_peer) = next_state.source_peer {
                         let start = camera::CameraControl {
                             kind: CameraControlKind::Start as i32,
                             ..Default::default()
                         };
-                        let _ = send_camera_control(&core.peers, new_peer, start).await;
+                        send_camera_control(&core, &outbox, new_peer, start).await;
                     }
                 }
 
@@ -445,18 +454,7 @@ async fn run_camera_actor(core: AnchorCore, frame_tx: SyncSender<Vec<u8>>) {
                 };
 
                 for control in controls {
-                    let kind = control.kind;
-                    match send_camera_control(&core.peers, peer, control).await {
-                        Ok(()) => {
-                            core.system.push_log(format!(
-                                "camera: sent control kind={kind} to peer {:02x}{:02x}…",
-                                peer.0[0], peer.0[1]
-                            ));
-                        }
-                        Err(err) => {
-                            log::warn!("[camera] failed to send control kind={kind}: {err}");
-                        }
-                    }
+                    send_camera_control(&core, &outbox, peer, control).await;
                 }
             }
         }
@@ -585,31 +583,22 @@ fn apply_phone_status(camera: &CameraHandle, peer: PeerId, status: CameraStatus)
     }
 }
 
-async fn send_camera_control(
-    peers: &PeersHandle,
-    peer: PeerId,
-    control: camera::CameraControl,
-) -> Result<(), String> {
-    let Some((_, session)) = peers
-        .session_for(peer, LinkPreference::QuicOnly)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("peer not connected over QUIC".into());
-    };
-
-    let cid = session
-        .open_capability(camera::CAPABILITY_NAME, camera::CAPABILITY_MAJOR)
-        .await
-        .map_err(|e| e.to_string())?;
-    let payload = camera::encode_control(control);
-    if let Err(err) = session
-        .send_record(cid, camera::CONTROL_TYPE_URL, payload)
-        .await
-    {
-        return Err(err.to_string());
-    }
-    Ok(())
+/// Queues a control for the phone. The camera loop doesn't wait for it, as other devices need it.
+async fn send_camera_control(core: &AnchorCore, outbox: &Outbox, peer: PeerId, control: camera::CameraControl) {
+    let system = core.system.clone();
+    let kind = control.kind;
+    outbox
+        .queue(peer, move |opened| async move {
+            let payload = || camera::encode_control(control);
+            match send_record(opened, camera::CONTROL_TYPE_URL, payload).await {
+                Ok(()) => system.push_log(format!(
+                    "camera: sent control kind={kind} to peer {:02x}{:02x}…",
+                    peer.0[0], peer.0[1]
+                )),
+                Err(err) => log::warn!("[camera] failed to send control kind={kind}: {err}"),
+            }
+        })
+        .await;
 }
 
 /// Pure diff helper that translates `CameraState` changes into typed

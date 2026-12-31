@@ -11,6 +11,7 @@ use prost::Message as _;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::outbox::{Channel, Outbox};
 use crate::types::{DisplaySessionId, IdGen, OutputId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +189,15 @@ enum Cmd {
         scale: Option<f32>,
         reply: oneshot::Sender<Result<DisplaySessionId, DisplayError>>,
     },
+    /// The device can show it, so the stream can start.
+    StartOpened {
+        peer: PeerId,
+        session_gen: SessionGen,
+        channel: Channel,
+        mode: DisplayMode,
+        scale: Option<f32>,
+        reply: oneshot::Sender<Result<DisplaySessionId, DisplayError>>,
+    },
     Stop {
         id: DisplaySessionId,
         reply: oneshot::Sender<Result<(), DisplayError>>,
@@ -347,6 +357,7 @@ impl DisplayHandle {
             backend,
             initial,
             cmd_rx,
+            cmd_tx.clone(),
             state_tx,
             stream_tx.clone(),
         ));
@@ -455,9 +466,16 @@ async fn run_display_actor(
     backend: Box<dyn OutputBackend>,
     mut state: DisplayState,
     mut cmd_rx: mpsc::Receiver<Cmd>,
+    self_tx: mpsc::Sender<Cmd>,
     state_tx: watch::Sender<DisplayState>,
     stream_tx: broadcast::Sender<DisplayStreamEvent>,
 ) {
+    let outbox = Outbox::new(
+        peers.clone(),
+        LinkPreference::QuicOnly,
+        screen::CAPABILITY_NAME,
+        screen::CAPABILITY_MAJOR,
+    );
     let ids = IdGen::new();
     let mut sessions: HashMap<DisplaySessionId, DisplaySession> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
@@ -522,29 +540,31 @@ async fn run_display_actor(
                 reply,
             } => {
                 // Screen streaming strictly requires a QUIC link.
-                let Some((session_gen, session)) = peers
-                    .session_for(peer, LinkPreference::QuicOnly)
-                    .await
-                    .ok()
-                    .flatten()
-                else {
+                let Ok(connection) = outbox.connection(peer).await else {
                     let _ = reply.send(Err(DisplayError::PeerNotConnected));
                     continue;
                 };
-                // Before making an output, so that a phone that can't show it leaves none behind.
-                let Ok(cid) = crate::wire::ensure_capability_open(
-                    peer,
-                    session_gen,
-                    &session,
-                    screen::CAPABILITY_NAME,
-                    screen::CAPABILITY_MAJOR,
-                    &mut open_outbound,
-                )
-                .await
-                else {
-                    let _ = reply.send(Err(DisplayError::CapabilityUnavailable));
+                let session_gen = connection.0;
+                let self_tx = self_tx.clone();
+                outbox.queue_on(peer, connection, move |opened| async move {
+                    let _ = match opened {
+                        Ok(channel) => {
+                            let opened = Cmd::StartOpened { peer, session_gen, channel, mode, scale, reply };
+                            self_tx.send(opened).await.is_ok()
+                        }
+                        Err(_) => reply.send(Err(DisplayError::CapabilityUnavailable)).is_ok(),
+                    };
+                });
+            }
+            // Only now is an output made, so that a phone that can't show it leaves none behind.
+            Cmd::StartOpened { peer, session_gen, channel, mode, scale, reply } => {
+                let Channel { session, id: cid } = channel;
+                // It may have disconnected meanwhile.
+                if !outbox.connection(peer).await.is_ok_and(|(current, _)| current == session_gen) {
+                    let _ = reply.send(Err(DisplayError::PeerNotConnected));
                     continue;
-                };
+                }
+                open_outbound.insert((peer, session_gen), cid);
 
                 let output_id = match &mode {
                     DisplayMode::Mirror { output } => {

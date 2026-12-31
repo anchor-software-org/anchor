@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::outbox::{Channel, Outbox, OutboxError};
 use crate::types::{IdGen, OperationId, OperationState};
 
 const MAX_HISTORY: usize = 64;
@@ -68,12 +69,12 @@ enum Cmd {
     SendText {
         text: String,
         targets: Vec<PeerId>,
-        reply: oneshot::Sender<Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError>>,
+        reply: SendReply,
     },
     SendPng {
         png: Vec<u8>,
         targets: Vec<PeerId>,
-        reply: oneshot::Sender<Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError>>,
+        reply: SendReply,
     },
     ReceiveFromPeer {
         source: PeerId,
@@ -92,7 +93,16 @@ enum Cmd {
         event: SessionEvent,
     },
     ClearHistory,
+    /// A copy reached a device.
+    Sent(OperationId),
+    SendsEnded {
+        op_id: OperationId,
+        results: Vec<(PeerId, OperationState)>,
+        reply: SendReply,
+    },
 }
+
+type SendReply = oneshot::Sender<Result<(OperationId, Vec<(PeerId, OperationState)>), ClipboardError>>;
 
 /// Cheap-to-clone actor handle for loop-free clipboard sharing (`LinkPreference::Fastest`).
 #[derive(Clone)]
@@ -130,7 +140,7 @@ impl ClipboardHandle {
             }
         });
 
-        tokio::spawn(run_clipboard_actor(peers, cmd_rx, state_tx));
+        tokio::spawn(run_clipboard_actor(peers, cmd_rx, cmd_tx.clone(), state_tx));
         Self { cmd_tx, state_rx }
     }
 
@@ -298,11 +308,19 @@ fn any_sent(results: &[(PeerId, OperationState)]) -> bool {
 async fn run_clipboard_actor(
     peers: PeersHandle,
     mut cmd_rx: mpsc::Receiver<Cmd>,
+    self_tx: mpsc::Sender<Cmd>,
     state_tx: watch::Sender<ClipboardState>,
 ) {
     let ids = IdGen::new();
     let local_node_id = *peers.local_id().as_bytes();
+    let outbox = Outbox::new(
+        peers,
+        LinkPreference::Fastest,
+        clipboard::CAPABILITY_NAME,
+        clipboard::CAPABILITY_MAJOR,
+    );
     let mut state = ClipboardState::default();
+    let mut last_copy = None;
     let mut seen_order: VecDeque<(PeerId, OperationId)> = VecDeque::new();
     let mut seen_set: HashSet<(PeerId, OperationId)> = HashSet::new();
 
@@ -327,16 +345,10 @@ async fn run_clipboard_actor(
                 );
 
                 let encoded = clipboard::encode_text(local_node_id, op_id.0, text);
-                let results = send_publish_record(
-                    &peers,
-                    &mut state,
-                    &targets,
-                    Publication::Record(&encoded),
-                )
-                .await;
-                state.last_copy_sent = any_sent(&results);
+                last_copy = Some(op_id);
+                state.last_copy_sent = false;
                 let _ = state_tx.send(state.clone());
-                let _ = reply.send(Ok((op_id, results)));
+                send_copy(&outbox, &self_tx, op_id, targets, Publication::Record(encoded), reply).await;
             }
             Cmd::SendPng {
                 png,
@@ -363,25 +375,25 @@ async fn run_clipboard_actor(
                     },
                 );
 
-                let encoded;
                 let publication = if png.len() > clipboard::INLINE_PNG_BYTES {
                     Publication::Stream(
                         clipboard::png_header(op_id.0, png.len() as u32, digest),
-                        &png,
+                        png,
                     )
                 } else {
-                    encoded = clipboard::encode_png(local_node_id, op_id.0, png.to_vec());
-                    Publication::Record(&encoded)
+                    Publication::Record(clipboard::encode_png(local_node_id, op_id.0, png.to_vec()))
                 };
-                let results = send_publish_record(
-                    &peers,
-                    &mut state,
-                    &targets,
-                    publication,
-                )
-                .await;
-                state.last_copy_sent = any_sent(&results);
+                last_copy = Some(op_id);
+                state.last_copy_sent = false;
                 let _ = state_tx.send(state.clone());
+                send_copy(&outbox, &self_tx, op_id, targets, publication, reply).await;
+            }
+            Cmd::Sent(op_id) => {
+                state.outbound_sent_count += 1;
+                state.last_copy_sent |= last_copy == Some(op_id);
+                let _ = state_tx.send(state.clone());
+            }
+            Cmd::SendsEnded { op_id, results, reply } => {
                 let _ = reply.send(Ok((op_id, results)));
             }
             Cmd::ReceiveFromPeer {
@@ -478,85 +490,74 @@ async fn run_clipboard_actor(
     }
 }
 
-enum Publication<'a> {
-    Record(&'a [u8]),
-    Stream([u8; 44], &'a [u8]),
+#[derive(Clone)]
+enum Publication {
+    Record(Vec<u8>),
+    Stream([u8; 44], bytes::Bytes),
 }
 
-async fn send_publish_record(
-    peers: &PeersHandle,
-    state: &mut ClipboardState,
-    targets: &[PeerId],
-    publication: Publication<'_>,
-) -> Vec<(PeerId, OperationState)> {
-    let mut results = Vec::with_capacity(targets.len());
-
-    for &target in targets {
-        let Some((_, session)) = peers
-            .session_for(target, LinkPreference::Fastest)
-            .await
-            .ok()
-            .flatten()
-        else {
-            results.push((
-                target,
-                OperationState::Failed {
-                    reason: "peer not connected".into(),
-                },
-            ));
-            continue;
-        };
-
-        let opened = session
-            .open_capability(clipboard::CAPABILITY_NAME, clipboard::CAPABILITY_MAJOR)
-            .await;
-        match opened {
-            Ok(cid) => {
-                let send = async {
-                    match &publication {
-                        Publication::Record(encoded) => {
-                            session
-                                .send_record(cid, clipboard::PUBLISH_TYPE_URL, encoded.to_vec())
-                                .await
-                        }
-                        Publication::Stream(header, png) => {
-                            let mut stream = session
-                                .open_stream(cid, clipboard::PNG_STREAM_TYPE_URL)
-                                .await?;
-                            stream.send.write_all(header).await?;
-                            for chunk in png.chunks(64 * 1024) {
-                                stream.send.write_all(chunk).await?;
-                            }
-                            stream.send.finish()
-                        }
-                    }
-                };
-                match tokio::time::timeout(std::time::Duration::from_secs(120), send)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r.map_err(|e| e.to_string()))
-                {
+/// Queues a copy for each device, and replies once it has been sent to all or failed.
+async fn send_copy(
+    outbox: &Outbox,
+    self_tx: &mpsc::Sender<Cmd>,
+    op_id: OperationId,
+    targets: Vec<PeerId>,
+    publication: Publication,
+    reply: SendReply,
+) {
+    let mut sending = Vec::with_capacity(targets.len());
+    for target in targets {
+        let (tx, rx) = oneshot::channel();
+        let (self_tx, publication) = (self_tx.clone(), publication.clone());
+        outbox
+            .queue(target, move |opened| async move {
+                let state = match publish(opened, &publication).await {
                     Ok(()) => {
-                        state.outbound_sent_count += 1;
-                        results.push((target, OperationState::Sent));
+                        let _ = self_tx.send(Cmd::Sent(op_id)).await;
+                        OperationState::Sent
                     }
-                    Err(e) => {
-                        results.push((
-                            target,
-                            OperationState::Failed {
-                                reason: e.to_string(),
-                            },
-                        ));
-                    }
-                }
+                    Err(reason) => OperationState::Failed { reason },
+                };
+                let _ = tx.send(state);
+            })
+            .await;
+        sending.push((target, rx));
+    }
+    let self_tx = self_tx.clone();
+    tokio::spawn(async move {
+        let mut results = Vec::with_capacity(sending.len());
+        for (target, rx) in sending {
+            let state = rx.await.unwrap_or_else(|e| OperationState::Failed { reason: e.to_string() });
+            results.push((target, state));
+        }
+        let _ = self_tx.send(Cmd::SendsEnded { op_id, results, reply }).await;
+    });
+}
+
+async fn publish(
+    opened: Result<Channel, OutboxError>,
+    publication: &Publication,
+) -> Result<(), String> {
+    let Channel { session, id } = opened.map_err(|e| e.to_string())?;
+    let send = async {
+        match publication {
+            Publication::Record(encoded) => {
+                session.send_record(id, clipboard::PUBLISH_TYPE_URL, encoded.clone()).await
             }
-            Err(e) => {
-                results.push((target, OperationState::Failed { reason: e.to_string() }));
+            Publication::Stream(header, png) => {
+                let mut stream = session.open_stream(id, clipboard::PNG_STREAM_TYPE_URL).await?;
+                stream.send.write_all(header).await?;
+                for chunk in png.chunks(64 * 1024) {
+                    stream.send.write_all(chunk).await?;
+                }
+                stream.send.finish()
             }
         }
-    }
-
-    results
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), send)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 fn record_seen_op(

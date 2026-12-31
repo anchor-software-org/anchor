@@ -1,6 +1,7 @@
 use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
 
+use crate::outbox::{Outbox, count_sent};
 use crate::types::IdGen;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,7 +18,7 @@ pub struct NotificationItem {
 
 #[derive(Clone)]
 pub struct NotificationsHandle {
-    peers: PeersHandle,
+    outbox: Outbox,
     state_tx: watch::Sender<Vec<NotificationItem>>,
     state_rx: watch::Receiver<Vec<NotificationItem>>,
 }
@@ -72,7 +73,12 @@ impl NotificationsHandle {
         });
 
         Self {
-            peers,
+            outbox: Outbox::new(
+                peers,
+                LinkPreference::Fastest,
+                anchor_sdk::notifications::CAPABILITY_NAME,
+                anchor_sdk::notifications::CAPABILITY_MAJOR,
+            ),
             state_tx,
             state_rx,
         }
@@ -105,22 +111,10 @@ impl NotificationsHandle {
         title: impl Into<String>,
         body: impl Into<String>,
     ) -> Result<(), String> {
-        let Some((session_gen, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
-            .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let cid = session
-            .open_capability(anchor_sdk::notifications::CAPABILITY_NAME, anchor_sdk::notifications::CAPABILITY_MAJOR)
-            .await
-            .map_err(|e| e.to_string())?;
+        let connection = self.outbox.connection(peer).await.map_err(|e| e.to_string())?;
         let payload = anchor_sdk::notifications::encode_posted(
             anchor_sdk::notifications::NotificationPosted {
-                notification_id: format!("n-{}", session_gen.0),
+                notification_id: format!("n-{}", connection.0.0),
                 application_id: "org.anchor.app".into(),
                 application_name: app_name.into(),
                 title: title.into(),
@@ -130,10 +124,25 @@ impl NotificationsHandle {
                 app_icon_png: vec![],
             },
         );
-        session
-            .send_record(cid, anchor_sdk::notifications::POSTED_TYPE_URL, payload)
+        self.outbox
+            .send_record(peer, anchor_sdk::notifications::POSTED_TYPE_URL, || payload)
             .await
-            .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::send_posted`] to several devices at once. Returns how many it was sent to.
+    pub async fn send_posted_to(
+        &self,
+        targets: &[PeerId],
+        app_name: &str,
+        title: &str,
+        body: &str,
+    ) -> usize {
+        count_sent(targets.iter().map(|&peer| {
+            let (handle, app_name, title, body) =
+                (self.clone(), app_name.to_owned(), title.to_owned(), body.to_owned());
+            async move { handle.send_posted(peer, app_name, title, body).await }
+        }))
+        .await
     }
 
     pub fn dismiss(&self, id: u64) {

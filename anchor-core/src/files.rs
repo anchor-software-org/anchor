@@ -21,6 +21,7 @@ use tokio::{
 };
 
 use crate::{
+    outbox::{Channel, Outbox, OutboxError},
     services::system::{EnvironmentCapabilities, SystemHandle},
     types::{IdGen, OperationId, OperationState},
 };
@@ -85,6 +86,20 @@ pub enum FileError {
     Io(#[from] std::io::Error),
     #[error("file service shut down")]
     Closed,
+}
+
+impl From<OutboxError> for FileError {
+    fn from(error: OutboxError) -> Self {
+        match error {
+            OutboxError::NotConnected => Self::PeerNotConnected,
+            OutboxError::Full => Self::RemoteFailed(error.to_string()),
+            OutboxError::NotOpened(cause) => match &*cause {
+                SessionError::CapabilityUnavailable { .. } => Self::CapabilityUnavailable,
+                SessionError::Connection(_) => Self::PeerNotConnected,
+                cause => Self::RemoteFailed(cause.to_string()),
+            },
+        }
+    }
 }
 
 enum Cmd {
@@ -572,6 +587,12 @@ async fn run_files_actor(
     system: SystemHandle,
     clipboard: Option<crate::ClipboardHandle>,
 ) {
+    let outbox = Outbox::new(
+        peers.clone(),
+        LinkPreference::Fastest,
+        files::CAPABILITY_NAME,
+        files::CAPABILITY_MAJOR,
+    );
     let ids = Arc::new(IdGen::new());
     let mut pending_offers: HashMap<(Conn, [u8; 16]), PendingFileOffer> = HashMap::new();
     let mut inbound_streams: HashMap<(Conn, u64), InboundStreamSink> = HashMap::new();
@@ -921,46 +942,32 @@ async fn run_files_actor(
                 _ => {}
             },
             Cmd::SendFiles { peer, paths, reply } => {
-                let Some((_, session)) = peers
-                    .session_for(peer, LinkPreference::Fastest)
-                    .await
-                    .ok()
-                    .flatten()
-                else {
-                    let _ = reply.send(Err(FileError::PeerNotConnected));
-                    continue;
-                };
-
-                let cap_id = match session
-                    .open_capability(files::CAPABILITY_NAME, files::CAPABILITY_MAJOR)
-                    .await
-                {
-                    Ok(id) => id,
-                    Err(e) => {
-                        let _ = reply.send(Err(match e {
-                            SessionError::CapabilityUnavailable { .. } => FileError::CapabilityUnavailable,
-                            SessionError::Connection(_) => FileError::PeerNotConnected,
-                            e => FileError::RemoteFailed(e.to_string()),
-                        }));
-                        continue;
-                    }
-                };
-
-                // Apart from this loop, which has to keep answering devices meanwhile.
                 let (tx, ids) = (self_tx.clone(), ids.clone());
-                tokio::spawn(async move {
-                    let sent: Vec<_> = paths.iter().map(|_| OperationId(ids.next())).collect();
-                    let mut sending = JoinSet::new();
-                    for (id, path) in sent.iter().copied().zip(paths) {
-                        if sending.len() >= SENDING_AT_ONCE {
-                            sending.join_next().await;
-                        }
-                        let (session, tx) = (session.clone(), tx.clone());
-                        sending.spawn(async move { send_file(&session, cap_id, peer, id, path, &tx).await });
-                    }
-                    while sending.join_next().await.is_some() {}
-                    let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
-                });
+                outbox
+                    .queue(peer, move |opened| async move {
+                        let Channel { session, id: cap_id } = match opened {
+                            Ok(channel) => channel,
+                            Err(e) => {
+                                let _ = reply.send(Err(e.into()));
+                                return;
+                            }
+                        };
+                        // Apart from the queue, so that batches don't wait for each other.
+                        tokio::spawn(async move {
+                            let sent: Vec<_> = paths.iter().map(|_| OperationId(ids.next())).collect();
+                            let mut sending = JoinSet::new();
+                            for (id, path) in sent.iter().copied().zip(paths) {
+                                if sending.len() >= SENDING_AT_ONCE {
+                                    sending.join_next().await;
+                                }
+                                let (session, tx) = (session.clone(), tx.clone());
+                                sending.spawn(async move { send_file(&session, cap_id, peer, id, path, &tx).await });
+                            }
+                            while sending.join_next().await.is_some() {}
+                            let _ = tx.send(Cmd::SendsEnded { ids: sent, reply }).await;
+                        });
+                    })
+                    .await;
             }
             Cmd::SendUpdate(update) => {
                 match state.transfers.iter_mut().find(|t| t.id == update.id) {

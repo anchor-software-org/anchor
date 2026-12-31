@@ -10,11 +10,13 @@
 //! 3. **Call Audio (HFP-HF / A2DP Sink)** — tracks active call state, audio
 //!    routing (`PC` vs `Phone`), microphone mute, and call volume (`0.0..=1.0`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle, SessionEvent, SessionGen, calls};
 use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::outbox::{Outbox, send_record};
 
 /// Standard Bluetooth Hands-Free Profile UUIDs (HFP-HF & HFP-AG).
 pub const UUID_HFP_HF: &str = "0000111e-0000-1000-8000-00805f9b34fb";
@@ -259,6 +261,19 @@ enum BtCmd {
         timeout_secs: u32,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    CallCommandSent {
+        peer: PeerId,
+        action: calls::CallCommandAction,
+        muted: bool,
+        audio_on_pc: bool,
+        result: Result<(), String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    PairingOffered {
+        peer: PeerId,
+        result: Result<(), String>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     CancelPairing(oneshot::Sender<()>),
     SetAutoRouteAudio(bool, oneshot::Sender<()>),
     ClearError,
@@ -322,6 +337,14 @@ impl BluetoothHandle {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<BtCmd>(64);
         let (state_tx, state_rx) = watch::channel(BluetoothState::default());
         peers.answer_capability(calls::CAPABILITY_NAME, calls::CAPABILITY_MAJOR);
+        let outbox = Outbox::new(
+            peers.clone(),
+            LinkPreference::Fastest,
+            calls::CAPABILITY_NAME,
+            calls::CAPABILITY_MAJOR,
+        );
+        // Weak, so that the service still ends with its last handle.
+        let self_tx = cmd_tx.downgrade();
 
         tokio::spawn(async move {
             let mut state = BluetoothState::default();
@@ -437,7 +460,7 @@ impl BluetoothHandle {
             do_refresh(&mut state, &peers, &backend, &state_tx).await;
 
             let mut events_rx = peers.subscribe();
-            let mut open_call_caps: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
+            let mut call_connections: HashSet<(PeerId, SessionGen)> = HashSet::new();
             let mut auto_routed = HashMap::new();
 
             loop {
@@ -449,7 +472,6 @@ impl BluetoothHandle {
                                 peer,
                                 generation,
                                 event: SessionEvent::CapabilityOpenRequested {
-                                    capability_session_id,
                                     capability_name,
                                     capability_major,
                                     ..
@@ -457,18 +479,18 @@ impl BluetoothHandle {
                             }) if capability_name == calls::CAPABILITY_NAME
                                 && capability_major == calls::CAPABILITY_MAJOR =>
                             {
-                                open_call_caps.insert((peer, generation), capability_session_id);
+                                call_connections.insert((peer, generation));
                             }
                             Ok(PeerEvent::SessionEvent {
                                 peer,
                                 generation,
                                 event: SessionEvent::CapabilityRecord {
-                                    capability_session_id,
                                     type_url,
                                     payload,
+                                    ..
                                 },
                             }) if type_url == calls::STATE_TYPE_URL => {
-                                open_call_caps.insert((peer, generation), capability_session_id);
+                                call_connections.insert((peer, generation));
                                 if let Ok(cs) = calls::decode_state(&payload) {
                                     let phase = match calls::CallStatePhase::try_from(cs.phase) {
                                         Ok(calls::CallStatePhase::Ringing) => Some(CallPhase::Ringing),
@@ -509,12 +531,12 @@ impl BluetoothHandle {
                                 peer,
                                 generation,
                                 event: SessionEvent::CapabilityRecord {
-                                    capability_session_id,
                                     type_url,
                                     payload,
+                                    ..
                                 },
                             }) if type_url == calls::BT_PAIR_STATUS_TYPE_URL => {
-                                open_call_caps.insert((peer, generation), capability_session_id);
+                                call_connections.insert((peer, generation));
                                 if let Ok(st) = calls::decode_bt_pair_status(&payload) {
                                     if !st.error.is_empty() {
                                         state.last_error = Some(st.error);
@@ -564,7 +586,7 @@ impl BluetoothHandle {
                                 }
                             }
                             Ok(PeerEvent::Disconnected { peer, generation }) => {
-                                if open_call_caps.remove(&(peer, generation)).is_some() {
+                                if call_connections.remove(&(peer, generation)) {
                                     if state
                                         .call_audio
                                         .active_call
@@ -705,39 +727,25 @@ impl BluetoothHandle {
                         audio_on_pc,
                         reply,
                     } => {
-                        let send_res = async {
-                            let Some((cur_gen, session)) =
-                                peers.session_for(peer, LinkPreference::Fastest).await.ok().flatten()
-                            else {
-                                return Err("peer not connected".to_string());
-                            };
-                            let cid = match open_call_caps.get(&(peer, cur_gen)).copied() {
-                                Some(c) => c,
-                                None => {
-                                    crate::wire::ensure_capability_open(
-                                        peer,
-                                        cur_gen,
-                                        &session,
-                                        calls::CAPABILITY_NAME,
-                                        calls::CAPABILITY_MAJOR,
-                                        &mut open_call_caps,
-                                    )
-                                    .await?
+                        let payload = calls::encode_command(calls::CallCommand {
+                            call_id,
+                            action: action as i32,
+                            muted,
+                            audio_on_pc,
+                        });
+                        let self_tx = self_tx.clone();
+                        outbox
+                            .queue(peer, move |opened| async move {
+                                let result = send_record(opened, calls::COMMAND_TYPE_URL, || payload).await;
+                                if let Some(tx) = self_tx.upgrade() {
+                                    let sent = BtCmd::CallCommandSent { peer, action, muted, audio_on_pc, result, reply };
+                                    let _ = tx.send(sent).await;
                                 }
-                            };
-                            let payload = calls::encode_command(calls::CallCommand {
-                                call_id,
-                                action: action as i32,
-                                muted,
-                                audio_on_pc,
-                            });
-                            session
-                                .send_record(cid, calls::COMMAND_TYPE_URL, payload)
-                                .await
-                                .map_err(|e| e.to_string())
-                        }
-                        .await;
-                        if send_res.is_ok()
+                            })
+                            .await;
+                    }
+                    BtCmd::CallCommandSent { peer, action, muted, audio_on_pc, result, reply } => {
+                        if result.is_ok()
                             && let Some(call) = state.call_audio.active_call.as_mut()
                             && call.peer == peer
                         {
@@ -749,9 +757,9 @@ impl BluetoothHandle {
                                 _ => {}
                             }
                         }
-                        state.last_error = send_res.as_ref().err().cloned();
+                        state.last_error = result.as_ref().err().cloned();
                         let _ = state_tx.send(state.clone());
-                        let _ = reply.send(send_res);
+                        let _ = reply.send(result);
                     }
                     BtCmd::StartPairing {
                         peer,
@@ -763,58 +771,43 @@ impl BluetoothHandle {
                             tokio::task::spawn_blocking(move || b.begin_pairing(timeout_secs))
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string()));
-                        let res = match begin_res {
-                            Err(e) => Err(e),
+                        match begin_res {
+                            Err(e) => {
+                                state.last_error = Some(e.clone());
+                                do_refresh(&mut state, &peers, &backend, &state_tx).await;
+                                let _ = reply.send(Err(e));
+                            }
                             Ok((adapter_mac, adapter_name)) => {
                                 state.pairing_peer = Some(peer);
                                 let _ = state_tx.send(state.clone());
-                                let send_res = async {
-                                    let Some((cur_gen, session)) = peers
-                                        .session_for(peer, LinkPreference::Fastest)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                    else {
-                                        return Err("peer not connected over Anchor".to_string());
-                                    };
-                                    let cid = match open_call_caps.get(&(peer, cur_gen)).copied() {
-                                        Some(c) => c,
-                                        None => {
-                                            crate::wire::ensure_capability_open(
-                                                peer,
-                                                cur_gen,
-                                                &session,
-                                                calls::CAPABILITY_NAME,
-                                                calls::CAPABILITY_MAJOR,
-                                                &mut open_call_caps,
-                                            )
-                                            .await?
+                                let payload = calls::encode_bt_pair_offer(calls::BluetoothPairOffer {
+                                    adapter_mac: format_mac(adapter_mac),
+                                    adapter_name,
+                                    timeout_secs,
+                                });
+                                let self_tx = self_tx.clone();
+                                outbox
+                                    .queue(peer, move |opened| async move {
+                                        let type_url = calls::BT_PAIR_OFFER_TYPE_URL;
+                                        let result = send_record(opened, type_url, || payload).await;
+                                        if let Some(tx) = self_tx.upgrade() {
+                                            let _ = tx.send(BtCmd::PairingOffered { peer, result, reply }).await;
                                         }
-                                    };
-                                    let payload =
-                                        calls::encode_bt_pair_offer(calls::BluetoothPairOffer {
-                                            adapter_mac: format_mac(adapter_mac),
-                                            adapter_name,
-                                            timeout_secs,
-                                        });
-                                    session
-                                        .send_record(cid, calls::BT_PAIR_OFFER_TYPE_URL, payload)
-                                        .await
-                                        .map_err(|e| e.to_string())
-                                }
-                                .await;
-                                if send_res.is_err() {
-                                    state.pairing_peer = None;
-                                    let b2 = backend.clone();
-                                    let _ = tokio::task::spawn_blocking(move || b2.finish_pairing())
-                                        .await;
-                                }
-                                send_res
+                                    })
+                                    .await;
                             }
-                        };
-                        state.last_error = res.as_ref().err().cloned();
+                        }
+                    }
+                    BtCmd::PairingOffered { peer, result, reply } => {
+                        // It may have been cancelled, or started with another device, meanwhile.
+                        if result.is_err() && state.pairing_peer == Some(peer) {
+                            state.pairing_peer = None;
+                            let b = backend.clone();
+                            let _ = tokio::task::spawn_blocking(move || b.finish_pairing()).await;
+                        }
+                        state.last_error = result.as_ref().err().cloned();
                         do_refresh(&mut state, &peers, &backend, &state_tx).await;
-                        let _ = reply.send(res);
+                        let _ = reply.send(result);
                     }
                     BtCmd::CancelPairing(reply) => {
                         state.pairing_peer = None;

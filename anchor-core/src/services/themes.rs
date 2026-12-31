@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
 
+use crate::outbox::{Outbox, count_sent};
+
 const MAX_SYNCED_THEMES: usize = 64;
 const MAX_THEME_JSON_BYTES: usize = 32 * 1024;
 
@@ -30,6 +32,7 @@ pub struct ThemesState {
 #[derive(Clone)]
 pub struct ThemesHandle {
     peers: PeersHandle,
+    outbox: Outbox,
     state_tx: watch::Sender<ThemesState>,
     state_rx: watch::Receiver<ThemesState>,
 }
@@ -131,6 +134,12 @@ impl ThemesHandle {
         });
 
         Self {
+            outbox: Outbox::new(
+                peers.clone(),
+                LinkPreference::Fastest,
+                anchor_sdk::device::CAPABILITY_NAME,
+                anchor_sdk::device::CAPABILITY_MAJOR,
+            ),
             peers,
             state_tx,
             state_rx,
@@ -153,40 +162,23 @@ impl ThemesHandle {
     }
 
     pub async fn push_catalog_to_peer(&self, peer: PeerId) -> Result<(), String> {
-        let Some((_, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
+        let state = self.state_rx.clone();
+        self.outbox
+            .send_record(peer, anchor_sdk::device::THEME_CATALOG_TYPE_URL, move || {
+                encode_catalog(&state.borrow())
+            })
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let cid = session
-            .open_capability(anchor_sdk::device::CAPABILITY_NAME, anchor_sdk::device::CAPABILITY_MAJOR)
-            .await
-            .map_err(|e| e.to_string())?;
-        let snapshot = self.state_rx.borrow().clone();
-        let payload = encode_catalog(&snapshot);
-        session
-            .send_record(cid, anchor_sdk::device::THEME_CATALOG_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn push_catalog_to_all(&self) -> usize {
-        let peers = self.peers.peers();
-        let mut sent = 0usize;
-        for peer in peers {
-            if matches!(
-                peer.connection,
-                anchor_sdk::PeerConnectionState::Connected { .. }
-            ) && self.push_catalog_to_peer(peer.id).await.is_ok()
-            {
-                sent += 1;
-            }
-        }
-        sent
+        let connected = self.peers.peers().into_iter().filter(|peer| {
+            matches!(peer.connection, anchor_sdk::PeerConnectionState::Connected { .. })
+        });
+        count_sent(connected.map(|peer| {
+            let handle = self.clone();
+            async move { handle.push_catalog_to_peer(peer.id).await }
+        }))
+        .await
     }
 }
 

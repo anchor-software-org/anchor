@@ -3,11 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use anchor_core::{
-    AnchorCore, CoreConfig, DisplayMode, EnvironmentCapabilities, VirtualOutputBackend,
+    AnchorCore, CoreConfig, DisplayMode, EnvironmentCapabilities, SyncedThemeEntry,
+    VirtualOutputBackend,
 };
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, LinkPreference, NODE_ID_BYTES, PeerEndpoint,
-    PeerEvent, PeersHandle, SHA256_BYTES, SessionEvent, SessionIdentity, TrustedPeer,
+    PeerEvent, PeerId, PeersHandle, SHA256_BYTES, SessionEvent, SessionIdentity, TrustedPeer,
     audio, calls, camera, clipboard, commands, device, files, input, media, notifications, screen,
     sms, v2,
 };
@@ -79,11 +80,25 @@ async fn trust(peers: &PeersHandle, other: &PeersHandle, fingerprint: [u8; SHA25
         .unwrap();
 }
 
+async fn start_phone(
+    pc: &AnchorCore,
+    pc_cert: [u8; SHA256_BYTES],
+    byte: u8,
+    offers: Vec<v2::CapabilityAdvertisement>,
+) -> PeersHandle {
+    let (config, cert) = endpoint(byte, v2::DeviceKind::Phone, "io.anchor.phone", offers);
+    let phone = PeersHandle::start(config).unwrap();
+    trust(&pc.peers, &phone, cert).await;
+    trust(&phone, &pc.peers, pc_cert).await;
+    phone
+}
+
 /// A PC, and a phone that is only the SDK: like the Android app, it opens every capability
 /// itself, offers none, and never answers the PC's requests.
 struct Pair {
     pc: AnchorCore,
     phone: PeersHandle,
+    pc_cert: [u8; SHA256_BYTES],
     dir: tempfile::TempDir,
 }
 
@@ -102,23 +117,35 @@ impl Pair {
             output_backend: Box::new(VirtualOutputBackend::default()),
         })
         .unwrap();
-        let (config, phone_cert) = endpoint(0xC1, v2::DeviceKind::Phone, "io.anchor.phone", offers);
-        let phone = PeersHandle::start(config).unwrap();
-        trust(&pc.peers, &phone, phone_cert).await;
-        trust(&phone, &pc.peers, pc_cert).await;
-        Self { pc, phone, dir }
+        let phone = start_phone(&pc, pc_cert, 0xC1, offers).await;
+        Self { pc, phone, pc_cert, dir }
     }
 
     async fn connect(&self) {
-        self.pc.peers.connect(self.phone.local_id()).await.unwrap();
-        while self.session().await.is_none() {
+        self.connect_to(&self.phone).await;
+    }
+
+    async fn connect_to(&self, phone: &PeersHandle) {
+        self.pc.peers.connect(phone.local_id()).await.unwrap();
+        while self.session_with(phone).await.is_none() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
+    /// Another connected phone, which never opens anything.
+    async fn silent_phone(&self) -> PeersHandle {
+        let silent = start_phone(&self.pc, self.pc_cert, 0xC2, vec![]).await;
+        self.connect_to(&silent).await;
+        silent
+    }
+
     async fn session(&self) -> Option<anchor_sdk::Session> {
+        self.session_with(&self.phone).await
+    }
+
+    async fn session_with(&self, phone: &PeersHandle) -> Option<anchor_sdk::Session> {
         let pc = self.pc.peers.local_id();
-        self.phone.session_for(pc, LinkPreference::Fastest).await.unwrap().map(|(_, session)| session)
+        phone.session_for(pc, LinkPreference::Fastest).await.unwrap().map(|(_, session)| session)
     }
 
     /// Opens each capability once the one before is open.
@@ -163,14 +190,19 @@ enum Action {
     File,
     Messages,
     Command,
+    Key,
 }
 
 use Action::*;
-const ACTIONS: [Action; 8] = [Copy, Notify, Media, Call, Display, File, Messages, Command];
+const ACTIONS: [Action; 9] = [Copy, Notify, Media, Call, Display, File, Messages, Command, Key];
 
 impl Action {
     async fn run(self, pair: &Pair) {
-        let (pc, phone) = (&pair.pc, pair.phone.local_id());
+        self.run_on(pair, pair.phone.local_id()).await;
+    }
+
+    async fn run_on(self, pair: &Pair, phone: PeerId) {
+        let pc = &pair.pc;
         match self {
             Copy => assert!(pc.clipboard.on_local_copy("copied", &[phone]).await.unwrap()),
             Notify => pc.notifications.send_posted(phone, "App", "Title", "Body").await.unwrap(),
@@ -193,6 +225,10 @@ impl Action {
             Command => {
                 pc.commands.run_remote(phone, "1").await.unwrap();
             }
+            Key => {
+                let session = pc.peers.session_for(phone, LinkPreference::Fastest).await.unwrap();
+                pc.input.key_down(phone, session.unwrap().0, 4).await;
+            }
         }
     }
 
@@ -206,6 +242,7 @@ impl Action {
             File => files::OFFER_TYPE_URL,
             Messages => sms::CONVERSATION_LIST_REQUEST_TYPE_URL,
             Command => commands::RUN_TYPE_URL,
+            Key => input::KEY_TYPE_URL,
         }
     }
 
@@ -290,4 +327,95 @@ async fn a_failed_copy_can_be_sent_by_copying_it_again() {
     tokio::join!(opening, Copy.run(&pair), Copy.arrived(&mut events));
 
     assert!(!pair.pc.clipboard.on_local_copy("copied", &[phone]).await.unwrap(), "already sent");
+}
+
+/// The same action waits for a phone that never opens anything, and still reaches the other.
+async fn act_beside_a_silent_phone(action: Action) {
+    let pair = Arc::new(Pair::new().await);
+    pair.connect().await;
+    pair.phone_opens_everything(Duration::ZERO, Duration::ZERO).await;
+    // The PC asks for conversations by itself just after the phone opens them.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let silent = pair.silent_phone().await;
+    let (waiting, id) = (pair.clone(), silent.local_id());
+    tokio::spawn(async move { action.run_on(&waiting, id).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut events = pair.phone.subscribe();
+    tokio::join!(action.run(&pair), action.arrived(&mut events));
+}
+
+#[test]
+fn a_silent_phone_does_not_hold_up_another() {
+    let held_up = runtime().block_on(async {
+        let each = ACTIONS.map(|action| (action, tokio::spawn(act_beside_a_silent_phone(action))));
+        let mut held_up = vec![];
+        for (action, done) in each {
+            if done.await.is_err() {
+                held_up.push(action);
+            }
+        }
+        held_up
+    });
+    assert_eq!(held_up, [], "these waited for the silent phone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sending_to_several_phones_does_not_wait_for_a_silent_one() {
+    let pair = Pair::new().await;
+    pair.connect().await;
+    pair.phone_opens_everything(Duration::ZERO, Duration::ZERO).await;
+    let silent = pair.silent_phone().await;
+    let targets = [silent.local_id(), pair.phone.local_id()];
+    let theme = SyncedThemeEntry { id: "a".into(), name: "A".into(), json: "{}".into() };
+    pair.pc.themes.set_local_catalog(vec![theme], "a".into());
+
+    let arrive = async |type_url: &str| {
+        let mut events = pair.phone.subscribe();
+        let wanted = |event: &SessionEvent| {
+            matches!(event, SessionEvent::CapabilityRecord { type_url: arrived, .. } if arrived == type_url)
+        };
+        wait_for(&mut events, wanted, type_url).await;
+    };
+    let (copied, notified, themed, ..) = tokio::join!(
+        pair.pc.clipboard.on_local_copy("copied", &targets),
+        pair.pc.notifications.send_posted_to(&targets, "App", "Title", "Body"),
+        pair.pc.themes.push_catalog_to_all(),
+        arrive(clipboard::PUBLISH_TYPE_URL),
+        arrive(notifications::POSTED_TYPE_URL),
+        arrive(device::THEME_CATALOG_TYPE_URL),
+    );
+    assert_eq!((copied, notified, themed), (Ok(true), 1, 1));
+}
+
+/// The phone disconnects while the action waits for it, and the action works after reconnecting.
+async fn act_again_after_a_disconnect(action: Action) {
+    let pair = Arc::new(Pair::new().await);
+    pair.connect().await;
+    let waiting = pair.clone();
+    let waiting = tokio::spawn(async move { action.run(&waiting).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    pair.pc.peers.disconnect(pair.phone.local_id()).await.unwrap();
+    // How it ends depends on the action.
+    let _ = tokio::time::timeout(SOON, waiting).await.expect("still waiting");
+
+    while pair.session().await.is_some() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    pair.connect().await;
+    let mut events = pair.phone.subscribe();
+    let opening = pair.phone_opens_everything(Duration::ZERO, Duration::ZERO);
+    tokio::join!(opening, action.run(&pair), action.arrived(&mut events));
+}
+
+#[test]
+fn a_disconnect_while_waiting_leaves_nothing_broken() {
+    runtime().block_on(async {
+        for (action, done) in
+            ACTIONS.map(|action| (action, tokio::spawn(act_again_after_a_disconnect(action))))
+        {
+            assert!(done.await.is_ok(), "{action:?} doesn't work after reconnecting");
+        }
+    });
 }

@@ -5,6 +5,7 @@ use prost::Message as _;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::outbox::{Outbox, send_record};
 use crate::types::{IdGen, OperationId, OperationState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +74,12 @@ enum CmdMsg {
         command_id: String,
         reply: oneshot::Sender<Result<OperationId, CommandError>>,
     },
+    /// The feature is open on this connection.
+    Opened {
+        peer: PeerId,
+        generation: SessionGen,
+        channel: u64,
+    },
     PeerDisconnected {
         peer: PeerId,
         generation: SessionGen,
@@ -133,6 +140,12 @@ impl CommandsHandle {
             let ids = IdGen::new();
             let mut next_run_id: u64 = 1;
             let mut state = CommandsState::default();
+            let outbox = Outbox::new(
+                peers.clone(),
+                LinkPreference::Fastest,
+                anchor_sdk::commands::CAPABILITY_NAME,
+                anchor_sdk::commands::CAPABILITY_MAJOR,
+            );
             let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
             let mut kill_senders: HashMap<u64, oneshot::Sender<()>> = HashMap::new();
             let mut cmd_rx = cmd_rx;
@@ -209,44 +222,40 @@ impl CommandsHandle {
                         command_id,
                         reply,
                     } => {
-                        let Some((session_gen, session)) = peers
-                            .session_for(peer, LinkPreference::Fastest)
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
+                        let Ok(connection) = outbox.connection(peer).await else {
                             let _ = reply.send(Err(CommandError::PeerNotConnected));
                             continue;
                         };
+                        let generation = connection.0;
                         let id = OperationId(ids.next());
-                        if let Ok(cid) = crate::wire::ensure_capability_open(
-                            peer,
-                            session_gen,
-                            &session,
-                            anchor_sdk::commands::CAPABILITY_NAME,
-                            anchor_sdk::commands::CAPABILITY_MAJOR,
-                            &mut open_outbound,
-                        )
-                        .await
-                        {
-                            let payload = anchor_sdk::commands::CommandRun {
-                                command_id: command_id.clone(),
-                                arguments: vec![id.0.to_string()],
-                            }
-                            .encode_to_vec();
-                            let _ = session
-                                .send_record(cid, anchor_sdk::commands::RUN_TYPE_URL, payload)
-                                .await;
+                        let payload = anchor_sdk::commands::CommandRun {
+                            command_id: command_id.clone(),
+                            arguments: vec![id.0.to_string()],
                         }
+                        .encode_to_vec();
                         state.runs.push(RemoteCommandRun {
                             id,
                             peer,
-                            session_gen,
+                            session_gen: generation,
                             command_id,
                             state: OperationState::Sent,
                         });
                         let _ = state_tx.send(state.clone());
-                        let _ = reply.send(Ok(id));
+                        let self_tx = self_tx.clone();
+                        outbox.queue_on(peer, connection, move |opened| async move {
+                            if let Ok(channel) = &opened {
+                                let channel = channel.id;
+                                let _ = self_tx.send(CmdMsg::Opened { peer, generation, channel }).await;
+                            }
+                            let _ = send_record(opened, anchor_sdk::commands::RUN_TYPE_URL, || payload).await;
+                            let _ = reply.send(Ok(id));
+                        });
+                    }
+                    CmdMsg::Opened { peer, generation, channel } => {
+                        // It may have disconnected meanwhile.
+                        if outbox.connection(peer).await.is_ok_and(|(current, _)| current == generation) {
+                            open_outbound.insert((peer, generation), channel);
+                        }
                     }
                     CmdMsg::PeerDisconnected { peer, generation } => {
                         open_outbound.remove(&(peer, generation));

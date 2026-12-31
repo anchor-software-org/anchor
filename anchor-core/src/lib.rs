@@ -12,10 +12,10 @@ pub mod extensions;
 pub mod http;
 pub mod files;
 pub mod input;
+pub mod outbox;
 pub mod services;
 pub mod trust_store;
 pub mod types;
-pub(crate) mod wire;
 
 use std::path::PathBuf;
 use std::sync::Arc;

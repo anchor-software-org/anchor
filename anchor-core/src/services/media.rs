@@ -4,6 +4,8 @@ use std::time::Instant;
 use anchor_sdk::{LinkPreference, PeerEvent, PeerId, PeersHandle};
 use tokio::sync::{broadcast, watch};
 
+use crate::outbox::Outbox;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaTarget {
     Local,
@@ -82,7 +84,7 @@ impl MediaState {
 
 #[derive(Clone)]
 pub struct MediaHandle {
-    peers: PeersHandle,
+    outbox: Outbox,
     state_tx: watch::Sender<MediaState>,
     state_rx: watch::Receiver<MediaState>,
 }
@@ -147,7 +149,12 @@ impl MediaHandle {
         });
 
         Self {
-            peers,
+            outbox: Outbox::new(
+                peers,
+                LinkPreference::Fastest,
+                anchor_sdk::media::CAPABILITY_NAME,
+                anchor_sdk::media::CAPABILITY_MAJOR,
+            ),
             state_tx,
             state_rx,
         }
@@ -179,33 +186,20 @@ impl MediaHandle {
     }
 
     pub async fn publish_state(&self, peer: PeerId, track: MediaTrack) -> Result<(), String> {
-        let Some((_, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
+        self.outbox
+            .send_record(peer, anchor_sdk::media::STATE_TYPE_URL, move || {
+                let position_ms = track.effective_position_ms(Instant::now());
+                anchor_sdk::media::encode_state(anchor_sdk::media::MediaState {
+                    playing: track.playing,
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    position_ms,
+                    duration_ms: track.duration_ms,
+                    artwork_jpeg: track.artwork_jpeg,
+                })
+            })
             .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let cid = session
-            .open_capability(anchor_sdk::media::CAPABILITY_NAME, anchor_sdk::media::CAPABILITY_MAJOR)
-            .await
-            .map_err(|e| e.to_string())?;
-        let position_ms = track.effective_position_ms(Instant::now());
-        let payload = anchor_sdk::media::encode_state(anchor_sdk::media::MediaState {
-            playing: track.playing,
-            title: track.title,
-            artist: track.artist,
-            album: track.album,
-            position_ms,
-            duration_ms: track.duration_ms,
-            artwork_jpeg: track.artwork_jpeg,
-        });
-        session
-            .send_record(cid, anchor_sdk::media::STATE_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     pub async fn send_command(
@@ -213,27 +207,11 @@ impl MediaHandle {
         peer: PeerId,
         kind: anchor_sdk::v2::capabilities::media::MediaCommandKind,
     ) -> Result<(), String> {
-        let Some((_, session)) = self
-            .peers
-            .session_for(peer, LinkPreference::Fastest)
-            .await
-            .ok()
-            .flatten()
-        else {
-            return Err("peer not connected".into());
-        };
-        let cid = session
-            .open_capability(anchor_sdk::media::CAPABILITY_NAME, anchor_sdk::media::CAPABILITY_MAJOR)
-            .await
-            .map_err(|e| e.to_string())?;
         let payload = anchor_sdk::media::encode_command(anchor_sdk::media::MediaCommand {
             kind: kind as i32,
             ..Default::default()
         });
-        session
-            .send_record(cid, anchor_sdk::media::COMMAND_TYPE_URL, payload)
-            .await
-            .map_err(|e| e.to_string())
+        self.outbox.send_record(peer, anchor_sdk::media::COMMAND_TYPE_URL, || payload).await
     }
 }
 

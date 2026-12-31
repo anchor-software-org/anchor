@@ -5,6 +5,7 @@ use prost::Message as _;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::outbox::{Outbox, send_record};
 use crate::types::{IdGen, OperationId, OperationState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +90,10 @@ enum SmsCmd {
         conversation_id: i64,
         before_timestamp_unix_ms: i64,
         limit: u32,
+    },
+    RequestMessagesFailed {
+        peer: PeerId,
+        conversation_id: i64,
     },
     RequestAttachment {
         peer: PeerId,
@@ -235,9 +240,15 @@ impl SmsHandle {
             }
         });
 
-        let auto_req_tx = cmd_tx.clone();
+        let self_tx = cmd_tx.clone();
         tokio::spawn(async move {
             let ids = IdGen::new();
+            let outbox = Outbox::new(
+                peers.clone(),
+                LinkPreference::Fastest,
+                anchor_sdk::sms::CAPABILITY_NAME,
+                anchor_sdk::sms::CAPABILITY_MAJOR,
+            );
             let mut ops: HashMap<OperationId, PendingSms> = HashMap::new();
             let mut incoming_sends: Vec<(PeerId, String, String)> = Vec::new();
             let mut conversations: HashMap<PeerId, Vec<SmsThreadSummary>> = HashMap::new();
@@ -252,38 +263,22 @@ impl SmsHandle {
                         body,
                         reply,
                     } => {
-                        let Some((session_gen, session)) = peers
-                            .session_for(peer, LinkPreference::Fastest)
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
+                        let Ok(connection) = outbox.connection(peer).await else {
                             let _ = reply.send(Err(SmsError::PeerNotConnected));
                             continue;
                         };
                         let id = OperationId(ids.next());
-                        if let Ok(cid) = session
-                            .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
-                            .await
-                        {
-                            let payload = anchor_sdk::sms::encode_send(anchor_sdk::sms::SmsSend {
-                                client_message_id: id.0.to_string(),
-                                address: address.clone(),
-                                body: body.clone(),
-                            });
-                            if session
-                                .send_record(cid, anchor_sdk::sms::SEND_TYPE_URL, payload)
-                                .await
-                                .is_err()
-                            {
-                            }
-                        }
+                        let payload = anchor_sdk::sms::encode_send(anchor_sdk::sms::SmsSend {
+                            client_message_id: id.0.to_string(),
+                            address: address.clone(),
+                            body: body.clone(),
+                        });
                         ops.insert(
                             id,
                             PendingSms {
                                 id,
                                 peer,
-                                session_gen,
+                                session_gen: connection.0,
                                 thread_id,
                                 address,
                                 body,
@@ -297,29 +292,21 @@ impl SmsHandle {
                             &conversations,
                             &messages,
                         );
-                        let _ = reply.send(Ok(id));
+                        outbox.queue_on(peer, connection, move |opened| async move {
+                            let _ = send_record(opened, anchor_sdk::sms::SEND_TYPE_URL, || payload).await;
+                            let _ = reply.send(Ok(id));
+                        });
                     }
                     SmsCmd::RequestConversations { peer } => {
-                        if let Ok(Some((_, session))) =
-                            peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = session
-                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
-                                .await
-                        {
-                            let payload = anchor_sdk::sms::encode_conversation_list_request(
-                                anchor_sdk::sms::ConversationListRequest {},
-                            );
-                            if session
-                                .send_record(
-                                    cid,
-                                    anchor_sdk::sms::CONVERSATION_LIST_REQUEST_TYPE_URL,
-                                    payload,
-                                )
-                                .await
-                                .is_err()
-                            {
-                            }
-                        }
+                        let payload = anchor_sdk::sms::encode_conversation_list_request(
+                            anchor_sdk::sms::ConversationListRequest {},
+                        );
+                        let type_url = anchor_sdk::sms::CONVERSATION_LIST_REQUEST_TYPE_URL;
+                        outbox
+                            .queue(peer, move |opened| async move {
+                                let _ = send_record(opened, type_url, || payload).await;
+                            })
+                            .await;
                     }
                     SmsCmd::RequestMessages {
                         peer,
@@ -335,74 +322,53 @@ impl SmsHandle {
                             &conversations,
                             &messages,
                         );
-                        let mut sent = false;
-                        if let Ok(Some((_, session))) =
-                            peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = session
-                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
-                                .await
-                        {
-                            let payload = anchor_sdk::sms::encode_conversation_request(
-                                anchor_sdk::sms::ConversationRequest {
-                                    conversation_id,
-                                    before_timestamp_unix_ms,
-                                    limit,
-                                },
-                            );
-                            match session
-                                .send_record(
-                                    cid,
-                                    anchor_sdk::sms::CONVERSATION_REQUEST_TYPE_URL,
-                                    payload,
-                                )
-                                .await
-                            {
-                                Ok(()) => sent = true,
-                                Err(_) => {
+                        let payload = anchor_sdk::sms::encode_conversation_request(
+                            anchor_sdk::sms::ConversationRequest {
+                                conversation_id,
+                                before_timestamp_unix_ms,
+                                limit,
+                            },
+                        );
+                        let self_tx = self_tx.clone();
+                        outbox
+                            .queue(peer, move |opened| async move {
+                                let type_url = anchor_sdk::sms::CONVERSATION_REQUEST_TYPE_URL;
+                                if send_record(opened, type_url, || payload).await.is_err() {
+                                    let failed = SmsCmd::RequestMessagesFailed { peer, conversation_id };
+                                    let _ = self_tx.send(failed).await;
                                 }
-                            }
+                            })
+                            .await;
+                    }
+                    SmsCmd::RequestMessagesFailed { peer, conversation_id } => {
+                        if let Some(entry) = messages.get_mut(&(peer, conversation_id)) {
+                            entry.loading = false;
                         }
-                        if !sent {
-                            if let Some(entry) = messages.get_mut(&(peer, conversation_id)) {
-                                entry.loading = false;
-                            }
-                            publish_sms_state(
-                                &state_tx,
-                                &ops,
-                                &incoming_sends,
-                                &conversations,
-                                &messages,
-                            );
-                        }
+                        publish_sms_state(
+                            &state_tx,
+                            &ops,
+                            &incoming_sends,
+                            &conversations,
+                            &messages,
+                        );
                     }
                     SmsCmd::RequestAttachment {
                         peer,
                         part_id,
                         transfer_id,
                     } => {
-                        if let Ok(Some((_, session))) =
-                            peers.session_for(peer, LinkPreference::Fastest).await
-                            && let Ok(cid) = session
-                                .open_capability(anchor_sdk::sms::CAPABILITY_NAME, anchor_sdk::sms::CAPABILITY_MAJOR)
-                                .await
-                        {
-                            let payload = anchor_sdk::sms::encode_attachment_request(
-                                anchor_sdk::sms::AttachmentRequest {
-                                    part_id,
-                                    transfer_id,
-                                },
-                            );
-                            if session
-                                .send_record(
-                                    cid,
-                                    anchor_sdk::sms::ATTACHMENT_REQUEST_TYPE_URL,
-                                    payload,
-                                )
-                                .await
-                                .is_err()
-                            {
-                            }
-                        }
+                        let payload = anchor_sdk::sms::encode_attachment_request(
+                            anchor_sdk::sms::AttachmentRequest {
+                                part_id,
+                                transfer_id,
+                            },
+                        );
+                        outbox
+                            .queue(peer, move |opened| async move {
+                                let type_url = anchor_sdk::sms::ATTACHMENT_REQUEST_TYPE_URL;
+                                let _ = send_record(opened, type_url, || payload).await;
+                            })
+                            .await;
                     }
                     SmsCmd::Ack {
                         id,
@@ -468,7 +434,7 @@ impl SmsHandle {
                         {
                             // Auto-request conversation list shortly after open so
                             // threads populate immediately when a phone connects.
-                            let tx = auto_req_tx.clone();
+                            let tx = self_tx.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                                 let _ = tx.send(SmsCmd::RequestConversations { peer }).await;
