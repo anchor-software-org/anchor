@@ -182,8 +182,11 @@ bundle_lib() {
         cp -L "$lib_path" "$2/$(basename "$lib_path")"
     fi
 }
-for lib_pattern in '^libx264\.so' '^libxkbcommon-x11\.so\.' '^libxcb-xkb\.so\.'; do
-    bundle_lib "$lib_pattern" "$APPDIR/usr/lib"
+bundle_lib '^libx264\.so' "$APPDIR/usr/lib"
+# These share internal data, so mixing ours with the host's crashes. AppRun uses all or none of them.
+mkdir -p "$APPDIR/usr/lib/xkb-fallback"
+for lib_pattern in '^libxkbcommon\.so\.' '^libxkbcommon-x11\.so\.' '^libxcb-xkb\.so\.'; do
+    bundle_lib "$lib_pattern" "$APPDIR/usr/lib/xkb-fallback"
 done
 mkdir -p "$APPDIR/usr/lib/libva-fallback"
 for lib_pattern in '^libva\.so\.' '^libva-drm\.so\.'; do
@@ -235,6 +238,9 @@ SQFS="$VERIFY_DIR/squashfs-root"
 for required in "$SQFS/AppRun" "$SQFS/usr/bin/anchor" \
     "$SQFS/usr/lib/libva-fallback/libva.so.2" \
     "$SQFS/usr/lib/libva-fallback/libva-drm.so.2" \
+    "$SQFS/usr/lib/xkb-fallback/libxkbcommon.so.0" \
+    "$SQFS/usr/lib/xkb-fallback/libxkbcommon-x11.so.0" \
+    "$SQFS/usr/lib/xkb-fallback/libxcb-xkb.so.1" \
     "$SQFS/usr/share/applications/anchor.desktop" \
     "$SQFS/usr/share/icons/hicolor/256x256/apps/anchor.png"; do
     if [ ! -e "$required" ]; then
@@ -243,7 +249,7 @@ for required in "$SQFS/AppRun" "$SQFS/usr/bin/anchor" \
     fi
 done
 
-if LD_LIBRARY_PATH="$SQFS/usr/lib" ldd "$SQFS/usr/bin/anchor" | grep "not found"; then
+if LD_LIBRARY_PATH="$SQFS/usr/lib:$SQFS/usr/lib/xkb-fallback" ldd "$SQFS/usr/bin/anchor" | grep "not found"; then
     echo "AppImage verification failed: anchor has unresolved libraries" >&2
     exit 1
 fi
