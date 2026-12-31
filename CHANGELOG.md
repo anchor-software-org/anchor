@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## 2.4.0 — 2026-12-31
 
-Changing the stream quality, typing accents and better scrolling need this version on
-the PC too.
+Works with 2.0 to 2.3 devices. Changing the stream quality, typing accents and better
+scrolling need this version on the PC too.
+
+**Steam Deck**
+
+- [Anchor for Steam Deck](https://github.com/anchor-software-org/anchor-gamemode) is in beta. It needs
+  this version on the phone.
+
+**Command line**
+
+- `anchor` can change and create themes, and start and stop streams.
 
 **Viewing the PC on the phone**
 
@@ -17,6 +26,12 @@ the PC too.
 
 **Fixed**
 
+- The phone and PC show the same number when pairing. Before, the phone's number was wrong.
+- Cancelling pairing on the phone also removes the request on the PC.
+- What you do right after connecting is no longer lost or delayed.
+- Sharing an album from the phone sends every file in it.
+- PC notifications show up on the phone again after a stream ends.
+- The AppImage no longer crashes when it opens on some X11 desktops, such as the Steam Deck's Desktop Mode.
 - Sending many files to the phone at once no longer loses some of them. If a file can't
   be received, the phone tells you.
 - The PC receives files larger than 256 MB, up to 5 GiB. The limit can be changed in Settings.
@@ -43,6 +58,7 @@ the PC too.
 
 **Faster and lighter on the phone**
 
+- What you copy on the PC reaches the phone at once, instead of after a short wait.
 - Anchor does far less work while connected. It waits for the PC instead of
   checking for news all the time.
 - The phone reconnects in about half a second after Anchor restarts on the PC,

@@ -1,0 +1,9 @@
+Works with 2.0 to 2.3 desktops.
+
+• Pairing shows the same number as the PC.
+• The fullscreen stream has buttons for keyboard, mouse, quality, sound and rotation.
+• Two-finger scrolling, and typing with the phone's own keyboard.
+• Files up to 5 GiB, and every file of an album.
+• Notifications from the PC show up again after a stream.
+• Reconnects in about half a second, and does less work while connected.
+• Works with the Anchor for Steam Deck beta.
