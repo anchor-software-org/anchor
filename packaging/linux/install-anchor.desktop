@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Install Anchor
+Comment=Download Anchor, install it and open it to pair your phone
+Exec=bash -c "mkdir -p ~/.cache && curl -fL --progress-bar -o ~/.cache/Anchor.AppImage https://github.com/anchor-software-org/anchor/releases/latest/download/Anchor-x86_64.AppImage && chmod +x ~/.cache/Anchor.AppImage && ~/.cache/Anchor.AppImage install && rm ~/.cache/Anchor.AppImage && setsid gtk-launch io.anchor.desktop.desktop || read -rp 'Something went wrong. Press Enter to close.'"
+Icon=system-software-install
+Terminal=true
