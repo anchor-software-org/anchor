@@ -4,7 +4,6 @@ import com.anchor.data.DeviceListMerger
 import com.anchor.data.DiscoveredDevice
 import com.anchor.data.TrustedDeviceEntry
 import com.anchor.data.decodeCertificateAdvertisement
-import com.anchor.data.pairingSafetyNumber
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -111,15 +110,6 @@ class DeviceListMergerTest {
         }.toMap()
 
         assertTrue(decodeCertificateAdvertisement(attrs)!!.contentEquals(certificate))
-    }
-
-    @Test
-    fun pairingSafetyNumberIsStableSixDigits() {
-        val certificate = ByteArray(128) { it.toByte() }
-        val safetyNumber = pairingSafetyNumber(certificate)
-        assertEquals(6, safetyNumber!!.length)
-        assertTrue(safetyNumber.all(Char::isDigit))
-        assertEquals(safetyNumber, pairingSafetyNumber(certificate))
     }
 
     @Test

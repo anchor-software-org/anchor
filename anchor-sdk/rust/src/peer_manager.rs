@@ -166,6 +166,8 @@ pub struct IncomingPairingInfo {
     pub display_name: String,
     pub device_kind: i32,
     pub certificate_fingerprint: [u8; SHA256_BYTES],
+    /// Show this to the user. The other device shows the same number.
+    pub number: String,
     pub transcript_hash: [u8; SHA256_BYTES],
     pub remote_addr: Option<SocketAddr>,
 }
@@ -185,6 +187,10 @@ pub enum PeerEvent {
         peer: PeerId,
     },
     PairingRequested(IncomingPairingInfo),
+    /// The device gave up before it was answered, so it can't be approved anymore.
+    PairingWithdrawn {
+        pairing_id: u64,
+    },
     SessionEvent {
         peer: PeerId,
         generation: SessionGen,
@@ -771,6 +777,7 @@ enum ActorCmd {
         session: PairingSession,
         remote_addr: SocketAddr,
     },
+    PairingClosed(u64),
     SessionDisconnected {
         peer: PeerId,
         generation: SessionGen,
@@ -1218,9 +1225,16 @@ async fn run_actor(
                     display_name: hello.display_name,
                     device_kind: hello.device_kind,
                     certificate_fingerprint: peer_fp,
+                    number: pairing::number(&peer_fp, &local.cert_fp),
                     transcript_hash: hello.transcript_hash,
                     remote_addr: Some(remote_addr),
                 };
+                let closed = session.closed();
+                let actor_tx = self_tx.clone();
+                tokio::spawn(async move {
+                    closed.await;
+                    let _ = actor_tx.send(ActorCmd::PairingClosed(pairing_id)).await;
+                });
                 pending_pairings.insert(
                     pairing_id,
                     PendingInboundPairing {
@@ -1229,6 +1243,11 @@ async fn run_actor(
                     },
                 );
                 let _ = events_tx.send(PeerEvent::PairingRequested(info));
+            }
+            ActorCmd::PairingClosed(pairing_id) => {
+                if pending_pairings.remove(&pairing_id).is_some() {
+                    let _ = events_tx.send(PeerEvent::PairingWithdrawn { pairing_id });
+                }
             }
             ActorCmd::RespondToPairing {
                 pairing_id,

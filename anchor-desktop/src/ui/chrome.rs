@@ -898,14 +898,19 @@ impl AnchorApp {
                     div()
                         .text_size(px(13.0))
                         .text_color(theme::splash())
-                        .child(format!(
-                            "Pairing request from {} ({:02x}{:02x}:{:02x}{:02x}…)",
-                            req.display_name,
-                            req.certificate_fingerprint[0],
-                            req.certificate_fingerprint[1],
-                            req.certificate_fingerprint[2],
-                            req.certificate_fingerprint[3],
-                        )),
+                        .child(format!("{} wants to pair", req.display_name))
+                        .child(
+                            div()
+                                .font_family("IBM Plex Mono")
+                                .text_size(px(22.0))
+                                .child(req.number),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme::rock())
+                                .child("Approve only if the device shows this same number."),
+                        ),
                 )
                 .child(
                     div()

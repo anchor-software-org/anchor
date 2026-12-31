@@ -78,6 +78,19 @@ object AnchorProtocol {
         return ProtocolValidation.Valid
     }
 
+    /**
+     * The number both devices show while pairing, so the user can see that each has the other's certificate.
+     * Every SDK must work it out the same way.
+     */
+    fun pairingNumber(askingFingerprint: ByteArray, askedFingerprint: ByteArray): String {
+        require(askingFingerprint.size == SHA256_BYTES && askedFingerprint.size == SHA256_BYTES) {
+            "certificate fingerprint must be 32 bytes"
+        }
+        val digest = sha256("anchor/pairing-number/v1".toByteArray(Charsets.UTF_8) + askingFingerprint + askedFingerprint)
+        val start = java.nio.ByteBuffer.wrap(digest).int.toLong() and 0xffffffffL
+        return "%06d".format(java.util.Locale.ROOT, start % 1_000_000)
+    }
+
     /** Binds a nearby invitation to the local client certificate pin. */
     fun pairingTranscriptHash(invitation: PairingInvitation, localCertificateFingerprint: ByteArray): ByteArray {
         require(localCertificateFingerprint.size == SHA256_BYTES) { "certificate fingerprint must be 32 bytes" }

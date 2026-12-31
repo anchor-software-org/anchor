@@ -724,8 +724,11 @@ Java_org_anchor_sdk_MsQuicTransport_nativeCreate(
         // Direct-address enrollment is deliberately the sole exception to
         // certificate pinning. The Kotlin pairing API exposes no capability
         // or normal-session surface on this connection; a desktop approval
-        // returns the pin used by every subsequent connection.
-        credentials.Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION;
+        // returns the pin used by every subsequent connection. The certificate
+        // is reported, as the pairing number is made from it.
+        credentials.Flags |= QUIC_CREDENTIAL_FLAG_NO_CERTIFICATE_VALIDATION |
+            QUIC_CREDENTIAL_FLAG_INDICATE_CERTIFICATE_RECEIVED |
+            QUIC_CREDENTIAL_FLAG_USE_PORTABLE_CERTIFICATES;
     } else {
         credentials.Flags |= QUIC_CREDENTIAL_FLAG_USE_TLS_BUILTIN_CERTIFICATE_VALIDATION |
             QUIC_CREDENTIAL_FLAG_SET_CA_CERTIFICATE_FILE;
@@ -1079,6 +1082,24 @@ Java_org_anchor_sdk_MsQuicTransport_nativeSendStream(
         free(send);
         anchor_throw_unsupported(env, "MsQuic stream send failed");
     }
+}
+
+/* The certificate the peer proved it has the key for, or NULL before it has. */
+JNIEXPORT jbyteArray JNICALL
+Java_org_anchor_sdk_MsQuicTransport_nativePeerCertificate(JNIEnv *env, jobject instance, jlong handle) {
+    (void)instance;
+    anchor_connection_t *anchor = (anchor_connection_t *)(uintptr_t)handle;
+    jbyteArray certificate = NULL;
+    pthread_mutex_lock(&anchor->lock);
+    if (anchor->peer_cert_der != NULL) {
+        certificate = (*env)->NewByteArray(env, (jsize)anchor->peer_cert_der_len);
+        if (certificate != NULL) {
+            (*env)->SetByteArrayRegion(env, certificate, 0, (jsize)anchor->peer_cert_der_len,
+                (const jbyte *)anchor->peer_cert_der);
+        }
+    }
+    pthread_mutex_unlock(&anchor->lock);
+    return certificate;
 }
 
 /*

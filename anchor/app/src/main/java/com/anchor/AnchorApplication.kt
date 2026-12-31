@@ -346,7 +346,7 @@ class AnchorApplication : Application() {
                         _connectionState.value = ConnectionState(
                             status = ConnectionStatus.DISCONNECTED,
                             host = host, port = port,
-                            error = error ?: reason
+                            error = error ?: reason.takeIf { it != "user_disconnect" }
                         )
                         releaseWifiLock()
                         AnchorConnectionService.stop(this)

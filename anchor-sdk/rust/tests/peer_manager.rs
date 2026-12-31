@@ -3,7 +3,7 @@ use std::time::Duration;
 use anchor_sdk::{
     EndpointConfig, EndpointIdentity, LinkKind, NODE_ID_BYTES, PeerConnectionState, PeerEndpoint,
     PeerError, PeerEvent, PeerId, PeersHandle, SHA256_BYTES, SessionIdentity, TrustState,
-    TrustedPeer, clipboard, files, screen, v2,
+    TrustedPeer, clipboard, files, pairing, screen, v2,
 };
 use rcgen::generate_simple_self_signed;
 
@@ -325,6 +325,7 @@ async fn direct_ipv4_pairing_works_without_discovery() {
         vec![clipboard::advertisement()],
     );
 
+    let expected_number = pairing::number(&laptop.fp, &phone.fp);
     let mut phone_events = phone.handle.subscribe();
     let phone_handle = phone.handle.clone();
     let approve_task = tokio::spawn(async move {
@@ -332,6 +333,7 @@ async fn direct_ipv4_pairing_works_without_discovery() {
             if let Ok(PeerEvent::PairingRequested(req)) = phone_events.recv().await {
                 assert_eq!(req.peer_id, PeerId([0x55; NODE_ID_BYTES]));
                 assert_eq!(req.display_name, "Laptop");
+                assert_eq!(req.number, expected_number);
                 phone_handle
                     .respond_to_pairing(req.pairing_id, true)
                     .await
@@ -403,6 +405,38 @@ async fn direct_ipv4_pairing_rejection_keeps_both_peers_untrusted() {
     assert!(phone.handle.trusted_peers().await.unwrap().is_empty());
 
     laptop.handle.shutdown().await;
+    phone.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_other_device_gave_up_cannot_be_approved() {
+    let laptop = TestNode::start(0x77, "Laptop", v2::DeviceKind::Desktop, vec![]);
+    let phone = TestNode::start(0x78, "Phone", v2::DeviceKind::Phone, vec![]);
+    let mut events = phone.handle.subscribe();
+    let asking = laptop.handle.clone();
+    let addr = phone.handle.local_addr();
+    tokio::spawn(async move { asking.pair_address(addr).await });
+
+    let mut requested = None;
+    let withdrawn = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                PeerEvent::PairingRequested(request) => {
+                    requested = Some(request.pairing_id);
+                    laptop.handle.shutdown().await;
+                }
+                PeerEvent::PairingWithdrawn { pairing_id } => return pairing_id,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the request should be withdrawn");
+    assert_eq!(Some(withdrawn), requested);
+
+    let answer = phone.handle.respond_to_pairing(withdrawn, true).await;
+    assert!(matches!(answer, Err(PeerError::UnknownPairingRequest(_))));
+    assert!(phone.handle.trusted_peers().await.unwrap().is_empty());
     phone.handle.shutdown().await;
 }
 
