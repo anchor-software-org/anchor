@@ -3,7 +3,7 @@ plugins {
     alias(libs.plugins.kotlin.android)
 }
 
-version = "2.3.0"
+version = "2.4.0"
 
 android {
     namespace = "org.anchor.sdk"

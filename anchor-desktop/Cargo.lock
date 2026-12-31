@@ -159,7 +159,7 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "anchor"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anchor-core",
  "anchor-pipewire",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-core"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "anchor-sdk",
  "bytes",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "anchor-sdk"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "bytes",
  "if-addrs 0.13.4",

@@ -55,8 +55,8 @@ android {
         applicationId = "com.anchor.software"
         minSdk = 30
         targetSdk = 36
-        versionCode = 230
-        versionName = "2.3.0"
+        versionCode = 240
+        versionName = "2.4.0"
 
         // Keep packaged ABIs aligned with the native MsQuic transport built by
         // scripts/build-android-native.sh. Some AndroidX dependencies publish

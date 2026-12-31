@@ -77,4 +77,7 @@ if ! LINKED_LIBS="$(ldd "$APPDIR/usr/bin/anchor" 2>/dev/null)" \
     || [[ "$LINKED_LIBS" =~ libva(-drm)?\.so\.2\ =\>\ not\ found ]]; then
     export LD_LIBRARY_PATH="$APPDIR/usr/lib/libva-fallback:$LD_LIBRARY_PATH"
 fi
+if [[ "$LINKED_LIBS" =~ lib(xkbcommon|xkbcommon-x11|xcb-xkb)\.so\.[0-9]+\ =\>\ not\ found ]]; then
+    export LD_LIBRARY_PATH="$APPDIR/usr/lib/xkb-fallback:$LD_LIBRARY_PATH"
+fi
 exec "$APPDIR/usr/bin/anchor" "$@"
