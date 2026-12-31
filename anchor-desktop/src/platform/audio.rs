@@ -17,7 +17,10 @@ use std::{
     time::Duration,
 };
 
-use anchor_core::{AnchorCore, AudioCodecChoice, AudioState, open_peer_capability};
+use anchor_core::{
+    AnchorCore, AudioCodecChoice, AudioState,
+    outbox::{Channel, Outbox, OutboxError, send_record},
+};
 use anchor_pipewire::{AudioConfig, AudioSampleFormat, PipeWireAudioCapture, PipeWireAudioSink};
 use anchor_sdk::{
     LinkPreference, PeerEvent, PeerId, Session, SessionEvent, audio, v2,
@@ -26,7 +29,7 @@ use anchor_sdk::{
     },
 };
 use ffmpeg_next as ffmpeg;
-use tokio::{runtime::Handle as TokioHandle, sync::broadcast, task::JoinHandle};
+use tokio::{runtime::Handle as TokioHandle, sync::{broadcast, mpsc, watch}, task::JoinHandle};
 
 const SAMPLE_RATE_HZ: u32 = 48_000;
 const FRAME_DURATION_MS: u32 = 20;
@@ -46,6 +49,11 @@ struct ActiveDesktopSend {
     task: JoinHandle<()>,
 }
 
+struct DesktopStarted {
+    start: u64,
+    result: Result<ActiveDesktopSend, String>,
+}
+
 /// Spawn the bidirectional audio bridge and control dispatcher.
 pub fn spawn(core: AnchorCore, rt: TokioHandle) {
     let _ = ffmpeg::init();
@@ -53,27 +61,64 @@ pub fn spawn(core: AnchorCore, rt: TokioHandle) {
 }
 
 async fn run_audio_bridge(core: AnchorCore) {
+    let outbox = Outbox::new(
+        core.peers.clone(),
+        LinkPreference::QuicOnly,
+        audio::CAPABILITY_NAME,
+        audio::CAPABILITY_MAJOR,
+    );
     let mut events = core.peers.subscribe();
     let mut audio_watch = core.audio.watch();
     let mut last_state = audio_watch.borrow().clone();
 
-    let mut audio_caps: HashMap<PeerId, u64> = HashMap::new();
     let mut mic_flows: HashMap<PeerId, ActiveMicFlow> = HashMap::new();
     let mut mic_sink: Option<Arc<PipeWireAudioSink>> = None;
     let mut desktop_send: Option<ActiveDesktopSend> = None;
+    // The phone may take a while to be ready, and other devices need this loop meanwhile.
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel::<DesktopStarted>();
+    // The start we're waiting for. The result of any other is no longer wanted.
+    let mut desktop_starting: Option<(u64, PeerId)> = None;
+    let mut desktop_starts = 0;
 
     loop {
         tokio::select! {
+            Some(DesktopStarted { start, result }) = started_rx.recv() => {
+                let wanted = desktop_starting.is_some_and(|(current, _)| current == start);
+                if wanted {
+                    desktop_starting = None;
+                }
+                match result {
+                    Ok(active) if wanted => {
+                        desktop_send = Some(active);
+                        core.audio.set_desktop_status("Streaming");
+                    }
+                    Ok(active) => {
+                        // A stop message now would end the stream that replaces this one.
+                        let replaced = desktop_starting.is_some_and(|(_, peer)| peer == active.peer)
+                            || desktop_send.as_ref().is_some_and(|newer| newer.peer == active.peer);
+                        stop_desktop_sender(&core, active, !replaced).await;
+                    }
+                    Err(err) if wanted => {
+                        core.system.push_log(format!("audio: desktop capture failed: {err}"));
+                        core.audio.set_desktop_status(format!("Error: {err}"));
+                        core.audio.set_desktop_target_peer(None);
+                    }
+                    Err(_) => {}
+                }
+            }
             ev = events.recv() => {
                 match ev {
                     Ok(PeerEvent::Disconnected { peer, .. }) => {
-                        audio_caps.remove(&peer);
                         if let Some(flow) = mic_flows.remove(&peer) {
                             flow.task.abort();
                         }
                         if core.audio.state().mic_source_peer == Some(peer) {
                             core.audio.set_mic_source_peer(None);
                             mic_sink = None;
+                        }
+                        if desktop_starting.is_some_and(|(_, starting)| starting == peer) {
+                            desktop_starting = None;
+                            core.audio.set_desktop_target_peer(None);
                         }
                         if let Some(active) = desktop_send.take() {
                             if active.peer == peer {
@@ -87,38 +132,12 @@ async fn run_audio_bridge(core: AnchorCore) {
                     }
                     Ok(PeerEvent::SessionEvent { peer, event, .. }) => {
                         match event {
-                            SessionEvent::CapabilityOpenRequested {
-                                capability_session_id,
-                                capability_name,
-                                capability_major,
-                                ..
-                            } if capability_name == audio::CAPABILITY_NAME
-                                && capability_major == audio::CAPABILITY_MAJOR =>
-                            {
-                                audio_caps.insert(peer, capability_session_id);
-                            }
-                            SessionEvent::CapabilityOpened {
-                                capability_session_id,
-                                ..
-                            } => {
-                                // Tracked on open_peer_capability return as well.
-                                audio_caps.entry(peer).or_insert(capability_session_id);
-                            }
-                            SessionEvent::CapabilityClosed {
-                                capability_session_id,
-                                ..
-                            } => {
-                                if audio_caps.get(&peer) == Some(&capability_session_id) {
-                                    audio_caps.remove(&peer);
-                                }
-                            }
                             SessionEvent::DatagramFlowOpenRequested {
                                 capability_session_id,
                                 flow_id,
                                 payload_type_url,
                                 ..
                             } if payload_type_url == audio::FRAME_TYPE_URL => {
-                                audio_caps.insert(peer, capability_session_id);
                                 if let Some(prev) = mic_flows.remove(&peer) {
                                     prev.task.abort();
                                 }
@@ -154,11 +173,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                                     }
                                 }
                             }
-                            SessionEvent::CapabilityRecord {
-                                capability_session_id,
-                                type_url,
-                                payload,
-                            } => {
+                            SessionEvent::CapabilityRecord { type_url, payload, .. } => {
                                 if type_url == audio::STATUS_TYPE_URL
                                     && let Ok(status) = audio::decode_status(&payload)
                                 {
@@ -178,7 +193,6 @@ async fn run_audio_bridge(core: AnchorCore) {
                                 } else if type_url == audio::START_TYPE_URL
                                     && let Ok(start) = audio::decode_start(&payload)
                                 {
-                                    audio_caps.insert(peer, capability_session_id);
                                     if start.direction == audio::AudioDirection::DesktopToPhone as i32 {
                                         core.audio.set_desktop_codec(AudioCodecChoice::from_proto(start.codec));
                                         core.audio.set_desktop_target_peer(Some(peer));
@@ -219,8 +233,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                 if last_state.mic_source_peer != next.mic_source_peer {
                     if let Some(old_peer) = last_state.mic_source_peer {
                         send_audio_control(
-                            &core,
-                            &mut audio_caps,
+                            &outbox,
                             old_peer,
                             audio::AudioControl {
                                 kind: v2::capabilities::audio::audio_control::Kind::Stop as i32,
@@ -240,8 +253,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                         } else if !mic_flows.contains_key(&new_peer) {
                             core.audio.set_mic_status("Starting…");
                             send_audio_control(
-                                &core,
-                                &mut audio_caps,
+                                &outbox,
                                 new_peer,
                                 audio::AudioControl {
                                     kind: v2::capabilities::audio::audio_control::Kind::Start as i32,
@@ -263,8 +275,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                 } else if let Some(peer) = next.mic_source_peer {
                     if last_state.mic_muted != next.mic_muted {
                         send_audio_control(
-                            &core,
-                            &mut audio_caps,
+                            &outbox,
                             peer,
                             audio::AudioControl {
                                 kind: v2::capabilities::audio::audio_control::Kind::SetMute as i32,
@@ -277,8 +288,7 @@ async fn run_audio_bridge(core: AnchorCore) {
                     }
                     if last_state.mic_aec_enabled != next.mic_aec_enabled {
                         send_audio_control(
-                            &core,
-                            &mut audio_caps,
+                            &outbox,
                             peer,
                             audio::AudioControl {
                                 kind: v2::capabilities::audio::audio_control::Kind::SetAec as i32,
@@ -296,22 +306,23 @@ async fn run_audio_bridge(core: AnchorCore) {
                     || (next.desktop_target_peer.is_some()
                         && last_state.desktop_codec != next.desktop_codec);
                 if desktop_restart {
+                    desktop_starting = None;
                     if let Some(active) = desktop_send.take() {
-                        stop_desktop_sender(&core, active).await;
+                        stop_desktop_sender(&core, active, true).await;
                     }
                     if let Some(target_peer) = next.desktop_target_peer {
                         core.audio.set_desktop_status("Starting…");
-                        match start_desktop_sender(&core, &mut audio_caps, target_peer, &next).await {
-                            Ok(active) => {
-                                desktop_send = Some(active);
-                                core.audio.set_desktop_status("Streaming");
-                            }
-                            Err(err) => {
-                                core.system.push_log(format!("audio: desktop capture failed: {err}"));
-                                core.audio.set_desktop_status(format!("Error: {err}"));
-                                core.audio.set_desktop_target_peer(None);
-                            }
-                        }
+                        desktop_starts += 1;
+                        let start = desktop_starts;
+                        desktop_starting = Some((start, target_peer));
+                        let (started_tx, audio_watch, state) =
+                            (started_tx.clone(), core.audio.watch(), next.clone());
+                        outbox
+                            .queue(target_peer, move |opened| async move {
+                                let result = start_desktop_sender(opened, target_peer, &state, audio_watch).await;
+                                let _ = started_tx.send(DesktopStarted { start, result });
+                            })
+                            .await;
                     }
                 }
 
@@ -357,64 +368,19 @@ fn ensure_mic_sink(
     }
 }
 
-async fn ensure_audio_capability(
-    core: &AnchorCore,
-    audio_caps: &mut HashMap<PeerId, u64>,
-    peer: PeerId,
-) -> Result<(Session, u64), String> {
-    if let Some(&cap_id) = audio_caps.get(&peer)
-        && let Ok(Some((_, session))) = core.peers.session_for(peer, LinkPreference::QuicOnly).await
-    {
-        return Ok((session, cap_id));
-    }
-    let endpoint_id = if let Ok(Some((_, session))) =
-        core.peers.session_for(peer, LinkPreference::QuicOnly).await
-    {
-        session
-            .peer()
-            .find_capability(None, audio::CAPABILITY_NAME, audio::CAPABILITY_MAJOR)
-            .map(|(ep, _)| ep.to_string())
-            .unwrap_or_else(|| audio::ENDPOINT_ID.to_string())
-    } else {
-        audio::ENDPOINT_ID.to_string()
-    };
-    let (session, cap_id) = open_peer_capability(
-        &core.peers,
-        peer,
-        &endpoint_id,
-        audio::CAPABILITY_NAME,
-        audio::CAPABILITY_MAJOR,
-    )
-    .await
-    .map_err(|e| format!("open audio capability: {e}"))?;
-    audio_caps.insert(peer, cap_id);
-    Ok((session, cap_id))
-}
-
-async fn send_audio_control(
-    core: &AnchorCore,
-    audio_caps: &mut HashMap<PeerId, u64>,
-    peer: PeerId,
-    control: audio::AudioControl,
-) {
-    match ensure_audio_capability(core, audio_caps, peer).await {
-        Ok((session, cap_id)) => {
-            let payload = audio::encode_control(control);
-            if let Err(err) = session
-                .send_record(cap_id, audio::CONTROL_TYPE_URL, payload)
-                .await
-            {
-                log::warn!("[audio] failed to send AudioControl: {err}");
+async fn send_audio_control(outbox: &Outbox, peer: PeerId, control: audio::AudioControl) {
+    outbox
+        .queue(peer, move |opened| async move {
+            let payload = || audio::encode_control(control);
+            if let Err(err) = send_record(opened, audio::CONTROL_TYPE_URL, payload).await {
+                log::warn!(
+                    "[audio] failed to send AudioControl to {:02x}{:02x}…: {err}",
+                    peer.0[0],
+                    peer.0[1]
+                );
             }
-        }
-        Err(err) => {
-            log::warn!(
-                "[audio] cannot reach peer {:02x}{:02x}…: {err}",
-                peer.0[0],
-                peer.0[1]
-            );
-        }
-    }
+        })
+        .await;
 }
 
 async fn run_mic_datagram_receiver(
@@ -491,12 +457,13 @@ async fn run_mic_datagram_receiver(
 }
 
 async fn start_desktop_sender(
-    core: &AnchorCore,
-    audio_caps: &mut HashMap<PeerId, u64>,
+    opened: Result<Channel, OutboxError>,
     peer: PeerId,
     state: &AudioState,
+    audio_watch: watch::Receiver<AudioState>,
 ) -> Result<ActiveDesktopSend, String> {
-    let (session, cap_id) = ensure_audio_capability(core, audio_caps, peer).await?;
+    let Channel { session, id: cap_id } =
+        opened.map_err(|e| format!("open audio capability: {e}"))?;
     let (_req, flow_id) = session
         .request_datagram_flow_open(cap_id, audio::FRAME_TYPE_URL)
         .await
@@ -531,7 +498,6 @@ async fn start_desktop_sender(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
-    let audio_watch = core.audio.watch();
     let send_session = session.clone();
 
     let task = tokio::task::spawn_blocking(move || {
@@ -605,7 +571,7 @@ async fn start_desktop_sender(
     })
 }
 
-async fn stop_desktop_sender(core: &AnchorCore, active: ActiveDesktopSend) {
+async fn stop_desktop_sender(core: &AnchorCore, active: ActiveDesktopSend, send_stop: bool) {
     active.stop.store(true, Ordering::Release);
     active.task.abort();
     if let Ok(Some((_, session))) = core
@@ -613,12 +579,14 @@ async fn stop_desktop_sender(core: &AnchorCore, active: ActiveDesktopSend) {
         .session_for(active.peer, LinkPreference::QuicOnly)
         .await
     {
-        let stop_payload = audio::encode_stop(audio::AudioStop {
-            direction: audio::AudioDirection::DesktopToPhone as i32,
-        });
-        let _ = session
-            .send_record(active.cap_session_id, audio::STOP_TYPE_URL, stop_payload)
-            .await;
+        if send_stop {
+            let stop_payload = audio::encode_stop(audio::AudioStop {
+                direction: audio::AudioDirection::DesktopToPhone as i32,
+            });
+            let _ = session
+                .send_record(active.cap_session_id, audio::STOP_TYPE_URL, stop_payload)
+                .await;
+        }
         let _ = session.close_datagram_flow(active.flow_id).await;
     }
 }

@@ -10,6 +10,8 @@ use anchor_sdk::{
 use prost::Message as _;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::outbox::{Outbox, send_record};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InputState {
     pub held_keys_by_peer: HashMap<PeerId, Vec<u32>>,
@@ -93,6 +95,7 @@ impl InputHandle {
         let (state_tx, state_rx) = watch::channel(InputState::default());
         let (events_tx, _) = broadcast::channel(512);
 
+        peers.answer_capability(input::CAPABILITY_NAME, input::CAPABILITY_MAJOR);
         let mut peer_events = peers.subscribe();
         let ev_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -230,9 +233,10 @@ async fn run_input_actor(
     state_tx: watch::Sender<InputState>,
     events_tx: broadcast::Sender<RemoteInputEvent>,
 ) {
+    let outbox =
+        Outbox::new(peers, LinkPreference::Fastest, input::CAPABILITY_NAME, input::CAPABILITY_MAJOR);
     let mut held: HashMap<PeerId, PeerHeld> = HashMap::new();
     let mut pressed_here: HashMap<PeerId, PressedHere> = HashMap::new();
-    let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
     let mut total_auto_releases = 0u64;
 
     let publish = |held: &HashMap<PeerId, PeerHeld>,
@@ -273,14 +277,14 @@ async fn run_input_actor(
                 });
                 entry.generation = generation;
                 entry.keys.insert(keycode);
-                send_input_key(&peers, peer, generation, keycode, true, &mut open_outbound).await;
+                send_input_key(&outbox, peer, generation, keycode, true).await;
                 publish(&held, total_auto_releases, &state_tx);
             }
             Cmd::KeyUp { peer, keycode } => {
                 if let Some(entry) = held.get_mut(&peer) {
                     entry.keys.remove(&keycode);
                     let generation = entry.generation;
-                    send_input_key(&peers, peer, generation, keycode, false, &mut open_outbound)
+                    send_input_key(&outbox, peer, generation, keycode, false)
                         .await;
                     publish(&held, total_auto_releases, &state_tx);
                 }
@@ -298,12 +302,11 @@ async fn run_input_actor(
                 entry.generation = generation;
                 entry.buttons.insert(button);
                 send_input_button(
-                    &peers,
+                    &outbox,
                     peer,
                     generation,
                     button as i32,
                     true,
-                    &mut open_outbound,
                 )
                 .await;
                 publish(&held, total_auto_releases, &state_tx);
@@ -313,19 +316,17 @@ async fn run_input_actor(
                     entry.buttons.remove(&button);
                     let generation = entry.generation;
                     send_input_button(
-                        &peers,
+                        &outbox,
                         peer,
                         generation,
                         button as i32,
                         false,
-                        &mut open_outbound,
                     )
                     .await;
                     publish(&held, total_auto_releases, &state_tx);
                 }
             }
             Cmd::PeerDisconnected { peer, generation } => {
-                open_outbound.remove(&(peer, generation));
                 if pressed_here
                     .get(&peer)
                     .is_some_and(|p| p.generation <= generation)
@@ -357,30 +358,6 @@ async fn run_input_actor(
                 generation,
                 event,
             } => match event {
-                SessionEvent::CapabilityOpenRequested {
-                    request_id,
-                    capability_session_id,
-                    endpoint_id,
-                    capability_name,
-                    capability_major,
-                } if capability_name == input::CAPABILITY_NAME
-                    && capability_major == input::CAPABILITY_MAJOR =>
-                {
-                    if let Ok(Some((cur_gen, session))) =
-                        peers.session_for(peer, LinkPreference::Fastest).await
-                        && cur_gen == generation
-                    {
-                        let _ = session
-                            .accept_capability_open(
-                                request_id,
-                                capability_session_id,
-                                &endpoint_id,
-                                &capability_name,
-                                capability_major,
-                            )
-                            .await;
-                    }
-                }
                 SessionEvent::CapabilityRecord {
                     type_url, payload, ..
                 } if type_url == input::KEY_TYPE_URL => {
@@ -464,55 +441,39 @@ async fn run_input_actor(
 }
 
 async fn send_input_key(
-    peers: &PeersHandle,
+    outbox: &Outbox,
     peer: PeerId,
     generation: SessionGen,
     hid_usage: u32,
     pressed: bool,
-    cache: &mut HashMap<(PeerId, SessionGen), u64>,
 ) {
-    if let Ok(Some((cur_gen, session))) = peers.session_for(peer, LinkPreference::Fastest).await
-        && cur_gen == generation
-        && let Ok(cid) = crate::wire::ensure_capability_open(
-            peers,
-            peer,
-            generation,
-            &session,
-            input::CAPABILITY_NAME,
-            input::CAPABILITY_MAJOR,
-            cache,
-        )
-        .await
-    {
-        let payload = v2::capabilities::input::InputKey { hid_usage, pressed }.encode_to_vec();
-        let _ = session.send_record(cid, input::KEY_TYPE_URL, payload).await;
-    }
+    let payload = v2::capabilities::input::InputKey { hid_usage, pressed }.encode_to_vec();
+    send_input(outbox, peer, generation, input::KEY_TYPE_URL, payload).await;
 }
 
 async fn send_input_button(
-    peers: &PeersHandle,
+    outbox: &Outbox,
     peer: PeerId,
     generation: SessionGen,
     button: i32,
     pressed: bool,
-    cache: &mut HashMap<(PeerId, SessionGen), u64>,
 ) {
-    if let Ok(Some((cur_gen, session))) = peers.session_for(peer, LinkPreference::Fastest).await
-        && cur_gen == generation
-        && let Ok(cid) = crate::wire::ensure_capability_open(
-            peers,
-            peer,
-            generation,
-            &session,
-            input::CAPABILITY_NAME,
-            input::CAPABILITY_MAJOR,
-            cache,
-        )
-        .await
+    let payload = v2::capabilities::input::InputPointerButton { button, pressed }.encode_to_vec();
+    send_input(outbox, peer, generation, input::POINTER_BUTTON_TYPE_URL, payload).await;
+}
+
+async fn send_input(
+    outbox: &Outbox,
+    peer: PeerId,
+    generation: SessionGen,
+    type_url: &'static str,
+    payload: Vec<u8>,
+) {
+    if let Ok(connection) = outbox.connection(peer).await
+        && connection.0 == generation
     {
-        let payload = v2::capabilities::input::InputPointerButton { button, pressed }.encode_to_vec();
-        let _ = session
-            .send_record(cid, input::POINTER_BUTTON_TYPE_URL, payload)
-            .await;
+        outbox.queue_on(peer, connection, move |opened| async move {
+            let _ = send_record(opened, type_url, || payload).await;
+        });
     }
 }

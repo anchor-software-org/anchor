@@ -5,6 +5,7 @@ import com.anchor.core.AnchorMessage
 import com.anchor.core.AnchorTarget
 import com.anchor.core.MessageBroker
 import com.anchor.core.Plugin
+import com.anchor.core.SessionEngine
 import com.anchor.data.TrustedStore
 import com.anchor.data.DeviceListEntry
 import com.anchor.data.WiredProbe
@@ -21,6 +22,7 @@ import android.view.WindowManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -38,7 +40,10 @@ import org.anchor.sdk.NotificationsProtocol
 import org.anchor.sdk.InputProtocol
 import org.anchor.sdk.CallsProtocol
 import org.anchor.sdk.MediaProtocol
-import org.anchor.sdk.AdditionalProtocols
+import org.anchor.sdk.CommandsProtocol
+import org.anchor.sdk.FilesProtocol
+import org.anchor.sdk.SmsProtocol
+import org.anchor.sdk.UiProtocol
 import org.anchor.sdk.ScreenProtocol
 import org.anchor.sdk.AudioProtocol
 import org.anchor.sdk.CameraProtocol
@@ -103,6 +108,7 @@ class NetworkPlugin(
         private set
 
     private var sdkSessionJob: Job? = null
+    @Volatile private var engine: SessionEngine? = null
     private var sdkEventJob: Job? = null
     private var sdkLatencyJob: Job? = null
     private var listenerJob: Job? = null
@@ -180,7 +186,7 @@ class NetworkPlugin(
         }
     }
 
-    private fun handleInboundConnection(accepted: AcceptedQuicConnection) {
+    internal fun handleInboundConnection(accepted: AcceptedQuicConnection) {
         val desktopId = trustedStore.deviceIdForCertificate(accepted.peerCertificateDer)
         if (desktopId == null) {
             Log.w(TAG, "Rejecting inbound QUIC connection from untrusted peer")
@@ -582,7 +588,7 @@ class NetworkPlugin(
             )))
             return
         }
-        sdkSessionJob?.cancel()
+        endSetup()
         val generation = sdkSessionGeneration.incrementAndGet()
         val identity = try {
             SdkIdentityStore(context).ensure()
@@ -647,7 +653,7 @@ class NetworkPlugin(
         }
     }
 
-    /** Attaches all SDK capabilities and routers to a connected or accepted session. */
+    /** Reads a connected session and opens everything the desktop offers, all at once. */
     private suspend fun attachSdkSession(
         session: AnchorSession,
         desktopId: String,
@@ -662,145 +668,85 @@ class NetworkPlugin(
         Log.i(TAG, "QUIC SDK session connected to $desktopId")
         Log.i(TAG, "SDK peer endpoint catalog: ${session.peer.endpoints.joinToString { endpoint -> endpoint.capabilitiesList.joinToString { it.name } }}")
 
-        suspend fun tryOpenCapability(endpointId: String, name: String, major: Int): AnchorCapability? {
-            if (!session.peer.advertises(endpointId, name, major)) {
-                Log.i(TAG, "Peer did not advertise $name@$major on $endpointId; skipping")
-                return null
-            }
-            return runCatching {
-                session.openCapability(endpointId, name, major)
-            }.onFailure { error ->
-                Log.w(TAG, "Failed to open $name@$major: ${error.message}")
-            }.getOrNull()
-        }
-
-        val clipboardCapability = tryOpenCapability(
-            ClipboardProtocol.ENDPOINT_ID,
-            ClipboardProtocol.CAPABILITY_NAME,
-            ClipboardProtocol.CAPABILITY_MAJOR,
-        )
-        val openedDeviceCapability = tryOpenCapability(
-            DeviceProtocol.ENDPOINT_ID,
-            DeviceProtocol.CAPABILITY_NAME,
-            DeviceProtocol.CAPABILITY_MAJOR,
-        )
-        if (openedDeviceCapability != null) {
-            val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
-            val batteryPercent = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
-                .coerceIn(0, 100)
-            val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            val batteryStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-            val charging = batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
-                batteryStatus == BatteryManager.BATTERY_STATUS_FULL
-            // ACCESS_NETWORK_STATE is optional for the SDK device-state
-            // capability. A missing grant must not abort the whole session;
-            // report an unknown/false Wi-Fi bit and keep other capabilities
-            // usable.
-            val wifi = runCatching {
-                (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
-                    .activeNetwork?.let { network ->
-                        context.getSystemService(Context.CONNECTIVITY_SERVICE)
-                            .let { it as android.net.ConnectivityManager }
-                            .getNetworkCapabilities(network)
-                            ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
-                    } ?: false
-            }.getOrElse { error ->
-                Log.d(TAG, "SDK device Wi-Fi state unavailable: ${error.message}")
-                false
-            }
-            val (displayWidth, displayHeight) = nativeDisplaySize()
-            val displayDpi = context.resources.displayMetrics.densityDpi
-            openedDeviceCapability.sendRecord(
-                DeviceProtocol.STATE_TYPE_URL,
-                DeviceProtocol.encodeState(
-                    batteryPercent,
-                    charging,
-                    wifi,
-                    deviceName,
-                    displayWidth,
-                    displayHeight,
-                    displayDpi,
-                ),
-            )
-            deviceCapability = openedDeviceCapability
-            Log.i(TAG, "SDK device state sent ($batteryPercent%, charging=$charging)")
-        }
-        // Publish connected only once the live device-state capability is
-        // installed (when advertised), so the application's immediate battery
-        // refresh uses the same typed channel as later broadcasts.
-        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-            """{"type":"connection_status","status":"connected","host":"$host","port":5027,"device_id":"$desktopId","dialed":$dialed,"usb":$usb}"""
-        )))
-        tryOpenCapability(
-            NotificationsProtocol.ENDPOINT_ID,
-            NotificationsProtocol.CAPABILITY_NAME,
-            NotificationsProtocol.CAPABILITY_MAJOR,
-        )?.let { notificationsCapability ->
-            onSdkNotificationsReady(session, notificationsCapability)
-            Log.i(TAG, "SDK notifications capability attached (session=${notificationsCapability.sessionId})")
-        }
-        tryOpenCapability(
-            InputProtocol.ENDPOINT_ID,
-            InputProtocol.CAPABILITY_NAME,
-            InputProtocol.CAPABILITY_MAJOR,
-        )?.let { inputCapability ->
-            onSdkInputReady(session, inputCapability)
-            Log.i(TAG, "SDK input capability attached (session=${inputCapability.sessionId})")
-        }
-        tryOpenCapability(
-            MediaProtocol.ENDPOINT_ID,
-            MediaProtocol.CAPABILITY_NAME,
-            MediaProtocol.CAPABILITY_MAJOR,
-        )?.let { mediaCapability ->
-            onSdkMediaReady(session, mediaCapability)
-            Log.i(TAG, "SDK media capability attached (session=${mediaCapability.sessionId})")
-        }
-        tryOpenCapability(
-            CallsProtocol.ENDPOINT_ID,
-            CallsProtocol.CAPABILITY_NAME,
-            CallsProtocol.CAPABILITY_MAJOR,
-        )?.let { callsCapability ->
-            onSdkCallsReady(session, callsCapability)
-            Log.i(TAG, "SDK calls capability attached (session=${callsCapability.sessionId})")
-        }
-        // Open ALL capabilities sequentially before starting any background
-        // stream/datagram readers (e.g. VideoPlugin / CameraPlugin) so no
-        // concurrent reader can steal a CapabilityOpened response.
-        val openedCaps = linkedMapOf<String, AnchorCapability>()
-        listOf(
-            "org.anchor.screen" to AdditionalProtocols.screen,
-            "org.anchor.camera" to AdditionalProtocols.camera,
-            "org.anchor.audio" to AudioProtocol.advertisement(),
-            "org.anchor.files" to AdditionalProtocols.files,
-            "org.anchor.sms" to AdditionalProtocols.sms,
-            "org.anchor.commands" to AdditionalProtocols.commands,
-            "org.anchor.ui" to org.anchor.sdk.UiProtocol.advertisement(),
-        ).forEach { (name, _) ->
-            val cap = tryOpenCapability("io.anchor.desktop", name, 1) ?: return@forEach
-            openedCaps[name] = cap
-            Log.i(TAG, "SDK $name capability attached (session=${cap.sessionId})")
-        }
-        openedCaps.forEach { (name, cap) ->
-            runCatching {
-                if (name == ScreenProtocol.CAPABILITY_NAME) onSdkScreenReady(session, cap)
-                if (name == CameraProtocol.CAPABILITY_NAME) onSdkCameraReady(session, cap)
-                if (name == AudioProtocol.CAPABILITY_NAME) onSdkAudioReady(session, cap)
-                if (name == "org.anchor.sms") onSdkSmsReady(cap)
-                if (name == "org.anchor.commands") onSdkCommandsReady(cap)
-                if (name == "org.anchor.ui") onSdkExtensionsReady(cap)
-                if (name == "org.anchor.files") onSdkFilesReady(cap)
-            }.onFailure { error ->
-                Log.w(TAG, "SDK $name attachment failed: ${error.message}")
-            }
-        }
-        if (clipboardCapability != null) {
-            onSdkClipboardReady(session, clipboardCapability, nodeId)
-            Log.i(TAG, "SDK clipboard session connected to $desktopId")
-        }
         activeDesktopId = desktopId
         connectedAtMs = SystemClock.elapsedRealtime()
-        startSdkEventRouter(session)
+        // Reading first, as the desktop may use a capability as soon as it is open.
+        val engine = startEngine(session)
         startSdkLatencyProbe(session)
+
+        coroutineScope {
+            launch {
+                val device = engine.open(DeviceProtocol.CAPABILITY_NAME)
+                device?.let { runCatching { sendFirstDeviceState(it) } }
+                // Only now, so that the app's battery refresh on connecting has a capability to use.
+                engine.unlessEnded {
+                    deviceCapability = device
+                    broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
+                        """{"type":"connection_status","status":"connected","host":"$host","port":5027,"device_id":"$desktopId","dialed":$dialed,"usb":$usb}"""
+                    )))
+                }
+            }
+            launch { engine.open(ClipboardProtocol.CAPABILITY_NAME) { onSdkClipboardReady(session, it, nodeId) } }
+            launch { engine.open(NotificationsProtocol.CAPABILITY_NAME) { onSdkNotificationsReady(session, it) } }
+            launch { engine.open(InputProtocol.CAPABILITY_NAME) { onSdkInputReady(session, it) } }
+            launch { engine.open(MediaProtocol.CAPABILITY_NAME) { onSdkMediaReady(session, it) } }
+            launch { engine.open(CallsProtocol.CAPABILITY_NAME) { onSdkCallsReady(session, it) } }
+            launch { engine.open(ScreenProtocol.CAPABILITY_NAME) { onSdkScreenReady(session, it) } }
+            launch { engine.open(CameraProtocol.CAPABILITY_NAME) { onSdkCameraReady(session, it) } }
+            launch { engine.open(AudioProtocol.CAPABILITY_NAME) { onSdkAudioReady(session, it) } }
+            launch { engine.open(FilesProtocol.CAPABILITY_NAME) { onSdkFilesReady(it) } }
+            launch { engine.open(SmsProtocol.CAPABILITY_NAME) { onSdkSmsReady(it) } }
+            launch { engine.open(CommandsProtocol.CAPABILITY_NAME) { onSdkCommandsReady(it) } }
+            launch { engine.open(UiProtocol.CAPABILITY_NAME) { onSdkExtensionsReady(it) } }
+        }
+    }
+
+    private fun endSetup() {
+        engine?.end()
+        engine = null
+        sdkSessionJob?.cancel()
+        sdkSessionJob = null
+    }
+
+    private suspend fun sendFirstDeviceState(capability: AnchorCapability) {
+        val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+        val batteryPercent = batteryManager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            .coerceIn(0, 100)
+        val batteryIntent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val batteryStatus = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = batteryStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+            batteryStatus == BatteryManager.BATTERY_STATUS_FULL
+        // ACCESS_NETWORK_STATE is optional for the SDK device-state
+        // capability. A missing grant must not abort the whole session;
+        // report an unknown/false Wi-Fi bit and keep other capabilities
+        // usable.
+        val wifi = runCatching {
+            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .activeNetwork?.let { network ->
+                    context.getSystemService(Context.CONNECTIVITY_SERVICE)
+                        .let { it as android.net.ConnectivityManager }
+                        .getNetworkCapabilities(network)
+                        ?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                } ?: false
+        }.getOrElse { error ->
+            Log.d(TAG, "SDK device Wi-Fi state unavailable: ${error.message}")
+            false
+        }
+        val (displayWidth, displayHeight) = nativeDisplaySize()
+        val displayDpi = context.resources.displayMetrics.densityDpi
+        capability.sendRecord(
+            DeviceProtocol.STATE_TYPE_URL,
+            DeviceProtocol.encodeState(
+                batteryPercent,
+                charging,
+                wifi,
+                deviceName,
+                displayWidth,
+                displayHeight,
+                displayDpi,
+            ),
+        )
+        Log.i(TAG, "SDK device state sent ($batteryPercent%, charging=$charging)")
     }
 
     /**
@@ -810,8 +756,7 @@ class NetworkPlugin(
      */
     private fun finishSdkSession(generation: Long, error: String? = null) {
         if (sdkSessionGeneration.get() != generation) return
-        sdkSessionJob?.cancel()
-        sdkSessionJob = null
+        endSetup()
         isVideoTransportReady = false
         deviceCapability = null
         stopSdkLatencyProbe()
@@ -868,8 +813,7 @@ class NetworkPlugin(
 
     private fun closeSession() {
         sdkSessionGeneration.incrementAndGet()
-        sdkSessionJob?.cancel()
-        sdkSessionJob = null
+        endSetup()
         sdkEventJob?.cancel()
         sdkEventJob = null
         stopSdkLatencyProbe()
@@ -926,54 +870,26 @@ class NetworkPlugin(
         return true
     }
 
-    /**
-     * There is exactly one reader for the SDK control stream. Capability
-     * operations may still wait for their own acknowledgements; AnchorSession
-     * serializes those reads and preserves unrelated events for this router.
-     */
-    private fun startSdkEventRouter(session: AnchorSession) {
+    private fun startEngine(session: AnchorSession): SessionEngine {
         val generation = sdkSessionGeneration.get()
+        val started = SessionEngine(
+            session,
+            CoroutineScope(processScope.coroutineContext + Dispatchers.IO),
+            onEvent = { event ->
+                onSdkRecord(event)
+                if (event is AnchorSessionEvent.CapabilityRecord) routeSdkRecord(event)
+            },
+            onStream = onSdkStreamAccepted,
+            onPong = ::reportLatency,
+            log = { Log.i(TAG, it) },
+        )
+        engine = started
         sdkEventJob?.cancel()
         sdkEventJob = processScope.launch(Dispatchers.IO) {
-            val streamJob = launch {
-                while (isActive) {
-                    val accepted = runCatching { session.acceptStream() }.getOrNull() ?: break
-                    onSdkStreamAccepted(accepted)
-                }
-            }
-            try {
-                while (isActive) {
-                    when (val event = session.nextEvent()) {
-                        is AnchorSessionEvent.CapabilityRecord -> {
-                            Log.i(TAG, "SDK record received: ${event.typeUrl}")
-                            onSdkRecord(event)
-                            routeSdkRecord(event)
-                        }
-                        is AnchorSessionEvent.DatagramFlowOpenRequested -> {
-                            if (event.payloadTypeUrl == AudioProtocol.FRAME_TYPE_URL) {
-                                onSdkRecord(event)
-                            } else {
-                                Log.w(TAG, "Ignoring a datagram flow for ${event.payloadTypeUrl}")
-                            }
-                        }
-                        is AnchorSessionEvent.DatagramFlowClosed -> onSdkRecord(event)
-                        is AnchorSessionEvent.SessionClosed -> {
-                            Log.i(TAG, "SDK peer closed the session (reason=${event.reasonValue})")
-                            finishSdkSession(generation)
-                            break
-                        }
-                        is AnchorSessionEvent.Ping -> session.sendPong(event.nonce)
-                        is AnchorSessionEvent.Pong -> reportLatency(event.nonce)
-                        else -> Log.d(TAG, "Ignoring $event")
-                    }
-                }
-            } catch (error: Exception) {
-                Log.w(TAG, "SDK event router ended: ${error.message}")
-                if (isActive) finishSdkSession(generation, error.localizedMessage)
-            } finally {
-                streamJob.cancel()
-            }
+            val error = started.read()
+            if (isActive) finishSdkSession(generation, error)
         }
+        return started
     }
 
     @Suppress("DEPRECATION")
@@ -1157,8 +1073,7 @@ class NetworkPlugin(
 
     override fun stop() {
         sdkSessionGeneration.incrementAndGet()
-        sdkSessionJob?.cancel()
-        sdkSessionJob = null
+        endSetup()
         sdkEventJob?.cancel()
         sdkEventJob = null
         stopSdkLatencyProbe()

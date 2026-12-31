@@ -11,6 +11,7 @@ use std::{
         Arc, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 fn process_incarnation() -> u64 {
@@ -51,7 +52,7 @@ use rustc_hash::FxHashMap;
 use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::{
     CONTROL_MAGIC, LinkKind, MAX_CONTROL_RECORD_BYTES, MAX_STREAM_HEADER_BYTES, NODE_ID_BYTES,
@@ -163,6 +164,10 @@ pub enum SessionError {
     UnexpectedRecord(&'static str),
     #[error("peer does not advertise capability {name}@{major}")]
     CapabilityUnavailable { name: String, major: u32 },
+    #[error("peer refused to open {name}@{major}")]
+    CapabilityRefused { name: String, major: u32 },
+    #[error("timed out opening {name}@{major}")]
+    CapabilityTimedOut { name: String, major: u32 },
     #[error("capability session {0} is not open")]
     CapabilityNotOpen(u64),
     #[error("payload type URL {type_url} is not allowed on capability session {session_id}")]
@@ -411,9 +416,57 @@ pub struct AcceptedStream {
     pub stream: ReliableStream,
 }
 
-#[derive(Clone, Debug)]
+type CapabilityKey = (String, u32);
+
 struct OpenCapability {
+    key: CapabilityKey,
     allowed_type_urls: Vec<String>,
+}
+
+const CAPABILITY_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long after connecting a peer may still open a capability that it doesn't advertise.
+/// The Android app advertises none and opens them all itself.
+const PEER_OPENS_WITHIN: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Asked { request_id: u64 },
+    Open(u64),
+    Refused,
+}
+
+/// Held by the caller whose request is out. Once it stops waiting, another may ask.
+struct Asking<'a> {
+    session: &'a Session,
+    key: CapabilityKey,
+    request_id: u64,
+}
+
+impl<'a> Asking<'a> {
+    /// Returns nothing if someone else asked or opened it meanwhile.
+    fn start(session: &'a Session, key: &CapabilityKey) -> Option<Self> {
+        let request_id = session.alloc_request_id();
+        let started = session.channels.send_if_modified(|channels| {
+            let free = matches!(channels.get(key), None | Some(Channel::Refused));
+            if free {
+                channels.insert(key.clone(), Channel::Asked { request_id });
+            }
+            free
+        });
+        started.then(|| Self { session, key: key.clone(), request_id })
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.session.channels.send_if_modified(|channels| {
+            let waiting = matches!(channels.get(&self.key), Some(Channel::Asked { request_id }) if *request_id == self.request_id);
+            if waiting {
+                channels.remove(&self.key);
+            }
+            waiting
+        });
+    }
 }
 
 struct BufferedControlSend {
@@ -568,6 +621,8 @@ pub struct Session {
     next_capability_id: Arc<AtomicU64>,
     next_flow_id: Arc<AtomicU64>,
     open_capabilities: Arc<RwLock<FxHashMap<u64, OpenCapability>>>,
+    channels: Arc<watch::Sender<FxHashMap<CapabilityKey, Channel>>>,
+    connected_at: tokio::time::Instant,
     datagram_demux: Arc<DatagramDemux>,
     max_datagram_backlog_bytes: usize,
 }
@@ -677,6 +732,8 @@ impl Session {
             next_capability_id: Arc::new(AtomicU64::new(first_id)),
             next_flow_id: Arc::new(AtomicU64::new(first_id)),
             open_capabilities: Arc::new(RwLock::new(FxHashMap::default())),
+            channels: Arc::new(watch::Sender::new(FxHashMap::default())),
+            connected_at: tokio::time::Instant::now(),
             datagram_demux: Arc::new(DatagramDemux::new()),
             max_datagram_backlog_bytes: DEFAULT_MAX_DATAGRAM_BACKLOG_BYTES,
         }
@@ -734,6 +791,67 @@ impl Session {
         send.write_record(&envelope).await
     }
 
+    /// The session ID to use for a capability, whichever side opened it.
+    ///
+    /// Asks the peer to open it if nobody has yet, and returns as soon as either side's
+    /// request is answered. If the peer doesn't advertise it, waits for the peer to open it
+    /// while the connection is new, and fails at once after that. Also fails if the peer
+    /// refuses, doesn't answer in time or disconnects. Calling it again after that, or after
+    /// cancelling, asks again.
+    /// Needs [`Self::next_event`] to be read meanwhile, as [`crate::PeersHandle`] does.
+    pub async fn open_capability(&self, name: &str, major: u32) -> Result<u64, SessionError> {
+        let advertised = self.peer.find_capability(None, name, major).is_some();
+        let deadline = if advertised {
+            tokio::time::Instant::now() + CAPABILITY_OPEN_TIMEOUT
+        } else {
+            self.connected_at + PEER_OPENS_WITHIN
+        };
+        let opened = self.wait_for_channel((name.to_string(), major));
+        tokio::time::timeout_at(deadline, opened).await.unwrap_or_else(|_| {
+            let name = name.to_string();
+            Err(if advertised {
+                SessionError::CapabilityTimedOut { name, major }
+            } else {
+                SessionError::CapabilityUnavailable { name, major }
+            })
+        })
+    }
+
+    async fn wait_for_channel(&self, key: CapabilityKey) -> Result<u64, SessionError> {
+        let mut channels = self.channels.subscribe();
+        let mut asking = None;
+        let mut may_ask_after_refusal = true;
+        loop {
+            let channel = channels.borrow_and_update().get(&key).copied();
+            match channel {
+                Some(Channel::Open(id)) => return Ok(id),
+                Some(Channel::Refused) if !may_ask_after_refusal => {
+                    return Err(SessionError::CapabilityRefused { name: key.0, major: key.1 });
+                }
+                Some(Channel::Asked { .. }) => {}
+                None | Some(Channel::Refused) => {
+                    if let Some((endpoint_id, capability)) =
+                        self.peer.find_capability(None, &key.0, key.1)
+                        && let Some(asked) = Asking::start(self, &key)
+                    {
+                        let request_id = asked.request_id;
+                        asking = Some(asked);
+                        let id = self.alloc_capability_id();
+                        self.send_capability_open(request_id, id, endpoint_id, capability).await?;
+                    }
+                }
+            }
+            may_ask_after_refusal = false;
+            tokio::select! {
+                _ = channels.changed() => {}
+                closed = self.connection.closed() => {
+                    drop(asking);
+                    return Err(closed.into());
+                }
+            }
+        }
+    }
+
     /// Request opening a capability advertised by the peer.
     /// Returns `(request_id, capability_session_id)`. Wait for
     /// `SessionEvent::CapabilityOpened` before sending records or streams.
@@ -750,15 +868,25 @@ impl Session {
                 name: capability_name.to_string(),
                 major: capability_major,
             })?;
-        let allowed_type_urls = cap.record_type_urls.clone();
-        let request_id = self.alloc_request_id();
-        let capability_session_id = self.alloc_capability_id();
+        let (request_id, id) = (self.alloc_request_id(), self.alloc_capability_id());
+        self.send_capability_open(request_id, id, endpoint_id, cap).await?;
+        Ok((request_id, id))
+    }
 
+    async fn send_capability_open(
+        &self,
+        request_id: u64,
+        capability_session_id: u64,
+        endpoint_id: &str,
+        capability: &v2::CapabilityAdvertisement,
+    ) -> Result<(), SessionError> {
         self.open_capabilities.write().unwrap().insert(
             capability_session_id,
-            OpenCapability { allowed_type_urls },
+            OpenCapability {
+                key: (capability.name.clone(), capability.major),
+                allowed_type_urls: capability.record_type_urls.clone(),
+            },
         );
-
         self.send_control(v2::ControlEnvelope {
             request_id,
             response_to: 0,
@@ -766,14 +894,43 @@ impl Session {
                 v2::CapabilityOpen {
                     capability_session_id,
                     endpoint_id: endpoint_id.to_string(),
-                    capability_name: capability_name.to_string(),
-                    capability_major,
+                    capability_name: capability.name.clone(),
+                    capability_major: capability.major,
                 },
             )),
         })
-        .await?;
+        .await
+    }
 
-        Ok((request_id, capability_session_id))
+    /// Keeps the first channel that opens, so both directions use the same one.
+    fn channel_opened(&self, id: u64) {
+        let key = self.open_capabilities.read().unwrap().get(&id).map(|cap| cap.key.clone());
+        let Some(key) = key else { return };
+        self.channels.send_if_modified(|channels| {
+            let first = !matches!(channels.get(&key), Some(Channel::Open(_)));
+            if first {
+                channels.insert(key, Channel::Open(id));
+            }
+            first
+        });
+    }
+
+    fn channel_closed(&self, id: u64) {
+        self.open_capabilities.write().unwrap().remove(&id);
+        self.channels.send_if_modified(|channels| {
+            let before = channels.len();
+            channels.retain(|_, channel| !matches!(channel, Channel::Open(open) if *open == id));
+            channels.len() != before
+        });
+    }
+
+    fn channel_refused(&self, request: u64) {
+        self.channels.send_if_modified(|channels| {
+            let asked = channels
+                .values_mut()
+                .find(|c| matches!(c, Channel::Asked { request_id } if *request_id == request));
+            asked.map(|channel| *channel = Channel::Refused).is_some()
+        });
     }
 
     /// Approve an incoming `CapabilityOpenRequested` event and register its
@@ -805,7 +962,10 @@ impl Session {
 
         self.open_capabilities.write().unwrap().insert(
             capability_session_id,
-            OpenCapability { allowed_type_urls },
+            OpenCapability {
+                key: (capability_name.to_string(), capability_major),
+                allowed_type_urls,
+            },
         );
 
         self.send_control(v2::ControlEnvelope {
@@ -817,7 +977,9 @@ impl Session {
                 },
             )),
         })
-        .await
+        .await?;
+        self.channel_opened(capability_session_id);
+        Ok(())
     }
 
     /// Reject an incoming `CapabilityOpenRequested` with a protocol error code.
@@ -845,10 +1007,7 @@ impl Session {
         capability_session_id: u64,
         reason: v2::ErrorCode,
     ) -> Result<(), SessionError> {
-        self.open_capabilities
-            .write()
-            .unwrap()
-            .remove(&capability_session_id);
+        self.channel_closed(capability_session_id);
         self.send_control(v2::ControlEnvelope {
             request_id: 0,
             response_to: 0,
@@ -1128,16 +1287,14 @@ impl Session {
                 })
             }
             Some(v2::control_envelope::Body::CapabilityOpened(opened)) => {
+                self.channel_opened(opened.capability_session_id);
                 Ok(SessionEvent::CapabilityOpened {
                     response_to: env.response_to,
                     capability_session_id: opened.capability_session_id,
                 })
             }
             Some(v2::control_envelope::Body::CapabilityClose(close)) => {
-                self.open_capabilities
-                    .write()
-                    .unwrap()
-                    .remove(&close.capability_session_id);
+                self.channel_closed(close.capability_session_id);
                 Ok(SessionEvent::CapabilityClosed {
                     capability_session_id: close.capability_session_id,
                     reason: close.reason,
@@ -1184,6 +1341,7 @@ impl Session {
                 nonce: pong.nonce,
             }),
             Some(v2::control_envelope::Body::ProtocolError(err)) => {
+                self.channel_refused(env.response_to);
                 Ok(SessionEvent::ProtocolError {
                     response_to: env.response_to,
                     code: err.code,

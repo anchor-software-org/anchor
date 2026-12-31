@@ -325,4 +325,40 @@ class LinkStateTest {
     fun neverUsesAnotherPcsCable() {
         explore(Sim(cablePc = OTHER))
     }
+
+    /** The phone stops checking then, so checking again must never have anything to do. */
+    @Test
+    fun aSettledConnectionHasNothingLeftToCheck() {
+        var settled = 0
+        for (seed in 1..20_000) {
+            val random = kotlin.random.Random(seed)
+            var link = LinkState.opened(AutoConnect.entries.random(random), stopped = random.nextBoolean())
+            repeat(random.nextInt(1, 12)) {
+                val path = listOf(WIFI, USB, null).random(random)
+                val found = listOf(
+                    DiscoveredDevice(PC, "pc", WIFI.host, 5027),
+                    DiscoveredDevice(PC, "pc", USB.host, 5027, wired = true, preferUsb = random.nextBoolean()),
+                ).filter { random.nextInt(3) == 0 }
+                val tick = LinkEvent.Tick(
+                    found, if (random.nextBoolean()) mapOf(PC to WIFI.host) else emptyMap(),
+                    idle = random.nextBoolean(), tethered = random.nextInt(3) == 0, lastDesktop = PC,
+                )
+                link = link.on(
+                    listOf(
+                        LinkEvent.Connected(PC, path), LinkEvent.Connected(PC, path), LinkEvent.Disconnected,
+                        LinkEvent.Closed, LinkEvent.UsbGone(tick.wifi), LinkEvent.UsbBack, LinkEvent.GiveUp,
+                        LinkEvent.Dialing(Dial(path ?: WIFI, PC, DialedBy.entries.random(random))),
+                        LinkEvent.SetMode(AutoConnect.entries.random(random)), LinkEvent.TakeOver, tick,
+                    ).random(random),
+                ).first.on(tick).first
+                if (link.settledAfter(tick)) {
+                    settled++
+                    for (idle in listOf(true, false)) {
+                        assertEquals("seed $seed", link to null, link.on(tick.copy(idle = idle, wifi = mapOf(PC to WIFI.host))))
+                    }
+                }
+            }
+        }
+        assertTrue("only $settled settled", settled > 1_000)
+    }
 }

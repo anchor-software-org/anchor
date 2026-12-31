@@ -11,7 +11,7 @@
 //!   service (`org.mpris.MediaPlayer2.anchor_phone_media`) via `zbus`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -23,6 +23,7 @@ use anchor_sdk::{
 use tokio::{
     runtime::Handle as TokioHandle,
     sync::{broadcast, mpsc},
+    task::JoinSet,
 };
 use super::album_art::AlbumArt;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
@@ -247,12 +248,22 @@ pub fn poll_interval_for(current: Option<&MediaTrack>) -> Duration {
 #[derive(Default)]
 struct PublishLedger {
     sent: HashMap<PeerId, SentTrack>,
+    /// One at a time per session, so nothing piles up for a slow device.
+    sending: HashSet<(PeerId, SessionGen)>,
 }
 
 struct SentTrack {
     generation: SessionGen,
     track: Option<MediaTrack>,
     at: Instant,
+}
+
+/// How sending `track` to one session went.
+struct Published {
+    session: (PeerId, SessionGen),
+    track: Option<MediaTrack>,
+    at: Instant,
+    sent: bool,
 }
 
 impl PublishLedger {
@@ -267,6 +278,7 @@ impl PublishLedger {
         sessions
             .iter()
             .copied()
+            .filter(|session| !self.sending.contains(session))
             .filter(|(peer, generation)| {
                 let sent = self.sent.get(peer).filter(|s| s.generation == *generation);
                 should_publish_track(
@@ -280,19 +292,24 @@ impl PublishLedger {
             .collect()
     }
 
-    /// Record a successful send. Failed sends stay due and are retried.
-    fn record(
-        &mut self,
-        (peer, generation): (PeerId, SessionGen),
-        track: Option<MediaTrack>,
-        at: Instant,
-    ) {
-        self.sent.insert(peer, SentTrack { generation, track, at });
+    fn start(&mut self, session: (PeerId, SessionGen)) {
+        self.sending.insert(session);
+    }
+
+    /// Failed sends become due again and are retried.
+    fn finish(&mut self, publish: &Published) {
+        self.sending.remove(&publish.session);
+        if publish.sent {
+            let (peer, generation) = publish.session;
+            let sent = SentTrack { generation, track: publish.track.clone(), at: publish.at };
+            self.sent.insert(peer, sent);
+        }
     }
 
     fn retain_connected(&mut self, sessions: &[(PeerId, SessionGen)]) {
         self.sent
             .retain(|peer, s| sessions.contains(&(*peer, s.generation)));
+        self.sending.retain(|session| sessions.contains(session));
     }
 }
 
@@ -533,11 +550,34 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
     let mut last_logged: Option<(String, bool)> = None;
     let mut next_delay = Duration::ZERO;
     let mut art = AlbumArt::default();
+    let mut publishing = JoinSet::<Published>::new();
+    // Set if we checked while some were still being sent. Says whether that was a forced sync.
+    let mut check_again = None;
 
     loop {
         let force_sync = tokio::select! {
             _ = tokio::time::sleep(next_delay) => false,
             _ = art.loaded() => false,
+            Some(Ok(done)) = publishing.join_next() => {
+                ledger.finish(&done);
+                if done.sent {
+                    let summary = done.track.as_ref().map(|t| (t.title.clone(), t.playing));
+                    if summary != last_logged
+                        && let Some(track) = &done.track
+                    {
+                        core.system.push_log(format!(
+                            "media: synced local track '{}' ({}) to peer(s)",
+                            track.title,
+                            if track.playing { "Playing" } else { "Paused" }
+                        ));
+                    }
+                    last_logged = summary;
+                }
+                match check_again.take() {
+                    Some(force) => force,
+                    None => continue,
+                }
+            }
             msg = sync_rx.recv() => {
                 if msg.is_none() {
                     break;
@@ -571,6 +611,10 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
         }
         next_delay = poll_interval_for(current.as_ref());
 
+        if !ledger.sending.is_empty() {
+            check_again = Some(force_sync || check_again == Some(true));
+        }
+
         let now = Instant::now();
         let due = ledger.due(&sessions, current.as_ref(), now, force_sync);
         if due.is_empty() {
@@ -588,26 +632,13 @@ async fn run_local_mpris_poller(core: AnchorCore, mut sync_rx: mpsc::Receiver<()
             artwork_jpeg: Vec::new(),
         });
 
-        let mut any_sent = false;
         for session in due {
-            if core.media.publish_state(session.0, wire_track.clone()).await.is_ok() {
-                ledger.record(session, current.clone(), now);
-                any_sent = true;
-            }
-        }
-
-        if any_sent {
-            let summary = current.as_ref().map(|t| (t.title.clone(), t.playing));
-            if summary != last_logged
-                && let Some(ref track) = current
-            {
-                core.system.push_log(format!(
-                    "media: synced local track '{}' ({}) to peer(s)",
-                    track.title,
-                    if track.playing { "Playing" } else { "Paused" }
-                ));
-            }
-            last_logged = summary;
+            ledger.start(session);
+            let (media, wire_track, track) = (core.media.clone(), wire_track.clone(), current.clone());
+            publishing.spawn(async move {
+                let sent = media.publish_state(session.0, wire_track).await.is_ok();
+                Published { session, track, at: now, sent }
+            });
         }
     }
 }
@@ -1188,11 +1219,18 @@ mod tests {
                         let sessions: Vec<_> = phones.iter().map(|(p, (g, _))| (*p, *g)).collect();
                         let current = snapshot(player);
                         ledger.retain_connected(&sessions);
-                        for (peer, generation) in ledger.due(&sessions, current.as_ref(), now, force) {
-                            if failing & (1 << peer.0[0]) == 0 {
+                        for session in ledger.due(&sessions, current.as_ref(), now, force) {
+                            let (peer, generation) = session;
+                            ledger.start(session);
+                            prop_assert!(
+                                !ledger.due(&sessions, current.as_ref(), now, true).contains(&session),
+                                "sent again while the first is on its way"
+                            );
+                            let sent = failing & (1 << peer.0[0]) == 0;
+                            if sent {
                                 phones.insert(peer, (generation, current.clone()));
-                                ledger.record((peer, generation), current.clone(), now);
                             }
+                            ledger.finish(&Published { session, track: current.clone(), at: now, sent });
                         }
                         for (peer, (_, shown)) in &phones {
                             if failing & (1 << peer.0[0]) != 0 {

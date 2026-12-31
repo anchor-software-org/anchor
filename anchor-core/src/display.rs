@@ -11,6 +11,7 @@ use prost::Message as _;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::outbox::{Channel, Outbox};
 use crate::types::{DisplaySessionId, IdGen, OutputId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +110,7 @@ impl DisplayState {
 pub enum DisplayError {
     #[error("peer is not connected on a QUIC link")]
     PeerNotConnected,
-    #[error("peer does not advertise screen capability")]
+    #[error("peer did not open the screen capability")]
     CapabilityUnavailable,
     #[error("output {0} does not exist")]
     UnknownOutput(String),
@@ -184,6 +185,15 @@ enum Cmd {
     },
     Start {
         peer: PeerId,
+        mode: DisplayMode,
+        scale: Option<f32>,
+        reply: oneshot::Sender<Result<DisplaySessionId, DisplayError>>,
+    },
+    /// The device can show it, so the stream can start.
+    StartOpened {
+        peer: PeerId,
+        session_gen: SessionGen,
+        channel: Channel,
         mode: DisplayMode,
         scale: Option<f32>,
         reply: oneshot::Sender<Result<DisplaySessionId, DisplayError>>,
@@ -312,6 +322,7 @@ impl DisplayHandle {
         let (stream_tx, _) = broadcast::channel(64);
 
         // Forward peer disconnect & wire events into the Display actor.
+        peers.answer_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR);
         let mut peer_events = peers.subscribe();
         let disc_tx = cmd_tx.clone();
         tokio::spawn(async move {
@@ -346,6 +357,7 @@ impl DisplayHandle {
             backend,
             initial,
             cmd_rx,
+            cmd_tx.clone(),
             state_tx,
             stream_tx.clone(),
         ));
@@ -378,7 +390,7 @@ impl DisplayHandle {
     }
 
     /// Bind an output (or newly created virtual display) exclusively to `peer`.
-    /// Uses `LinkPreference::QuicOnly` and verifies the peer advertises `org.anchor.screen`.
+    /// Uses `LinkPreference::QuicOnly`. Fails if `org.anchor.screen` can't be opened with the peer.
     pub async fn start_session(
         &self,
         peer: PeerId,
@@ -454,9 +466,16 @@ async fn run_display_actor(
     backend: Box<dyn OutputBackend>,
     mut state: DisplayState,
     mut cmd_rx: mpsc::Receiver<Cmd>,
+    self_tx: mpsc::Sender<Cmd>,
     state_tx: watch::Sender<DisplayState>,
     stream_tx: broadcast::Sender<DisplayStreamEvent>,
 ) {
+    let outbox = Outbox::new(
+        peers.clone(),
+        LinkPreference::QuicOnly,
+        screen::CAPABILITY_NAME,
+        screen::CAPABILITY_MAJOR,
+    );
     let ids = IdGen::new();
     let mut sessions: HashMap<DisplaySessionId, DisplaySession> = HashMap::new();
     let mut open_outbound: HashMap<(PeerId, SessionGen), u64> = HashMap::new();
@@ -521,25 +540,31 @@ async fn run_display_actor(
                 reply,
             } => {
                 // Screen streaming strictly requires a QUIC link.
-                let Some((session_gen, session)) = peers
-                    .session_for(peer, LinkPreference::QuicOnly)
-                    .await
-                    .ok()
-                    .flatten()
-                else {
+                let Ok(connection) = outbox.connection(peer).await else {
                     let _ = reply.send(Err(DisplayError::PeerNotConnected));
                     continue;
                 };
-                let peer_snap = peers.peer(peer);
-                let has_inbound_screen = open_outbound.contains_key(&(peer, session_gen));
-                let supports_screen = has_inbound_screen
-                    || peer_snap.is_some_and(|p| {
-                        p.has_capability(screen::CAPABILITY_NAME, screen::CAPABILITY_MAJOR)
-                    });
-                if !supports_screen {
-                    let _ = reply.send(Err(DisplayError::CapabilityUnavailable));
+                let session_gen = connection.0;
+                let self_tx = self_tx.clone();
+                outbox.queue_on(peer, connection, move |opened| async move {
+                    let _ = match opened {
+                        Ok(channel) => {
+                            let opened = Cmd::StartOpened { peer, session_gen, channel, mode, scale, reply };
+                            self_tx.send(opened).await.is_ok()
+                        }
+                        Err(_) => reply.send(Err(DisplayError::CapabilityUnavailable)).is_ok(),
+                    };
+                });
+            }
+            // Only now is an output made, so that a phone that can't show it leaves none behind.
+            Cmd::StartOpened { peer, session_gen, channel, mode, scale, reply } => {
+                let Channel { session, id: cid } = channel;
+                // It may have disconnected meanwhile.
+                if !outbox.connection(peer).await.is_ok_and(|(current, _)| current == session_gen) {
+                    let _ = reply.send(Err(DisplayError::PeerNotConnected));
                     continue;
                 }
+                open_outbound.insert((peer, session_gen), cid);
 
                 let output_id = match &mode {
                     DisplayMode::Mirror { output } => {
@@ -585,51 +610,38 @@ async fn run_display_actor(
                     }
                 };
 
-                // Open org.anchor.screen@1 over QUIC and send ScreenStart.
-                if let Ok(cid) = crate::wire::ensure_capability_open(
-                    &peers,
-                    peer,
-                    session_gen,
-                    &session,
-                    screen::CAPABILITY_NAME,
-                    screen::CAPABILITY_MAJOR,
-                    &mut open_outbound,
-                )
-                .await
-                {
-                    let start_bytes = v2::capabilities::screen::ScreenStart {
-                        max_fps: 60,
-                        target_bitrate_kbps: 20_000,
-                        output_id: output_id.0.clone(),
-                    }
-                    .encode_to_vec();
-                    let _ = session
-                        .send_record(cid, screen::START_TYPE_URL, start_bytes)
-                        .await;
-                    if let Some(flow) = flows.get(&(peer, session_gen)) {
-                        let _ = stream_tx.send(DisplayStreamEvent::Start {
-                            peer,
-                            output_name: output_id.0.clone(),
-                            session: session.clone(),
-                            cap_session_id: cid,
-                            flow_id: flow.id,
-                            frames: flow.start_stream(),
-                            quality: qualities.get(&peer).copied().unwrap_or_default(),
-                        });
-                    }
-                    // Broadcast updated output list (if virtual output added) + Streaming status
-                    // so the phone's UI immediately reflects the PC's streaming state.
-                    send_output_list_to_peer(&session, cid, &state.outputs).await;
-                    send_screen_status_to_peer(
-                        &session,
-                        cid,
-                        &state.outputs,
-                        true,
-                        &output_id.0,
-                        qualities.get(&peer).copied().unwrap_or_default(),
-                    )
-                    .await;
+                let start_bytes = v2::capabilities::screen::ScreenStart {
+                    max_fps: 60,
+                    target_bitrate_kbps: 20_000,
+                    output_id: output_id.0.clone(),
                 }
+                .encode_to_vec();
+                let _ = session
+                    .send_record(cid, screen::START_TYPE_URL, start_bytes)
+                    .await;
+                if let Some(flow) = flows.get(&(peer, session_gen)) {
+                    let _ = stream_tx.send(DisplayStreamEvent::Start {
+                        peer,
+                        output_name: output_id.0.clone(),
+                        session: session.clone(),
+                        cap_session_id: cid,
+                        flow_id: flow.id,
+                        frames: flow.start_stream(),
+                        quality: qualities.get(&peer).copied().unwrap_or_default(),
+                    });
+                }
+                // Broadcast updated output list (if virtual output added) + Streaming status
+                // so the phone's UI immediately reflects the PC's streaming state.
+                send_output_list_to_peer(&session, cid, &state.outputs).await;
+                send_screen_status_to_peer(
+                    &session,
+                    cid,
+                    &state.outputs,
+                    true,
+                    &output_id.0,
+                    qualities.get(&peer).copied().unwrap_or_default(),
+                )
+                .await;
 
                 // A peer can only display one active stream at a time: evict any prior
                 // session on this peer (and unplug its old virtual output if unused).
@@ -801,27 +813,16 @@ async fn run_display_actor(
                 event,
             } => match event {
                 SessionEvent::CapabilityOpenRequested {
-                    request_id,
                     capability_session_id,
-                    endpoint_id,
                     capability_name,
                     capability_major,
+                    ..
                 } if capability_name == screen::CAPABILITY_NAME
                     && capability_major == screen::CAPABILITY_MAJOR =>
                 {
                     if let Ok(Some((cur_gen, session))) =
                         peers.session_for(peer, LinkPreference::QuicOnly).await
                         && cur_gen == generation
-                        && session
-                            .accept_capability_open(
-                                request_id,
-                                capability_session_id,
-                                &endpoint_id,
-                                &capability_name,
-                                capability_major,
-                            )
-                            .await
-                            .is_ok()
                     {
                         open_outbound
                             .entry((peer, generation))

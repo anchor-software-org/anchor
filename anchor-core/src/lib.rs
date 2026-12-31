@@ -12,10 +12,10 @@ pub mod extensions;
 pub mod http;
 pub mod files;
 pub mod input;
+pub mod outbox;
 pub mod services;
 pub mod trust_store;
 pub mod types;
-pub(crate) mod wire;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -265,6 +265,14 @@ impl AnchorCore {
         );
         let camera = CameraHandle::new();
         let audio = AudioHandle::new();
+        peers.answer_capability(
+            anchor_sdk::camera::CAPABILITY_NAME,
+            anchor_sdk::camera::CAPABILITY_MAJOR,
+        );
+        peers.answer_capability(
+            anchor_sdk::audio::CAPABILITY_NAME,
+            anchor_sdk::audio::CAPABILITY_MAJOR,
+        );
         let notifications = NotificationsHandle::spawn(peers.clone());
         let sms = SmsHandle::spawn(peers.clone());
         let media = MediaHandle::spawn(peers.clone());
@@ -295,9 +303,7 @@ impl AnchorCore {
         providers.spawn(peers.clone(), system.clone());
 
         // Stream peer lifecycle events straight into `system.logs` so the Logs
-        // page always reflects live AnchorCore activity, and approve
-        // `org.anchor.camera@1` capability opens (`org.anchor.device@1` is
-        // accepted by `ThemesHandle`).
+        // page always reflects live AnchorCore activity.
         let mut log_events = peers.subscribe();
         let log_system = system.clone();
         let cap_peers = peers.clone();
@@ -328,40 +334,19 @@ impl AnchorCore {
                     }
                     Ok(PeerEvent::SessionEvent {
                         peer,
-                        generation,
                         event:
                             anchor_sdk::SessionEvent::CapabilityOpenRequested {
-                                request_id,
                                 capability_session_id,
-                                endpoint_id,
                                 capability_name,
                                 capability_major,
+                                ..
                             },
+                        ..
                     }) => {
                         log_system.push_log(format!(
                             "peer {:02x}{:02x}… opened {capability_name}@{capability_major} (session={capability_session_id})",
                             peer.0[0], peer.0[1]
                         ));
-                        let is_cam = capability_name == anchor_sdk::camera::CAPABILITY_NAME
-                            && capability_major == anchor_sdk::camera::CAPABILITY_MAJOR;
-                        let is_audio = capability_name == anchor_sdk::audio::CAPABILITY_NAME
-                            && capability_major == anchor_sdk::audio::CAPABILITY_MAJOR;
-                        if (is_cam || is_audio)
-                            && let Ok(Some((cur_gen, session))) = cap_peers
-                                .session_for(peer, anchor_sdk::LinkPreference::Fastest)
-                                .await
-                            && cur_gen == generation
-                        {
-                            let _ = session
-                                .accept_capability_open(
-                                    request_id,
-                                    capability_session_id,
-                                    &endpoint_id,
-                                    &capability_name,
-                                    capability_major,
-                                )
-                                .await;
-                        }
                     }
                     Ok(PeerEvent::SessionEvent {
                         peer,

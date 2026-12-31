@@ -155,6 +155,9 @@ class AnchorSession private constructor(
     private var closedReason: Int? = null
     @Volatile
     private var failedReason: String? = null
+
+    /** The peer said goodbye, so it answers nothing more. What it sent before can still be read. */
+    private var peerLeft = false
     private val capabilities = mutableMapOf<Long, CapabilityState>()
     private val finishedStreams = mutableSetOf<Long>()
     private val invalidStreams = mutableSetOf<Long>()
@@ -346,6 +349,7 @@ class AnchorSession private constructor(
         val waiter = CompletableDeferred<AnchorSessionEvent>()
         synchronized(queueLock) {
             endReason()?.let { throw AnchorSessionException(it) }
+            if (peerLeft) throw AnchorSessionException("the peer closed the session")
             pendingResponses[requestId] = waiter
         }
         return waiter
@@ -392,6 +396,10 @@ class AnchorSession private constructor(
                     eventQueueAccounting.enqueue()
                     wake(ReaderKey.Events)
                 }
+                if (decoded is AnchorSessionEvent.SessionClosed) {
+                    peerLeft = true
+                    failPending("the peer closed the session")
+                }
             }
         }
     }
@@ -406,10 +414,15 @@ class AnchorSession private constructor(
 
     /** Wakes everyone, so they see why the session ended. */
     private fun endSession() = synchronized(queueLock) {
-        val error = AnchorSessionException(endReason() ?: "session closed")
+        failPending(endReason() ?: "session closed")
+        readers.keys.toList().forEach(::wake)
+    }
+
+    /** Must hold [queueLock]. */
+    private fun failPending(reason: String) {
+        val error = AnchorSessionException(reason)
         pendingResponses.values.forEach { it.completeExceptionally(error) }
         pendingResponses.clear()
-        readers.keys.toList().forEach(::wake)
     }
 
     /** Must hold [queueLock]. */
