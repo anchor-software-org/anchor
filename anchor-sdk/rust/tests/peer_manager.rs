@@ -409,6 +409,38 @@ async fn direct_ipv4_pairing_rejection_keeps_both_peers_untrusted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_other_device_gave_up_cannot_be_approved() {
+    let laptop = TestNode::start(0x77, "Laptop", v2::DeviceKind::Desktop, vec![]);
+    let phone = TestNode::start(0x78, "Phone", v2::DeviceKind::Phone, vec![]);
+    let mut events = phone.handle.subscribe();
+    let asking = laptop.handle.clone();
+    let addr = phone.handle.local_addr();
+    tokio::spawn(async move { asking.pair_address(addr).await });
+
+    let mut requested = None;
+    let withdrawn = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                PeerEvent::PairingRequested(request) => {
+                    requested = Some(request.pairing_id);
+                    laptop.handle.shutdown().await;
+                }
+                PeerEvent::PairingWithdrawn { pairing_id } => return pairing_id,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the request should be withdrawn");
+    assert_eq!(Some(withdrawn), requested);
+
+    let answer = phone.handle.respond_to_pairing(withdrawn, true).await;
+    assert!(matches!(answer, Err(PeerError::UnknownPairingRequest(_))));
+    assert!(phone.handle.trusted_peers().await.unwrap().is_empty());
+    phone.handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_mdns_cert_fingerprint_never_creates_duplicate_peer() {
     let desktop = TestNode::start(
         0x71,

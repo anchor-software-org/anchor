@@ -18,6 +18,7 @@ import android.os.BatteryManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -390,6 +391,8 @@ class NetworkPlugin(
                     error("This is not the desktop that was found nearby")
                 }
                 finishPairing(pairing, identity.certificateFingerprint, desktopName, host, port)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 Log.w(TAG, "SDK pairing failed: ${error.message}")
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
@@ -477,6 +480,8 @@ class NetworkPlugin(
                     ),
                     hello,
                 )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
                     """{"type":"connection_status","status":"disconnected","error":"Could not reach desktop: ${error.localizedMessage ?: "pairing failed"}"}"""
@@ -486,6 +491,8 @@ class NetworkPlugin(
             }
             try {
                 finishPairing(pairing, identity.certificateFingerprint, clean, clean, 5027)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
                     """{"type":"connection_status","status":"disconnected","error":"${error.localizedMessage ?: "Pairing failed"}"}"""

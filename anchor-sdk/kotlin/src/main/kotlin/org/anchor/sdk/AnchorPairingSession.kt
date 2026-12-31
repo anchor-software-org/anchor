@@ -48,7 +48,8 @@ class AnchorPairingSession private constructor(
         throw AnchorSessionException("pairing approval timed out")
     }
 
-    override fun close() = transport.close()
+    /** Tells the other device, so that it stops asking its user. */
+    override fun close() = transport.closeAndNotify()
 
     private fun decodeResolution(envelope: ControlEnvelope): PairingResolution = when (envelope.bodyCase) {
         ControlEnvelope.BodyCase.PAIRING_APPROVE -> {

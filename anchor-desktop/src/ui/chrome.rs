@@ -909,7 +909,7 @@ impl AnchorApp {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(theme::rock())
-                                .child("Approve only if it shows this same number."),
+                                .child("Approve only if the device shows this same number."),
                         ),
                 )
                 .child(

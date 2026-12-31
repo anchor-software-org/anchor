@@ -1361,6 +1361,14 @@ impl PairingSession {
     pub fn close(&self) {
         self.connection.close(0u32.into(), b"pairing finished");
     }
+
+    /// Finishes when either device ends the connection.
+    pub(crate) fn closed(&self) -> impl Future<Output = ()> + use<> {
+        let connection = self.connection.clone();
+        async move {
+            connection.closed().await;
+        }
+    }
 }
 
 // ── Wire helpers ────────────────────────────────────────────────────────────
