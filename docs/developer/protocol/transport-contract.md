@@ -16,6 +16,14 @@ Pairing is a separate connection phase. It exchanges `PairingHello` and an
 explicit approve or reject decision. A pairing connection cannot open
 capabilities.
 
+While they wait for that decision, both devices show the same six-digit number,
+and the user approves on both only if the numbers match. It is made from the two
+TLS certificates: take SHA-256 of `anchor/pairing-number/v1`, then the asking
+device's certificate fingerprint, then the other device's. Read the first four
+bytes as a big-endian number and keep its last six digits.
+[`pairing-numbers.txt`](../../../anchor-sdk/protocol/pairing-numbers.txt) has
+examples that every SDK is tested against.
+
 ## Control stream
 
 Each normal session has one bidirectional control stream. The first bytes are:

@@ -41,6 +41,7 @@ import com.anchor.plugin.ClipboardHistoryEntry
 import com.anchor.plugin.CommandEntry
 import com.anchor.plugin.MediaPlaybackState
 import com.anchor.plugin.NotificationPlugin
+import com.anchor.plugin.PairingPrompt
 import com.anchor.plugin.TransferDirection
 import com.anchor.plugin.TransferRecord
 import com.anchor.plugin.VideoPlugin
@@ -105,8 +106,9 @@ class LayoutTest {
         )
         app.fill("_latencyMs", 1234)
         app.fill("_desktopBattery", 100 to "Not charging")
-        app.videoPlugin.fill("_streamStatus", "error")
-        app.videoPlugin.fill("_streamError", "The desktop couldn't capture this screen. Choose another one.")
+        app.videoPlugin.handleStreamInfo(
+            """{"type":"stream_status","state":"error","error":"The desktop couldn't capture this screen. Choose another one."}""",
+        )
         app.videoPlugin.fill("_availableDisplays", listOf(
             VideoPlugin.Display(0, "Dell Inc. DELL U2723QE", 3840, 2160),
             VideoPlugin.Display(1, "Extended display for the phone", 1080, 2340),
@@ -297,6 +299,10 @@ class LayoutTest {
 
     private fun screens(vm: MainViewModel, connected: Boolean): Map<String, @Composable () -> Unit> = mapOf(
         "main" to { MainContent(vm, {}, {}) },
+        "pairing" to { PairingDialog(PairingPrompt("living-room-workstation.local", "012345"), {}, {}) },
+        "pairing, confirmed here" to {
+            PairingDialog(PairingPrompt("living-room-workstation.local", "012345", confirmed = true), {}, {})
+        },
         "drawer" to { DrawerContent(vm, Screen.Main, drawerState = rememberDrawerState(DrawerValue.Open), onNavigate = {}) },
         "sideboat" to { SideboatScreen(vm, {}, {}) },
         "settings" to { SettingsScreen(vm, protocol = "Fix the picture on small phones (#123)") },

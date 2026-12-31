@@ -20,6 +20,10 @@ interface QuicTransport : AutoCloseable {
     fun closeAndNotify() = close()
 
     fun connect(request: QuicConnectRequest)
+
+    /** The certificate the peer proved it has the key for. Null until connected. */
+    fun peerCertificateDer(): ByteArray? = null
+
     fun openBidirectionalStream(): Long
 
     /** Opens a stream for a file. Everything else is sent ahead of it. */
@@ -212,6 +216,10 @@ class MsQuicTransport : QuicTransport {
         }
     }
 
+    override fun peerCertificateDer(): ByteArray? = synchronized(nativeLock) {
+        nativePeerCertificate(requireHandle())
+    }
+
     override fun openBidirectionalStream(): Long = synchronized(nativeLock) {
         nativeOpenBidirectionalStream(requireHandle(), false)
     }
@@ -347,6 +355,7 @@ class MsQuicTransport : QuicTransport {
         pairingBootstrap: Boolean,
         interfaceIndex: Int,
     ): Long
+    private external fun nativePeerCertificate(handle: Long): ByteArray?
     private external fun nativeOpenBidirectionalStream(handle: Long, file: Boolean): Long
     private external fun nativeHasSendRoom(handle: Long, streamId: Long): Boolean
     private external fun nativeAbortStream(handle: Long, streamId: Long)

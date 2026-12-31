@@ -1,4 +1,18 @@
+use sha2::{Digest, Sha256};
+
 use crate::{NODE_ID_BYTES, ProtocolViolation, SHA256_BYTES, v2};
+
+/// The number both devices show while pairing, so the user can see that each has
+/// the other's certificate. Every SDK must work it out the same way.
+pub fn number(asking: &[u8; SHA256_BYTES], asked: &[u8; SHA256_BYTES]) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"anchor/pairing-number/v1")
+        .chain_update(asking)
+        .chain_update(asked)
+        .finalize();
+    let start = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    format!("{:06}", start % 1_000_000)
+}
 
 /// A peer that completed user-approved pairing and whose certificate is pinned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,5 +187,25 @@ impl PairingController {
         }
         self.state = PairingState::Rejected;
         Ok(v2::PairingReject {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn number_is_the_same_in_every_sdk() {
+        let examples = include_str!("../../protocol/pairing-numbers.txt");
+        let mut checked = 0;
+        for line in examples.lines().filter(|line| !line.starts_with('#')) {
+            let [asking, asked, expected] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("bad line: {line}");
+            };
+            let fingerprint = |text: &str| hex::decode(text).unwrap().try_into().unwrap();
+            assert_eq!(number(&fingerprint(asking), &fingerprint(asked)), expected);
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }

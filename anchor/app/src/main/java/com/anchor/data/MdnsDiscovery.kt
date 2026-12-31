@@ -55,17 +55,6 @@ internal fun addFound(
     return devices.filterNot { it.ip == found.ip || sameDesktop(it) } + found
 }
 
-/** A comparison-only number shown on both acceptance prompts. It is derived
- * from public desktop certificate material; users never type or transmit it. */
-internal fun pairingSafetyNumber(certificateDer: ByteArray?): String? {
-    if (certificateDer == null) return null
-    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(certificateDer)
-    val number = ((digest[0].toInt() and 0xff) shl 16) or
-        ((digest[1].toInt() and 0xff) shl 8) or
-        (digest[2].toInt() and 0xff)
-    return "%06d".format(java.util.Locale.ROOT, number % 1_000_000)
-}
-
 /**
  * Discovers Anchor desktops on the local network using Android's NsdManager
  * (DNS-SD / mDNS). Desktops advertise `_anchor._udp` on QUIC port 5027 with TXT

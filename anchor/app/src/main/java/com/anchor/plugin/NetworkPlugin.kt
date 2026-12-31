@@ -19,6 +19,7 @@ import android.os.BatteryManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -98,6 +99,8 @@ class NetworkPlugin(
 ) : Plugin {
 
     @Volatile private var deviceCapability: AnchorCapability? = null
+
+    val pairingApproval = PairingApproval()
 
     override val pluginId: String = "network"
 
@@ -335,7 +338,7 @@ class NetworkPlugin(
     }
 
     /** Opens the constrained, certificate-pinned pairing session. */
-    private fun pair(invitation: PairingInvitation) {
+    private fun pair(invitation: PairingInvitation, desktopName: String) {
         if (sdkSessionJob?.isActive == true || sdkEventJob?.isActive == true) {
             Log.d(TAG, "pairing ignored: a QUIC operation is already active")
             return
@@ -389,43 +392,13 @@ class NetworkPlugin(
                     ),
                     hello,
                 )
-                // The transport has connected within AnchorPairingSession's
-                // five-second deadline. Desktop approval can reasonably take
-                // longer, so present it as a distinct state rather than leave
-                // the UI claiming it is still connecting.
-                broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                    """{"type":"connection_status","status":"pairing","host":"$host","port":$port}"""
-                )))
-                when (val resolution = pairing.awaitResolution()) {
-                    is PairingResolution.Approved -> {
-                        if (!resolution.transcriptHash.contentEquals(transcriptHash)) {
-                            throw IllegalStateException("desktop pairing approval did not match this invitation")
-                        }
-                        // Refuse to trust a responder whose leaf certificate does
-                        // not match the advertised pin.
-                        require(resolution.approverCertificateDer.contentEquals(invitation.inviterCertificateDer)) {
-                            "paired desktop identity does not match the advertised device"
-                        }
-                        CertificateFactory.getInstance("X.509").generateCertificate(
-                            ByteArrayInputStream(resolution.approverCertificateDer)
-                        )
-                        val peerIdHex = invitation.inviterNodeId.joinToString("") { "%02x".format(it) }
-                        val pem = "-----BEGIN CERTIFICATE-----\n" +
-                            android.util.Base64.encodeToString(resolution.approverCertificateDer, android.util.Base64.NO_WRAP) +
-                            "\n-----END CERTIFICATE-----\n"
-                        trustedStore.addDevice(peerIdHex, "Anchor Desktop", pem)
-                        Log.i(TAG, "SDK v2 pairing approved for $peerIdHex")
-                        pairing.close()
-                        sdkSessionJob = null
-                        connect(host, peerIdHex)
-                    }
-                    PairingResolution.Rejected -> {
-                        pairing.close()
-                        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                            """{"type":"connection_status","status":"disconnected","error":"Pairing was rejected"}"""
-                        )))
-                    }
+                if (!pairing.peerCertificateDer.contentEquals(invitation.inviterCertificateDer)) {
+                    pairing.close()
+                    error("This is not the desktop that was found nearby")
                 }
+                finishPairing(pairing, identity.certificateFingerprint, desktopName, host, port)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 Log.w(TAG, "SDK pairing failed: ${error.message}")
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
@@ -459,7 +432,7 @@ class NetworkPlugin(
             expiresAtUnixMs = System.currentTimeMillis() + 60_000,
         )
         Log.i(TAG, "Starting nearby pairing with ${device.name} ($id)")
-        pair(invitation)
+        pair(invitation, device.name)
     }
 
     /**
@@ -513,6 +486,8 @@ class NetworkPlugin(
                     ),
                     hello,
                 )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
                     """{"type":"connection_status","status":"disconnected","error":"Could not reach desktop: ${error.localizedMessage ?: "pairing failed"}"}"""
@@ -521,49 +496,51 @@ class NetworkPlugin(
                 return@launch
             }
             try {
-                // Connection establishment has its own five-second deadline;
-                // this state is now only waiting for the desktop's response.
-                broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                    """{"type":"connection_status","status":"pairing","host":"$clean","port":5027}"""
-                )))
-                when (val resolution = pairing.awaitResolution()) {
-                    is PairingResolution.Approved -> {
-                        require(resolution.transcriptHash.contentEquals(transcript)) {
-                            "desktop pairing approval did not match this request"
-                        }
-                        require(resolution.approverCertificateDer.isNotEmpty() &&
-                            resolution.approverCertificateDer.size <= 4096) {
-                            "desktop returned an invalid pairing identity"
-                        }
-                        CertificateFactory.getInstance("X.509").generateCertificate(
-                            ByteArrayInputStream(resolution.approverCertificateDer)
-                        )
-                        val peerIdHex = MessageDigest.getInstance("SHA-256")
-                            .digest(resolution.approverCertificateDer)
-                            .joinToString("") { "%02x".format(it) }
-                        val certificatePem = "-----BEGIN CERTIFICATE-----\n" +
-                            android.util.Base64.encodeToString(resolution.approverCertificateDer, android.util.Base64.NO_WRAP) +
-                            "\n-----END CERTIFICATE-----\n"
-                        trustedStore.addDevice(peerIdHex, "Anchor Desktop", certificatePem)
-                        pairing.close()
-                        sdkSessionJob = null
-                        connect(clean, peerIdHex)
-                    }
-                    PairingResolution.Rejected -> {
-                        pairing.close()
-                        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
-                            """{"type":"connection_status","status":"disconnected","error":"Pairing was rejected on the desktop"}"""
-                        )))
-                    }
-                }
+                finishPairing(pairing, identity.certificateFingerprint, clean, clean, 5027)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
-                pairing.close()
                 broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
                     """{"type":"connection_status","status":"disconnected","error":"${error.localizedMessage ?: "Pairing failed"}"}"""
                 )))
                 Log.w(TAG, "Direct pairing failed: ${error.message}")
             }
         }
+    }
+
+    /** Saves the desktop and connects to it, once it has been approved here and there. */
+    private suspend fun finishPairing(
+        pairing: AnchorPairingSession,
+        ownFingerprint: ByteArray,
+        desktopName: String,
+        host: String,
+        port: Int,
+    ) {
+        broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
+            """{"type":"connection_status","status":"pairing","host":"$host","port":$port}"""
+        )))
+        val certificate = try {
+            pairingApproval.ask(desktopName, pairing.number(ownFingerprint)) {
+                (pairing.awaitResolution() as? PairingResolution.Approved)?.certificateDer
+            }
+        } finally {
+            pairing.close()
+        }
+        if (certificate == null) {
+            broker.send(AnchorEvent(AnchorTarget.Gui, AnchorMessage.Json(
+                """{"type":"connection_status","status":"disconnected","error":"Pairing was rejected on the desktop"}"""
+            )))
+            return
+        }
+        CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(certificate))
+        val desktopId = MessageDigest.getInstance("SHA-256").digest(certificate).joinToString("") { "%02x".format(it) }
+        val pem = "-----BEGIN CERTIFICATE-----\n" +
+            android.util.Base64.encodeToString(certificate, android.util.Base64.NO_WRAP) +
+            "\n-----END CERTIFICATE-----\n"
+        trustedStore.addDevice(desktopId, "Anchor Desktop", pem)
+        Log.i(TAG, "Paired with $desktopId")
+        sdkSessionJob = null
+        connect(host, desktopId)
     }
 
     private fun parsePairingEndpoint(endpoint: String): Pair<String, Int>? {

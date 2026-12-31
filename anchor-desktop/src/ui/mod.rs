@@ -252,7 +252,7 @@ impl AnchorApp {
         // via tokio::select! (drops UI update latency from up to 150ms -> <1ms),
         // plus a 1-second tick only while media is actively playing so live
         // playback position & progress bar advance smoothly every second.
-        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<Option<IncomingPairingInfo>>(64);
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<Option<PeerEvent>>(64);
         rt.spawn(async move {
             let mut media_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -260,7 +260,10 @@ impl AnchorApp {
                 let media_playing = media_watch.borrow().has_playing();
                 let pairing = tokio::select! {
                     ev = events_rx.recv() => match ev {
-                        Ok(PeerEvent::PairingRequested(info)) => Some(info),
+                        Ok(
+                            event @ (PeerEvent::PairingRequested(_)
+                            | PeerEvent::PairingWithdrawn { .. }),
+                        ) => Some(event),
                         Ok(_) => None,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Err(_) => continue,
@@ -298,8 +301,14 @@ impl AnchorApp {
             while let Some(pairing) = wake_rx.recv().await {
                 if this
                     .update(cx, |app, cx| {
-                        if let Some(info) = pairing {
-                            app.pending_pairing = Some(info);
+                        match pairing {
+                            Some(PeerEvent::PairingRequested(info)) => {
+                                app.pending_pairing = Some(info);
+                            }
+                            Some(PeerEvent::PairingWithdrawn { pairing_id }) => {
+                                app.pending_pairing.take_if(|p| p.pairing_id == pairing_id);
+                            }
+                            _ => {}
                         }
                         cx.notify();
                     })
