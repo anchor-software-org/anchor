@@ -9,7 +9,7 @@ use tokio::{
 };
 
 use super::{
-    Request,
+    Request, WaitingDevices,
     handler::{Reply, handle},
 };
 use crate::platform::{AppCommand, single_instance::ACTIVATE};
@@ -19,11 +19,15 @@ const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const CLI_OFF: &str = "The anchor command is off. Turn on \"Command line\" in Anchor's settings.";
 
 /// Answer requests on the single-instance socket, each in its own task.
+///
+/// `waiting` is given when there is no window. Commands are then the only way to
+/// control Anchor, so they are always on and can also pair devices.
 pub fn spawn(
     listener: StdListener,
     core: AnchorCore,
     app: UnboundedSender<AppCommand>,
     rt: &Handle,
+    waiting: Option<WaitingDevices>,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let _guard = rt.enter();
@@ -32,9 +36,9 @@ pub fn spawn(
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    let (core, app) = (core.clone(), app.clone());
+                    let (core, app, waiting) = (core.clone(), app.clone(), waiting.clone());
                     tokio::spawn(async move {
-                        if let Err(e) = serve(stream, &core, &app).await {
+                        if let Err(e) = serve(stream, &core, &app, waiting.as_ref()).await {
                             log::warn!("Command line request failed: {e}");
                         }
                     });
@@ -53,6 +57,7 @@ async fn serve(
     stream: UnixStream,
     core: &AnchorCore,
     app: &UnboundedSender<AppCommand>,
+    waiting: Option<&WaitingDevices>,
 ) -> io::Result<()> {
     // SAFETY: getuid has no preconditions and cannot fail.
     if stream.peer_cred()?.uid() != unsafe { libc::getuid() } {
@@ -69,7 +74,7 @@ async fn serve(
         return write.write_all(b"ok\n").await;
     }
 
-    let result = answer(core, &line).await;
+    let result = answer(core, &line, waiting).await;
     let mut response = serde_json::to_vec(&result)?;
     response.push(b'\n');
     let sent = write.write_all(&response).await;
@@ -79,8 +84,12 @@ async fn serve(
     sent
 }
 
-async fn answer(core: &AnchorCore, line: &str) -> Result<Reply, String> {
-    let access = core.system.state().settings.cli_access;
+async fn answer(core: &AnchorCore, line: &str, waiting: Option<&WaitingDevices>) -> Result<Reply, String> {
+    let access = if waiting.is_some() {
+        CliAccess::Basic
+    } else {
+        core.system.state().settings.cli_access
+    };
     if access == CliAccess::Off {
         return Err(CLI_OFF.into());
     }
@@ -89,5 +98,5 @@ async fn answer(core: &AnchorCore, line: &str) -> Result<Reply, String> {
     if request.access() > access {
         return Err(CLI_OFF.into());
     }
-    handle(core, request).await
+    handle(core, request, waiting).await
 }

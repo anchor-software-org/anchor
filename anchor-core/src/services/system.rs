@@ -1,7 +1,10 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -273,6 +276,7 @@ pub struct SystemHandle {
     state_tx: watch::Sender<SystemState>,
     state_rx: watch::Receiver<SystemState>,
     settings_path: Arc<Mutex<Option<PathBuf>>>,
+    print_logs: Arc<AtomicBool>,
 }
 
 impl SystemHandle {
@@ -286,6 +290,7 @@ impl SystemHandle {
             state_tx,
             state_rx,
             settings_path: Arc::default(),
+            print_logs: Arc::default(),
         }
     }
 
@@ -366,9 +371,18 @@ impl SystemHandle {
         self.state_rx.clone()
     }
 
+    /// Also print each log line, for running without a window to read them in.
+    pub fn print_logs(&self) {
+        self.print_logs.store(true, Ordering::Relaxed);
+    }
+
     pub fn push_log(&self, line: impl Into<String>) {
+        let line = line.into();
+        if self.print_logs.load(Ordering::Relaxed) {
+            eprintln!("{line}");
+        }
         self.state_tx.send_modify(|s| {
-            s.logs.push(line.into());
+            s.logs.push(line);
             if s.logs.len() > 500 {
                 let excess = s.logs.len() - 500;
                 s.logs.drain(0..excess);

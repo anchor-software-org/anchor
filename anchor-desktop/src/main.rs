@@ -16,6 +16,10 @@ use gpui::{
 };
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc::UnboundedReceiver,
+};
 
 use anchor::{
     control::{self, Cli},
@@ -122,7 +126,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let (gpui_app, startup_fonts) = fonts::application();
+    let window = (!cli.no_window).then(fonts::application);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -187,9 +191,13 @@ fn main() -> ExitCode {
         )
         .expect("start AnchorCore")
     };
+    if window.is_none() {
+        core.system.print_logs();
+    }
     core.system.load_settings(config_dir.join("settings.json"));
+    let waiting = window.is_none().then(|| control::WaitingDevices::follow(&core, &rt_handle));
     if let Some(listener) = instance_guard.as_mut().and_then(|g| g.take_listener())
-        && let Err(e) = control::server::spawn(listener, core.clone(), cmd_tx.clone(), &rt_handle)
+        && let Err(e) = control::server::spawn(listener, core.clone(), cmd_tx.clone(), &rt_handle, waiting)
     {
         eprintln!("[anchor] warning: can't listen for commands ({e}); continuing");
     }
@@ -423,6 +431,15 @@ fn main() -> ExitCode {
     // Bidirectional Linux desktop notifications (Phone -> notify-rust, Desktop dbus-monitor -> Phone).
     desktop_notifications::spawn(core.clone(), rt_handle.clone());
 
+    let Some((gpui_app, startup_fonts)) = window else {
+        rt.block_on(async {
+            wait_to_quit(cmd_rx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), core.shutdown()).await;
+        });
+        drop(instance_guard);
+        return ExitCode::SUCCESS;
+    };
+
     // Spawn native Linux Wayland StatusNotifierItem system tray icon.
     let (tray_ready_tx, mut tray_ready_rx) = tokio::sync::oneshot::channel();
     {
@@ -481,6 +498,23 @@ fn main() -> ExitCode {
     });
     drop(instance_guard);
     ExitCode::SUCCESS
+}
+
+/// Without a window, runs until `anchor quit` or the system stops the service.
+async fn wait_to_quit(mut commands: UnboundedReceiver<AppCommand>) {
+    let mut stop = signal(SignalKind::terminate()).expect("listen for SIGTERM");
+    let mut interrupt = signal(SignalKind::interrupt()).expect("listen for SIGINT");
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                if matches!(command, None | Some(AppCommand::Quit)) {
+                    return;
+                }
+            }
+            _ = stop.recv() => return,
+            _ = interrupt.recv() => return,
+        }
+    }
 }
 
 async fn open_main_window(

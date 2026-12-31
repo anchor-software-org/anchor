@@ -45,11 +45,12 @@ notify-rust = "4"
 tempfile = "3"
 wl-clipboard-rs = "0.9.5"
 rcgen = "0.14.7"
+reis = "0.7.1"
 rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
-tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.48.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 wayland-client = "0.31.11"
 wayland-protocols = { version = "0.32.9", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }

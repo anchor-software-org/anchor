@@ -194,6 +194,7 @@ for lib_pattern in '^libva\.so\.' '^libva-drm\.so\.'; do
 done
 
 cp "$PACKAGING_DIR/io.anchor.desktop.desktop" "$APPDIR/usr/share/applications/anchor.desktop"
+install -Dm644 "$PACKAGING_DIR/anchor-gamemode.service" "$APPDIR/usr/share/anchor/anchor-gamemode.service"
 
 # Icon (resize to 256x256 for AppImage compliance)
 ICON_SRC="$ASSETS_DIR/anchor_logo_transparent.png"

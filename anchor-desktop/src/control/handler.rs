@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Request,
+    Request, WaitingDevices,
     request::{MediaAction, SettingsAction, StreamAction, ThemeAction},
 };
 use crate::{
@@ -42,10 +42,18 @@ impl Reply {
     }
 }
 
-pub async fn handle(core: &AnchorCore, request: Request) -> Result<Reply, String> {
+pub async fn handle(
+    core: &AnchorCore,
+    request: Request,
+    waiting: Option<&WaitingDevices>,
+) -> Result<Reply, String> {
     match request {
         Request::Status => Ok(status(core)),
         Request::Devices => Ok(devices(core)),
+        Request::Pair { action } => match waiting {
+            Some(waiting) => waiting.handle(core, action).await,
+            None => Err("Pair devices in Anchor's window".into()),
+        },
         Request::Send { files, device } => send(core, files, device.as_deref()).await,
         Request::Media { action, device } => {
             let kind = match action {

@@ -5,9 +5,11 @@
 
 pub mod client;
 mod handler;
+mod pairing;
 mod request;
 pub mod server;
 
+pub use pairing::WaitingDevices;
 pub use request::{Cli, Request};
 
 #[cfg(test)]
@@ -76,6 +78,7 @@ mod tests {
             pc.clone(),
             app,
             &tokio::runtime::Handle::current(),
+            None,
         )
         .unwrap();
         let ask = |request: Request| {
@@ -167,6 +170,10 @@ mod tests {
         })
         .await
         .unwrap();
+        // Only the window can pair a device when there is one.
+        let pair = ask(Request::Pair { action: None }).await;
+        assert!(pair.unwrap_err().contains("window"));
+
         assert!(ask(send(dir.path())).await.unwrap_err().contains("not a file"));
         let missing = ask(send(&dir.path().join("gone"))).await.unwrap_err();
         assert!(missing.contains("No such file"), "{missing}");

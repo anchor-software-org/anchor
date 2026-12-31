@@ -11,6 +11,9 @@ pub struct Cli {
     /// Print results as JSON
     #[arg(long, global = true)]
     pub json: bool,
+    /// Run without a window, as in SteamOS Game Mode
+    #[arg(long)]
+    pub no_window: bool,
     #[command(subcommand)]
     pub request: Option<Request>,
 }
@@ -23,6 +26,11 @@ pub enum Request {
     Status,
     /// List paired devices
     Devices,
+    /// List devices waiting to be paired, or answer one. Only without a window
+    Pair {
+        #[command(subcommand)]
+        action: Option<PairAction>,
+    },
     /// Send files to a device
     Send {
         /// Files to send
@@ -60,6 +68,21 @@ pub enum Request {
     Hide,
     /// Quit Anchor
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Subcommand, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairAction {
+    /// Pair with a device that is waiting
+    Approve {
+        /// Its name or code, if more than one is waiting
+        device: Option<String>,
+    },
+    /// Turn a waiting device away
+    Reject {
+        /// Its name or code, if more than one is waiting
+        device: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum, Serialize, Deserialize)]
@@ -130,6 +153,7 @@ impl Request {
         match self {
             Self::Status
             | Self::Devices
+            | Self::Pair { .. }
             | Self::Send { .. }
             | Self::Media { .. }
             | Self::Stream { .. }
@@ -150,6 +174,15 @@ mod tests {
     fn commands_parse() {
         let parse = |args: &str| Cli::try_parse_from(args.split(' ')).map(|cli| cli.request);
         assert_eq!(parse("anchor").unwrap(), None);
+        assert!(Cli::try_parse_from(["anchor", "--no-window"]).unwrap().no_window);
+        assert_eq!(
+            parse("anchor pair approve Phone").unwrap(),
+            Some(Request::Pair {
+                action: Some(PairAction::Approve {
+                    device: Some("Phone".into()),
+                }),
+            })
+        );
         assert_eq!(
             parse("anchor send a.jpg b.jpg --device tab").unwrap(),
             Some(Request::Send {
