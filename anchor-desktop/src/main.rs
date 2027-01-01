@@ -16,6 +16,10 @@ use gpui::{
 };
 use rcgen::generate_simple_self_signed;
 use sha2::{Digest, Sha256};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::mpsc::UnboundedSender,
+};
 
 use anchor::{
     control::{self, Cli},
@@ -433,6 +437,8 @@ fn main() -> ExitCode {
         });
     }
 
+    rt.spawn(quit_when_told(cmd_tx.clone()));
+
     // Hiding closes the window, which frees its GPU memory. The app behind it
     // stays, so the page and everything typed are there when it's shown again.
     let ui_core = core.clone();
@@ -481,6 +487,26 @@ fn main() -> ExitCode {
     });
     drop(instance_guard);
     ExitCode::SUCCESS
+}
+
+/// Quits normally when Linux asks, such as at logout, so that connected
+/// devices are told. A second request, or a stuck window, ends Anchor at once.
+async fn quit_when_told(commands: UnboundedSender<AppCommand>) {
+    let (Ok(mut term), Ok(mut interrupt)) =
+        (signal(SignalKind::terminate()), signal(SignalKind::interrupt()))
+    else {
+        return;
+    };
+    let mut told = async || {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    told().await;
+    let _ = commands.send(AppCommand::Quit);
+    let _ = tokio::time::timeout(Duration::from_secs(5), told()).await;
+    std::process::exit(1);
 }
 
 async fn open_main_window(
